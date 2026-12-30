@@ -14,12 +14,21 @@ export interface BankHealthReport {
   courseName: string;
   profileKey: string;
   totalQuestions: number;
+  publicQuestionCount: number;
+  privateQuestionCount: number;
   inScopeQuestions: number;
   outOfScopeQuestions: number;
+  disabledQuestions: number;
   verifiedCount: number;
   pastExamCount: number;
   aiGeneratedCount: number;
-  completenessScore: number; // 0-100
+  completenessScore: number | null; // 0-100, null when empty bank -> UI shows "暂无数据"
+  completenessBreakdown: {
+    mockReadinessPct: number;
+    targetReadinessPct: number;
+    kpCoveragePct: number;
+    formula: string;
+  };
   typeGaps: Array<{
     type: string;
     label: string;
@@ -108,7 +117,7 @@ const RECOMMENDED_TARGETS_BY_PROFILE: Record<string, Record<string, number>> = {
   optimization: { short_answer: 30, calculation: 30, proof: 20 },
 };
 
-export function analyzeBankHealth(courseId: string): BankHealthReport {
+export function analyzeBankHealth(courseId: string, userId?: string): BankHealthReport {
   const course = db
     .prepare('SELECT id, name, exam_blueprint FROM courses WHERE id = ?')
     .get(courseId) as { id: string; name: string; exam_blueprint: string } | undefined;
@@ -117,12 +126,19 @@ export function analyzeBankHealth(courseId: string): BankHealthReport {
   const profileKey = detectCourseProfile(course.name);
   const bp = safeJsonParse<ExamBlueprint>(course.exam_blueprint, DEFAULT_BLUEPRINT);
 
-  const questions = db
-    .prepare('SELECT * FROM questions WHERE course_id = ?')
-    .all(courseId) as Array<Record<string, unknown>>;
+  // Strict multi-account isolation: visible public bank (+ current user's own private bank if userId given)
+  const visSql = userId ? '(owner_user_id IS NULL OR owner_user_id = ?)' : 'owner_user_id IS NULL';
+  const visParams = userId ? [courseId, userId] : [courseId];
 
+  const questions = db
+    .prepare(`SELECT * FROM questions WHERE course_id = ? AND ${visSql}`)
+    .all(...visParams) as Array<Record<string, unknown>>;
+
+  let publicQuestionCount = 0;
+  let privateQuestionCount = 0;
   let inScopeQuestions = 0;
   let outOfScopeQuestions = 0;
+  let disabledQuestions = 0;
   let verifiedCount = 0;
   let pastExamCount = 0;
   let aiGeneratedCount = 0;
@@ -141,7 +157,16 @@ export function analyzeBankHealth(courseId: string): BankHealthReport {
     const explanation = String(q.explanation || '').trim();
     const options = safeJsonParse<string[]>(String(q.options_json || '[]'), []);
     const scopeStatus = String(q.scope_status || 'in_scope');
+    const qualityStatus = String(q.quality_status || 'unverified');
     const isAi = Boolean(q.is_ai_generated) || q.source === 'generated' || q.source === 'variant';
+
+    if (q.owner_user_id) privateQuestionCount++;
+    else publicQuestionCount++;
+
+    if (qualityStatus === 'disabled') {
+      disabledQuestions++;
+      continue;
+    }
 
     if (scopeStatus === 'out_of_scope') outOfScopeQuestions++;
     else {
@@ -274,16 +299,21 @@ export function analyzeBankHealth(courseId: string): BankHealthReport {
     }
   }
 
-  // Chapters with few questions
+  // Chapters with few questions (isolated to visible valid questions)
+  const chapterVisSql = userId ? '(q.owner_user_id IS NULL OR q.owner_user_id = ?)' : 'q.owner_user_id IS NULL';
   const chapterRows = db
     .prepare(`
       SELECT c.id, c.title, c.scope_status,
-             (SELECT COUNT(*) FROM questions q WHERE q.chapter_id = c.id AND q.scope_status != 'out_of_scope') AS q_cnt
+             (SELECT COUNT(*) FROM questions q
+              WHERE q.chapter_id = c.id
+                AND COALESCE(q.scope_status, 'in_scope') != 'out_of_scope'
+                AND COALESCE(q.quality_status, 'unverified') != 'disabled'
+                AND ${chapterVisSql}) AS q_cnt
       FROM chapters c
       WHERE c.course_id = ? AND c.scope_status != 'excluded'
       ORDER BY c.idx ASC
     `)
-    .all(courseId) as Array<{ id: string; title: string; scope_status: string; q_cnt: number }>;
+    .all(...(userId ? [userId, courseId] : [courseId])) as Array<{ id: string; title: string; scope_status: string; q_cnt: number }>;
 
   const underPopulatedChapters = chapterRows
     .filter((c) => c.q_cnt < 5)
@@ -294,18 +324,24 @@ export function analyzeBankHealth(courseId: string): BankHealthReport {
       questionCount: c.q_cnt,
     }));
 
-  // KPs with 0 questions vs over-populated KPs
+  // KPs with 0 valid confirmed questions vs over-populated KPs (strictly isolated)
   const kpCounts = db
     .prepare(`
       SELECT kp.id, kp.name, kp.scope_status, kp.importance,
-             COUNT(DISTINCT CASE WHEN qkp.status = 'confirmed' AND q.scope_status != 'out_of_scope' THEN qkp.question_id END) AS q_cnt
+             COUNT(DISTINCT CASE
+               WHEN qkp.status = 'confirmed'
+                AND COALESCE(q.scope_status, 'in_scope') != 'out_of_scope'
+                AND COALESCE(q.quality_status, 'unverified') != 'disabled'
+                AND ${chapterVisSql}
+               THEN qkp.question_id
+             END) AS q_cnt
       FROM knowledge_points kp
       LEFT JOIN question_knowledge_points qkp ON kp.id = qkp.kp_id
       LEFT JOIN questions q ON qkp.question_id = q.id
       WHERE kp.course_id = ?
       GROUP BY kp.id
     `)
-    .all(courseId) as Array<{ id: string; name: string; scope_status: string; importance: string; q_cnt: number }>;
+    .all(...(userId ? [userId, courseId] : [courseId])) as Array<{ id: string; name: string; scope_status: string; importance: string; q_cnt: number }>;
 
   const emptyMustExamKPs = kpCounts
     .filter((k) => k.q_cnt === 0 && (k.scope_status === 'must_exam' || k.importance === 'high'))
@@ -327,6 +363,7 @@ export function analyzeBankHealth(courseId: string): BankHealthReport {
     .slice(0, 50);
 
   // Completeness score: weighted blend of mock-exam readiness (60%) + target coverage (25%) + KP coverage (15%)
+  // Returns null when empty bank (0 valid in-scope questions) so UI renders "暂无数据"
   const bpTotal = typeGaps.reduce((s, g) => s + g.blueprintCount, 0);
   const bpReady = typeGaps.reduce((s, g) => s + Math.min(g.blueprintCount, g.availableInScope), 0);
   const mockReadiness = bpTotal > 0 ? bpReady / bpTotal : 0;
@@ -338,7 +375,16 @@ export function analyzeBankHealth(courseId: string): BankHealthReport {
   const highKps = kpCounts.filter((k) => k.scope_status === 'must_exam' || k.importance === 'high');
   const kpCoverage = highKps.length > 0 ? (highKps.length - emptyMustExamKPs.length) / highKps.length : 0;
 
-  const completenessScore = Math.round((mockReadiness * 0.6 + targetReadiness * 0.25 + kpCoverage * 0.15) * 100);
+  const completenessScore =
+    inScopeQuestions === 0
+      ? null
+      : Math.round((mockReadiness * 0.6 + targetReadiness * 0.25 + kpCoverage * 0.15) * 100);
+  const completenessBreakdown = {
+    mockReadinessPct: Math.round(mockReadiness * 100),
+    targetReadinessPct: Math.round(targetReadiness * 100),
+    kpCoveragePct: Math.round(kpCoverage * 100),
+    formula: '模考组卷能力 60% + 专项目标储备 25% + 重点知识点覆盖 15%',
+  };
 
   const totalRecommendedNew = typeGaps.reduce((s, g) => s + g.gapForTarget, 0);
   // Rough token estimate (~650 tokens per generated question including prompt amortized)
@@ -354,12 +400,16 @@ export function analyzeBankHealth(courseId: string): BankHealthReport {
     courseName: course.name,
     profileKey,
     totalQuestions: questions.length,
+    publicQuestionCount,
+    privateQuestionCount,
     inScopeQuestions,
     outOfScopeQuestions,
+    disabledQuestions,
     verifiedCount,
     pastExamCount,
     aiGeneratedCount,
     completenessScore,
+    completenessBreakdown,
     typeGaps,
     underPopulatedChapters,
     emptyMustExamKPs,

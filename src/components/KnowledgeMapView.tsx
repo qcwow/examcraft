@@ -18,7 +18,8 @@ import {
   Plus,
   Trash2,
 } from 'lucide-react';
-import { masteryApi } from '../features/mastery';
+import { masteryApi } from '../features/mastery/api';
+import { KpLinkManagerPanel } from '../features/mastery/components/KpLinkManagerPanel';
 import { mediaApi } from '../shared/api/media';
 import { AdminQuestionMediaManager } from '../shared/components/QuestionMedia';
 import { useAiPageContext } from '../features/ai-agent';
@@ -70,8 +71,9 @@ interface MatchReport {
   inScopeQuestions: number;
   linkedConfirmedQuestions: number;
   pendingReviewQuestions: number;
+  noMatchQuestions?: number;
   unlinkedQuestions: number;
-  associationRate: number;
+  associationRate: number | null;
   pendingLinks: Array<{
     questionId: string;
     stemPreview: string;
@@ -110,7 +112,7 @@ interface BankHealth {
   verifiedCount: number;
   pastExamCount: number;
   aiGeneratedCount: number;
-  completenessScore: number;
+  completenessScore: number | null;
   typeGaps: Array<{
     type: string;
     label: string;
@@ -231,6 +233,7 @@ interface BatchJob {
 interface KnowledgeMapViewProps {
   course: Course;
   isAdmin?: boolean;
+  initialSubTab?: 'matrix' | 'links' | 'scope' | 'health';
   onJumpToDrill: (params: { kpId?: string; chapterId?: string }) => void;
   onJumpToChapter: (chapterId: string) => void;
   onJumpToMistakes: () => void;
@@ -240,12 +243,16 @@ interface KnowledgeMapViewProps {
 export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
   course,
   isAdmin = false,
+  initialSubTab,
   onJumpToDrill,
   onJumpToChapter,
   onJumpToMistakes,
   onRefreshCourse,
 }) => {
-  const [subTab, setSubTab] = useState<'matrix' | 'links' | 'scope' | 'health'>('matrix');
+  const [subTab, setSubTab] = useState<'matrix' | 'links' | 'scope' | 'health'>(initialSubTab || 'matrix');
+  useEffect(() => {
+    if (initialSubTab) setSubTab(initialSubTab);
+  }, [initialSubTab]);
   const [choiceFilter, setChoiceFilter] = useState<'all' | 'auto_high' | 'manual_review' | 'option_merged' | 'answer_not_in_options' | 'option_missing'>('all');
   const [editingChoiceId, setEditingChoiceId] = useState<string | null>(null);
   const [editChoiceStem, setEditChoiceStem] = useState('');
@@ -306,7 +313,7 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
       const res = await masteryApi.repairAll<{ report: MatchReport; tax: { totalKPs: number }; outOfScope: number }>(course.id);
       setMsg({
         type: 'ok',
-        text: `一键检查与修复完成！当前共 ${res.tax.totalKPs} 个考点，有效题目知识点关联率 ${res.report.associationRate}%，已过滤超纲题 ${res.outOfScope} 道并重算掌握度。`,
+        text: `一键检查与修复完成！当前共 ${res.tax.totalKPs} 个考点，有效题目知识点关联率 ${res.report.associationRate !== null ? `${res.report.associationRate}%` : '暂无数据'}，已过滤超纲题 ${res.outOfScope} 道并重算掌握度。`,
       });
       await loadAll();
       onRefreshCourse();
@@ -579,13 +586,13 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
             { id: 'matrix', label: `考点地图 (${matrix.length})`, icon: Layers },
             {
               id: 'links',
-              label: `关联修复 (${matchReport?.associationRate ?? 0}%)`,
+              label: `关联管理 (${matchReport?.associationRate !== null && matchReport?.associationRate !== undefined ? `${matchReport.associationRate}%` : '暂无数据'})`,
               icon: Link2,
             },
             { id: 'scope', label: `考试范围 (${scopeRules.length})`, icon: ShieldCheck },
             {
               id: 'health',
-              label: `题库健康 (${health?.completenessScore ?? 0}%)`,
+              label: `题库健康 (${health?.completenessScore !== null && health?.completenessScore !== undefined ? `${health.completenessScore}%` : '暂无数据'})`,
               icon: HeartPulse,
             },
           ].map((t) => {
@@ -817,134 +824,16 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
       )}
 
       {/* TAB 2: 知识点关联检查与修复 */}
-      {subTab === 'links' && matchReport && (
-        <div className="space-y-4">
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-            <div className="rounded-2xl border border-slate-200 bg-white p-4">
-              <div className="text-xs text-slate-500">有效题知识点关联率</div>
-              <div className={`text-2xl font-extrabold mt-1 ${matchReport.associationRate >= 95 ? 'text-emerald-600' : 'text-amber-600'}`}>
-                {matchReport.associationRate}%
-              </div>
-              <div className="text-[11px] text-slate-400 mt-0.5">目标 ≥ 95%（不强行关联无关点）</div>
-            </div>
-            <div className="rounded-2xl border border-slate-200 bg-white p-4">
-              <div className="text-xs text-slate-500">已确认关联题目</div>
-              <div className="text-2xl font-extrabold text-slate-900 mt-1">
-                {matchReport.linkedConfirmedQuestions} <span className="text-xs font-normal text-slate-400">/ {matchReport.inScopeQuestions}</span>
-              </div>
-            </div>
-            <div className="rounded-2xl border border-slate-200 bg-white p-4">
-              <div className="text-xs text-slate-500">低置信度待确认</div>
-              <div className="text-2xl font-extrabold text-amber-600 mt-1">{matchReport.pendingReviewQuestions}</div>
-            </div>
-            <div className="rounded-2xl border border-slate-200 bg-white p-4">
-              <div className="text-xs text-slate-500">未关联有效题目</div>
-              <div className="text-2xl font-extrabold text-rose-600 mt-1">{matchReport.unlinkedQuestions}</div>
-            </div>
-          </div>
-
-          {isAdmin && (
-            <div className="flex flex-wrap gap-2">
-              <button
-                onClick={handleRepairAll}
-                disabled={busy !== null}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
-              >
-                <RefreshCw className="h-3.5 w-3.5" /> 确定性规则批量匹配 + 重算掌握率
-              </button>
-              {matchReport.unlinkedQuestions > 0 && (
-                <button
-                  onClick={handleAiMatchUnlinked}
-                  disabled={busy !== null}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-violet-200 bg-violet-50 px-4 py-2 text-xs font-semibold text-violet-700 hover:bg-violet-100"
-                >
-                  {busy === 'ai-match' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
-                  AI 辅助匹配剩余未关联题（每次最多15题）
-                </button>
-              )}
-            </div>
-          )}
-
-          {/* Pending Review Queue */}
-          <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-3">
-            <h3 className="text-sm font-bold text-slate-900">待人工确认关联列表 ({matchReport.pendingLinks.length})</h3>
-            {matchReport.pendingLinks.length === 0 ? (
-              <div className="text-xs text-slate-400 py-4">当前没有低置信度待确认关联。</div>
-            ) : (
-              <div className="divide-y divide-slate-100">
-                {matchReport.pendingLinks.map((pl) => (
-                  <div key={`${pl.questionId}-${pl.kpId}`} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                    <div className="min-w-0 text-xs">
-                      <div className="text-slate-800 font-medium truncate">{pl.stemPreview}</div>
-                      <div className="text-slate-500 mt-1">
-                        建议考点：<strong className="text-indigo-700">{pl.kpName}</strong> · 置信度{' '}
-                        <strong>{Math.round(pl.confidence * 100)}%</strong> · 命中词：{pl.matchedTerm}
-                      </div>
-                    </div>
-                    {isAdmin && (
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <button
-                          onClick={() => handleLinkAction(pl.questionId, pl.kpId, 'confirmed')}
-                          className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-emerald-700"
-                        >
-                          <CheckCircle2 className="h-3.5 w-3.5" /> 确认
-                        </button>
-                        <button
-                          onClick={() => handleLinkAction(pl.questionId, pl.kpId, 'rejected')}
-                          className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-100"
-                        >
-                          <XCircle className="h-3.5 w-3.5" /> 拒绝
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {/* Unlinked Manual Assignment */}
-          {matchReport.unlinkedSamples.length > 0 && (
-            <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-3">
-              <h3 className="text-sm font-bold text-slate-900">未关联有效题目（可手动指定知识点）</h3>
-              <div className="divide-y divide-slate-100">
-                {matchReport.unlinkedSamples.slice(0, 20).map((u) => (
-                  <div key={u.questionId} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-                    <div className="min-w-0">
-                      <div className="text-slate-800 truncate">{u.stemPreview}</div>
-                      {u.rawKpNames.length > 0 && (
-                        <div className="text-[11px] text-slate-400">原标签：{u.rawKpNames.join('、')}</div>
-                      )}
-                    </div>
-                    {isAdmin && (
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <select
-                          value={manualKpChoice[u.questionId] || ''}
-                          onChange={(e) => setManualKpChoice((p) => ({ ...p, [u.questionId]: e.target.value }))}
-                          className="rounded-lg border border-slate-300 px-2 py-1 text-xs max-w-[200px]"
-                        >
-                          <option value="">选择知识点...</option>
-                          {matrix.map((kp) => (
-                            <option key={kp.id} value={kp.id}>
-                              {kp.name}
-                            </option>
-                          ))}
-                        </select>
-                        <button
-                          disabled={!manualKpChoice[u.questionId]}
-                          onClick={() => handleLinkAction(u.questionId, manualKpChoice[u.questionId], 'confirmed')}
-                          className="rounded-lg bg-indigo-600 px-2.5 py-1 text-xs font-semibold text-white disabled:opacity-40"
-                        >
-                          绑定
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-        </div>
+      {subTab === 'links' && (
+        <KpLinkManagerPanel
+          courseId={course.id}
+          isAdmin={isAdmin}
+          kps={matrix.map((m) => ({ id: m.id, name: m.name, chapterTitle: m.chapterTitle }))}
+          onChanged={async () => {
+            await loadAll();
+            onRefreshCourse();
+          }}
+        />
       )}
 
       {/* TAB 3: 考试范围管理 */}
@@ -1072,7 +961,9 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
           <div className="grid grid-cols-2 lg:grid-cols-6 gap-3">
             <div className="rounded-2xl border border-slate-200 bg-white p-4">
               <div className="text-xs text-slate-500">题库完整度</div>
-              <div className="text-2xl font-extrabold text-indigo-700 mt-1">{health.completenessScore}%</div>
+              <div className="text-2xl font-extrabold text-indigo-700 mt-1">
+                {health.completenessScore !== null ? `${health.completenessScore}%` : '暂无数据'}
+              </div>
             </div>
             <div className="rounded-2xl border border-slate-200 bg-white p-4">
               <div className="text-xs text-slate-500">考纲有效 / 超纲过滤</div>

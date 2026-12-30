@@ -6,6 +6,23 @@ import {
   getCourseMatchReport,
   autoLinkQuestion,
 } from '../services/kpMatcher.ts';
+import {
+  batchUpdateKpLinksForUser,
+  cancelBatchKpMatchJob,
+  listKpMatchJobsForUser,
+  manualSetQuestionKpsForUser,
+  pauseBatchKpMatchJob,
+  previewBatchKpMatch,
+  queryKpLinkManagementItems,
+  rematchSingleQuestionForUser,
+  resumeBatchKpMatchJob,
+  retryFailedKpMatchJob,
+  revokeQuestionKpLinkForUser,
+  startBatchKpMatchJob,
+  type ConfidenceBand,
+  type KpLinkFilterStatus,
+  type LinkOwnershipScope,
+} from '../services/kpBatchMatcher.service.ts';
 import { recomputeCourseMastery, recomputeCourseMasteryForAllUsers, getMasteryDetailFromRow } from '../services/mastery.ts';
 import {
   syncCourseDefaultScopeRules,
@@ -35,8 +52,200 @@ const router = Router();
 
 router.get('/course/:courseId/report', (req, res, next) => {
   try {
-    assertCourseAccess(getReqUser(req), req.params.courseId);
-    res.json(getCourseMatchReport(req.params.courseId));
+    const user = getReqUser(req);
+    assertCourseAccess(user, req.params.courseId);
+    res.json(getCourseMatchReport(req.params.courseId, { userId: user.id }));
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * Filterable, paginated KP Association Management Center list (respects multi-account isolation).
+ */
+router.get('/course/:courseId/links', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    const q = req.query as Record<string, string | undefined>;
+    res.json(
+      queryKpLinkManagementItems(user, req.params.courseId, {
+        chapterId: q.chapterId,
+        type: q.type,
+        source: q.source,
+        linkStatus: (q.linkStatus as KpLinkFilterStatus) || 'all',
+        confidenceBand: (q.confidenceBand as ConfidenceBand) || 'all',
+        ownership: (q.ownership as LinkOwnershipScope) || 'all',
+        keyword: q.keyword,
+        page: q.page ? Number(q.page) : 1,
+        pageSize: q.pageSize ? Number(q.pageSize) : 30,
+      })
+    );
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * Batch confirm or reject candidate KP links (admin for public, student for own private questions).
+ */
+router.post('/course/:courseId/links/batch-update', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    const actions = Array.isArray(req.body?.actions) ? req.body.actions : [];
+    res.json({ ok: true, ...batchUpdateKpLinksForUser(user, req.params.courseId, actions) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * Manually replace / set confirmed KPs for a single question (or mark no_match with suggested KP).
+ */
+router.put('/questions/:questionId/links', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    const body = (req.body || {}) as { kpIds?: string[]; markNoMatch?: boolean; suggestedKpName?: string };
+    res.json(
+      manualSetQuestionKpsForUser(user, req.params.questionId, {
+        kpIds: Array.isArray(body.kpIds) ? body.kpIds : [],
+        markNoMatch: body.markNoMatch === true,
+        suggestedKpName: typeof body.suggestedKpName === 'string' ? body.suggestedKpName : undefined,
+      })
+    );
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * Revoke an erroneous link (including already-confirmed links) and resync downstream mastery.
+ */
+router.delete('/questions/:questionId/links/:kpId', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    res.json(revokeQuestionKpLinkForUser(user, req.params.questionId, req.params.kpId));
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * Re-match a single question (local deterministic first, optional AI fallback).
+ */
+router.post('/questions/:questionId/rematch', async (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    const body = (req.body || {}) as { useAi?: boolean; providerId?: string; modelName?: string };
+    const result = await rematchSingleQuestionForUser(user, req.params.questionId, {
+      useAi: body.useAi === true,
+      providerId: typeof body.providerId === 'string' ? body.providerId : undefined,
+      modelName: typeof body.modelName === 'string' ? body.modelName : undefined,
+    });
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * Dry-run preview & multi-currency cost estimation before running Tiered Smart KP Matching!
+ */
+router.post('/course/:courseId/smart-match/preview', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    const body = (req.body || {}) as Record<string, unknown>;
+    res.json(
+      previewBatchKpMatch(user, req.params.courseId, {
+        scope: typeof body.scope === 'string' ? body.scope : undefined,
+        chapterId: typeof body.chapterId === 'string' ? body.chapterId : undefined,
+        type: typeof body.type === 'string' ? body.type : undefined,
+        source: typeof body.source === 'string' ? body.source : undefined,
+        targetStatus: typeof body.targetStatus === 'string'
+          ? (body.targetStatus as 'unconfirmed' | 'unlinked' | 'pending_review' | 'no_match')
+          : undefined,
+        questionIds: Array.isArray(body.questionIds) ? body.questionIds.map(String) : undefined,
+        useAi: body.useAi !== false,
+        autoConfirmThreshold: typeof body.autoConfirmThreshold === 'number' ? body.autoConfirmThreshold : undefined,
+        batchSize: typeof body.batchSize === 'number' ? body.batchSize : undefined,
+        providerId: typeof body.providerId === 'string' ? body.providerId : undefined,
+        modelName: typeof body.modelName === 'string' ? body.modelName : undefined,
+      })
+    );
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * Start a resumable Tiered Smart KP Matching batch job (admin for public; student for own private).
+ */
+router.post('/course/:courseId/smart-match/start', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    const body = (req.body || {}) as Record<string, unknown>;
+    const { job } = startBatchKpMatchJob(user, req.params.courseId, {
+      scope: typeof body.scope === 'string' ? body.scope : undefined,
+      chapterId: typeof body.chapterId === 'string' ? body.chapterId : undefined,
+      type: typeof body.type === 'string' ? body.type : undefined,
+      source: typeof body.source === 'string' ? body.source : undefined,
+      targetStatus: typeof body.targetStatus === 'string'
+        ? (body.targetStatus as 'unconfirmed' | 'unlinked' | 'pending_review' | 'no_match')
+        : undefined,
+      questionIds: Array.isArray(body.questionIds) ? body.questionIds.map(String) : undefined,
+      useAi: body.useAi !== false,
+      autoConfirmThreshold: typeof body.autoConfirmThreshold === 'number' ? body.autoConfirmThreshold : undefined,
+      batchSize: typeof body.batchSize === 'number' ? body.batchSize : undefined,
+      providerId: typeof body.providerId === 'string' ? body.providerId : undefined,
+      modelName: typeof body.modelName === 'string' ? body.modelName : undefined,
+    });
+    res.status(201).json({ ok: true, job });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/course/:courseId/smart-match/jobs', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    res.json(listKpMatchJobsForUser(user, req.params.courseId));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/smart-match/jobs/:jobId/pause', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    res.json({ ok: true, job: pauseBatchKpMatchJob(user, req.params.jobId) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/smart-match/jobs/:jobId/resume', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    const { job } = resumeBatchKpMatchJob(user, req.params.jobId);
+    res.json({ ok: true, job });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/smart-match/jobs/:jobId/cancel', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    res.json({ ok: true, job: cancelBatchKpMatchJob(user, req.params.jobId) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/smart-match/jobs/:jobId/retry-failed', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    const { job } = retryFailedKpMatchJob(user, req.params.jobId);
+    res.json({ ok: true, job });
   } catch (err) {
     next(err);
   }
@@ -185,35 +394,40 @@ router.post('/course/:courseId/recompute-mastery', (req, res, next) => {
 });
 
 /**
- * Confirm, reject, or manually set a question <-> KP association (admin only).
+ * Confirm, reject, or manually set a question <-> KP association (admin for public, student for own private).
  */
-router.patch('/links', requireAdmin, (req, res) => {
-  const { questionId, kpId, status, courseId } = req.body as {
-    questionId?: string;
-    kpId?: string;
-    status?: 'confirmed' | 'pending_review' | 'rejected';
-    courseId?: string;
-  };
-  if (!questionId || !kpId || !status) {
-    res.status(400).json({ error: '缺少 questionId / kpId / status' });
-    return;
+router.patch('/links', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    const { questionId, kpId, status, courseId } = req.body as {
+      questionId?: string;
+      kpId?: string;
+      status?: 'confirmed' | 'pending_review' | 'rejected';
+      courseId?: string;
+    };
+    if (!questionId || !kpId || !status) {
+      res.status(400).json({ error: '缺少 questionId / kpId / status' });
+      return;
+    }
+    const targetCourseId =
+      courseId ||
+      String(
+        (db.prepare('SELECT course_id FROM questions WHERE id = ?').get(questionId) as { course_id?: string } | undefined)
+          ?.course_id || ''
+      );
+    if (!targetCourseId) {
+      res.status(404).json({ error: '题目不存在' });
+      return;
+    }
+    if (status === 'confirmed' || status === 'rejected') {
+      const result = batchUpdateKpLinksForUser(user, targetCourseId, [{ questionId, kpId, status }]);
+      res.json({ ok: true, ...result });
+      return;
+    }
+    res.status(400).json({ error: 'status 必须为 confirmed 或 rejected' });
+  } catch (err) {
+    next(err);
   }
-  const now = nowIso();
-  db.prepare(`
-    INSERT INTO question_knowledge_points (question_id, kp_id, confidence, match_method, status, matched_term, created_at, updated_at)
-    VALUES (?, ?, 1.0, 'manual', ?, '人工确认', ?, ?)
-    ON CONFLICT(question_id, kp_id) DO UPDATE SET
-      status = excluded.status,
-      match_method = 'manual',
-      confidence = CASE WHEN excluded.status = 'confirmed' THEN 1.0 ELSE question_knowledge_points.confidence END,
-      updated_at = excluded.updated_at
-  `).run(questionId, kpId, status, now, now);
-
-  if (courseId) {
-    applyScopeRulesToCourseQuestions(courseId);
-    recomputeCourseMasteryForAllUsers(courseId);
-  }
-  res.json({ ok: true });
 });
 
 /**
@@ -295,7 +509,7 @@ router.get('/course/:courseId/matrix', (req, res) => {
     };
   });
 
-  const matchReport = getCourseMatchReport(courseId);
+  const matchReport = getCourseMatchReport(courseId, { userId });
   res.json({ items, matchReport });
 });
 
@@ -456,8 +670,9 @@ router.delete('/scope-rules/:id', requireAdmin, (req, res) => {
 
 router.get('/course/:courseId/bank-health', (req, res, next) => {
   try {
-    assertCourseAccess(getReqUser(req), req.params.courseId);
-    res.json(analyzeBankHealth(req.params.courseId));
+    const user = getReqUser(req);
+    assertCourseAccess(user, req.params.courseId);
+    res.json(analyzeBankHealth(req.params.courseId, user.id));
   } catch (err) {
     next(err);
   }

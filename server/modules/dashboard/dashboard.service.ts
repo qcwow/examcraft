@@ -119,8 +119,8 @@ export function getCommandCenterForUser(user: AuthUser) {
       nextAction = { label: '进入考前冲刺清单巩固', tab: 'sprint' };
     }
 
-    const matchReport = getCourseMatchReport(courseId);
-    const health = analyzeBankHealth(courseId);
+    const matchReport = getCourseMatchReport(courseId, { userId });
+    const health = analyzeBankHealth(courseId, userId);
 
     const urgencyFactor = daysLeft === null ? 1 : daysLeft <= 5 ? 1.8 : daysLeft <= 10 ? 1.4 : 1.0;
     const priorityFactor =
@@ -196,7 +196,17 @@ export function getCommandCenterForUser(user: AuthUser) {
           }
         : null,
       bankCompletenessScore: health.completenessScore,
+      bankCompletenessBreakdown: health.completenessBreakdown,
       kpAssociationRate: matchReport.associationRate,
+      kpConfirmedQuestionCount: matchReport.linkedConfirmedQuestions,
+      kpValidQuestionCount: matchReport.inScopeQuestions,
+      kpPendingReviewCount: matchReport.pendingReviewQuestions,
+      kpUnlinkedCount: matchReport.unlinkedQuestions,
+      kpNoMatchCount: matchReport.noMatchQuestions,
+      kpCoverageRate: matchReport.kpCoverage.coverageRate,
+      kpEmptyCount: matchReport.kpCoverage.emptyKps,
+      publicBankStats: matchReport.publicStats,
+      privateBankStats: matchReport.privateStats,
       suggestedMinutes,
     };
   });

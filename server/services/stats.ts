@@ -107,13 +107,16 @@ export function computeCoursePersonalStats(
   const distinctQuestionsPracticed = Number(attemptAgg?.distinct_questions || 0);
   const overallAccuracyRate = totalAttempts > 0 ? Math.round((correctAttempts / totalAttempts) * 100) : null;
 
-  // Visible in-scope question bank count (public + current user's private questions)
+  // Visible in-scope valid question bank count (public + current user's private questions; excludes out_of_scope & disabled)
   const inScopeQuestionCount = (
     db
       .prepare(`
         SELECT COUNT(*) AS c
         FROM questions
-        WHERE course_id = ? AND scope_status != 'out_of_scope' AND (owner_user_id IS NULL OR owner_user_id = ?)
+        WHERE course_id = ?
+          AND COALESCE(scope_status, 'in_scope') != 'out_of_scope'
+          AND COALESCE(quality_status, 'unverified') != 'disabled'
+          AND (owner_user_id IS NULL OR owner_user_id = ?)
       `)
       .get(courseId, userId) as { c: number }
   ).c;
@@ -126,7 +129,8 @@ export function computeCoursePersonalStats(
         JOIN questions q ON qa.question_id = q.id
         WHERE qa.user_id = ? AND qa.course_id = ?
           AND qa.grading_status IN ('graded', 'manual_graded') AND qa.is_correct IS NOT NULL
-          AND q.scope_status != 'out_of_scope'
+          AND COALESCE(q.scope_status, 'in_scope') != 'out_of_scope'
+          AND COALESCE(q.quality_status, 'unverified') != 'disabled'
           AND (q.owner_user_id IS NULL OR q.owner_user_id = ?)
       `)
       .get(userId, courseId, userId) as { c: number }

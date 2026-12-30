@@ -1805,6 +1805,36 @@ const MIGRATIONS: MigrationDef[] = [
       `);
     },
   },
+  {
+    version: '20261230_019_kp_link_management_and_jobs',
+    description: 'Add KP link status metadata (no_match / suggested KP), link review metadata, and multi-currency batch job metering columns',
+    up: (db) => {
+      ensureColumn(db, 'questions', 'kp_link_state', "TEXT NOT NULL DEFAULT 'unassessed'");
+      ensureColumn(db, 'questions', 'suggested_kp_name', "TEXT NOT NULL DEFAULT ''");
+      ensureColumn(db, 'question_knowledge_points', 'reviewed_by_user_id', 'TEXT DEFAULT NULL');
+      ensureColumn(db, 'question_knowledge_points', 'reviewed_at', 'TEXT DEFAULT NULL');
+      ensureColumn(db, 'batch_jobs', 'estimated_cost_usd', 'REAL NOT NULL DEFAULT 0');
+      ensureColumn(db, 'batch_jobs', 'currency', "TEXT NOT NULL DEFAULT 'CNY'");
+      ensureColumn(db, 'batch_jobs', 'actual_tokens', 'INTEGER NOT NULL DEFAULT 0');
+      ensureColumn(db, 'batch_jobs', 'actual_cost', 'REAL NOT NULL DEFAULT 0');
+      ensureColumn(db, 'batch_jobs', 'provider', "TEXT NOT NULL DEFAULT ''");
+
+      // Backfill kp_link_state cleanly from existing confirmed/pending links without altering any link rows
+      db.exec(`
+        UPDATE questions
+        SET kp_link_state = 'linked'
+        WHERE kp_link_state = 'unassessed'
+          AND EXISTS (SELECT 1 FROM question_knowledge_points qkp WHERE qkp.question_id = questions.id AND qkp.status = 'confirmed');
+        UPDATE questions
+        SET kp_link_state = 'pending_review'
+        WHERE kp_link_state = 'unassessed'
+          AND EXISTS (SELECT 1 FROM question_knowledge_points qkp WHERE qkp.question_id = questions.id AND qkp.status = 'pending_review');
+        CREATE INDEX IF NOT EXISTS idx_questions_kp_link_state ON questions(course_id, owner_user_id, kp_link_state);
+        CREATE INDEX IF NOT EXISTS idx_qkp_status_conf ON question_knowledge_points(status, confidence DESC);
+        CREATE INDEX IF NOT EXISTS idx_batch_jobs_course_type ON batch_jobs(course_id, job_type, created_at DESC);
+      `);
+    },
+  },
 ];
 
 export function runMigrations(db: DatabaseSync, dbPath: string, options?: { skipBackup?: boolean }): MigrationResult {

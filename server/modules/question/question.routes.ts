@@ -9,6 +9,7 @@ import {
   saveDrillSessionStateForUser,
 } from './drillProgress.service.ts';
 import {
+  createManualQuestionForUser,
   crossCheckQuestion,
   deleteQuestionForUser,
   generateQuestionDiagram,
@@ -229,6 +230,16 @@ router.get('/course/:courseId/drill-history', (req, res, next) => {
   try {
     const user = requireAuthUser(req);
     res.json(getDrillHistoryForUser(user, req.params.courseId));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/course/:courseId', (req, res, next) => {
+  try {
+    const user = requireAuthUser(req);
+    const created = createManualQuestionForUser(user, req.params.courseId, (req.body || {}) as Record<string, unknown>);
+    res.status(201).json(created);
   } catch (err) {
     next(err);
   }

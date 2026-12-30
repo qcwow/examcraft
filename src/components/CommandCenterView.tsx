@@ -26,6 +26,7 @@ import {
   ClipboardList,
   History,
   Compass,
+  Info,
 } from 'lucide-react';
 import { masteryApi } from '../features/mastery';
 import { studyPlanApi } from '../features/study-plan';
@@ -73,8 +74,31 @@ interface CourseSummary {
     status: string;
     submittedAt: string;
   } | null;
-  bankCompletenessScore: number;
-  kpAssociationRate: number;
+  bankCompletenessScore: number | null;
+  bankCompletenessBreakdown?: {
+    mockReadinessPct: number;
+    targetReadinessPct: number;
+    kpCoveragePct: number;
+    formula: string;
+  };
+  kpAssociationRate: number | null;
+  kpConfirmedQuestionCount?: number;
+  kpValidQuestionCount?: number;
+  kpPendingReviewCount?: number;
+  kpUnlinkedCount?: number;
+  kpNoMatchCount?: number;
+  kpCoverageRate?: number | null;
+  kpEmptyCount?: number;
+  publicBankStats?: {
+    validQuestions: number;
+    confirmedQuestions: number;
+    associationRate: number | null;
+  };
+  privateBankStats?: {
+    validQuestions: number;
+    confirmedQuestions: number;
+    associationRate: number | null;
+  };
   suggestedMinutes: number;
 }
 
@@ -357,10 +381,10 @@ export const CommandCenterView: React.FC<CommandCenterViewProps> = ({
     setRepairingId(courseId);
     setBanner(null);
     try {
-      const res = await masteryApi.repairAll<{ report: { associationRate: number }; tax: { totalKPs: number }; outOfScope: number }>(courseId);
+      const res = await masteryApi.repairAll<{ report: { associationRate: number | null }; tax: { totalKPs: number }; outOfScope: number }>(courseId);
       setBanner({
         type: 'ok',
-        text: `《${courseName}》一键检查修复完成：知识点 ${res.tax.totalKPs} 个，有效题关联率 ${res.report.associationRate}%，已过滤超纲题 ${res.outOfScope} 道。`,
+        text: `《${courseName}》一键检查修复完成：知识点 ${res.tax.totalKPs} 个，有效题关联率 ${res.report.associationRate !== null ? `${res.report.associationRate}%` : '暂无数据'}，已过滤超纲题 ${res.outOfScope} 道。`,
       });
       await load();
       onRefreshCourses();
@@ -815,40 +839,161 @@ export const CommandCenterView: React.FC<CommandCenterViewProps> = ({
                 )}
               </div>
 
-              {/* Visual Progress Bars: Coverage, Mastery, Bank Completeness */}
-              <div className="mt-4 grid grid-cols-3 gap-3">
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="text-slate-500 font-medium">考纲覆盖</span>
-                    <span className="font-extrabold text-slate-900">{c.syllabusCoverageRate}%</span>
+              {/* Visual Progress Bars: Distinct Personal Mastery vs Bank Resource Quality */}
+              <div className="mt-4 space-y-3">
+                {/* 1. Personal Study Progress (Strictly per-user) */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                    <span>我的学习进度</span>
+                    <span>仅统计当前账号</span>
                   </div>
-                  <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
-                    <div className={`h-full rounded-full ${theme.barColor}`} style={{ width: `${Math.min(100, c.syllabusCoverageRate)}%` }} />
+                  <div className="grid grid-cols-2 gap-3">
+                    <div
+                      className="space-y-1"
+                      title="个人考纲覆盖率：当前账号至少练过 1 道题的知识点占全部考点的比例"
+                    >
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-slate-600 font-medium">考纲覆盖</span>
+                        <span className="font-extrabold text-slate-900">{c.syllabusCoverageRate}%</span>
+                      </div>
+                      <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
+                        <div className={`h-full rounded-full ${theme.barColor}`} style={{ width: `${Math.min(100, c.syllabusCoverageRate)}%` }} />
+                      </div>
+                    </div>
+
+                    <div
+                      className="space-y-1"
+                      title="个人综合掌握度：基于当前账号有效作答的正确率、独立做题覆盖面、间隔复测与遗忘曲线加权计算"
+                    >
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-slate-600 font-medium">知识掌握</span>
+                        <span className={`font-extrabold ${masteryTextColor}`}>{c.avgMastery}%</span>
+                      </div>
+                      <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
+                        <div className={`h-full rounded-full ${masteryBarColor}`} style={{ width: `${Math.min(100, c.avgMastery)}%` }} />
+                      </div>
+                    </div>
                   </div>
                 </div>
 
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="text-slate-500 font-medium">知识掌握</span>
-                    <span className={`font-extrabold ${masteryTextColor}`}>{c.avgMastery}%</span>
-                  </div>
-                  <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
-                    <div className={`h-full rounded-full ${masteryBarColor}`} style={{ width: `${Math.min(100, c.avgMastery)}%` }} />
-                  </div>
-                </div>
+                {/* 2. Bank Resource Quality: Two Independent Clickable Progress Bars */}
+                {(() => {
+                  const completenessVal = c.bankCompletenessScore;
+                  const assocVal = c.kpAssociationRate;
+                  const validCnt = c.kpValidQuestionCount ?? c.inScopeQuestionCount;
+                  const confirmedCnt = c.kpConfirmedQuestionCount ?? 0;
+                  const bd = c.bankCompletenessBreakdown;
+                  const completenessTooltip =
+                    completenessVal === null
+                      ? '当前课程有效题库为空（暂无数据）。点击进入题库健康中心导入或补齐题目。'
+                      : `题库完整度 ${completenessVal}%（点击进入题库健康中心）\n计算口径：${bd?.formula || '模考组卷能力 60% + 专项目标储备 25% + 重点知识点覆盖 15%'}${
+                          bd ? `\n当前明细：组卷就绪 ${bd.mockReadinessPct}% · 专项储备 ${bd.targetReadinessPct}% · 必考覆盖 ${bd.kpCoveragePct}%` : ''
+                        }`;
+                  const assocTooltip =
+                    assocVal === null
+                      ? '当前课程有效题库为空（暂无数据）。点击进入知识点关联管理中心。'
+                      : `知识点关联率 ${assocVal}%（${confirmedCnt}/${validCnt}，点击进入知识点关联管理中心）\n计算口径：至少关联 1 个已确认知识点的有效题数 ÷ 有效考纲题总数（一题多点仅计 1 次，已排除超纲与停用题）\n当前明细：待审核 ${c.kpPendingReviewCount ?? 0} 题 · 未关联 ${c.kpUnlinkedCount ?? 0} 题 · 无对应考点 ${c.kpNoMatchCount ?? 0} 题${
+                          c.publicBankStats ? `\n分库统计：公共题库 ${c.publicBankStats.confirmedQuestions}/${c.publicBankStats.validQuestions}` : ''
+                        }${
+                          c.privateBankStats && c.privateBankStats.validQuestions > 0
+                            ? ` · 我的私人题库 ${c.privateBankStats.confirmedQuestions}/${c.privateBankStats.validQuestions}`
+                            : ''
+                        }`;
 
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="text-slate-500 font-medium">题库/关联</span>
-                    <span className="font-extrabold text-slate-800">
-                      {c.bankCompletenessScore}%
-                      <span className="text-[10px] font-normal text-slate-400">/{c.kpAssociationRate}%</span>
-                    </span>
-                  </div>
-                  <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
-                    <div className="h-full rounded-full bg-slate-700" style={{ width: `${Math.min(100, c.bankCompletenessScore)}%` }} />
-                  </div>
-                </div>
+                  const completenessBarCls =
+                    completenessVal === null
+                      ? 'bg-slate-300'
+                      : completenessVal >= 85
+                        ? 'bg-slate-700'
+                        : completenessVal >= 60
+                          ? 'bg-amber-500'
+                          : 'bg-rose-500';
+                  const assocBarCls =
+                    assocVal === null
+                      ? 'bg-slate-300'
+                      : assocVal >= 90
+                        ? 'bg-emerald-500'
+                        : assocVal >= 65
+                          ? 'bg-indigo-500'
+                          : 'bg-amber-500';
+
+                  return (
+                    <div className="rounded-xl border border-slate-100 bg-slate-50/75 px-3 py-2.5 space-y-2">
+                      <div className="flex items-center justify-between text-[10px] font-semibold text-slate-400">
+                        <span>题库资源质量（点击可管理）</span>
+                        <span>
+                          公共 {c.publicBankStats?.validQuestions ?? validCnt} 题
+                          {(c.privateBankStats?.validQuestions ?? 0) > 0 ? ` · 私人 ${c.privateBankStats!.validQuestions} 题` : ''}
+                        </span>
+                      </div>
+
+                      {/* Bar 1: Bank Completeness */}
+                      <button
+                        type="button"
+                        onClick={() => onJump(c.courseId, 'kpmap', { subTab: 'health' })}
+                        title={completenessTooltip}
+                        className="group block w-full text-left space-y-1 rounded-lg -mx-1 px-1 py-0.5 hover:bg-white/90 transition"
+                      >
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                          <span className="inline-flex items-center gap-1 text-slate-600 font-semibold group-hover:text-indigo-700">
+                            题库完整度
+                            <Info className="h-3 w-3 text-slate-400 group-hover:text-indigo-500" />
+                          </span>
+                          <span className="font-extrabold tabular-nums text-slate-800">
+                            {completenessVal !== null ? `${completenessVal}%` : '暂无数据'}
+                          </span>
+                        </div>
+                        <div className="h-1.5 w-full rounded-full bg-slate-200/80 overflow-hidden">
+                          <div
+                            className={`h-full rounded-full transition-all duration-300 ${completenessBarCls}`}
+                            style={{ width: `${completenessVal !== null ? Math.min(100, completenessVal) : 0}%` }}
+                          />
+                        </div>
+                      </button>
+
+                      {/* Bar 2: Knowledge Point Association Rate */}
+                      <button
+                        type="button"
+                        onClick={() => onJump(c.courseId, 'kpmap', { subTab: 'links' })}
+                        title={assocTooltip}
+                        className="group block w-full text-left space-y-1 rounded-lg -mx-1 px-1 py-0.5 hover:bg-white/90 transition"
+                      >
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                          <span className="inline-flex items-center gap-1 text-slate-600 font-semibold group-hover:text-indigo-700">
+                            知识点关联率
+                            <Info className="h-3 w-3 text-slate-400 group-hover:text-indigo-500" />
+                          </span>
+                          <span className="inline-flex items-center gap-2 tabular-nums">
+                            {validCnt > 0 && (
+                              <span className="text-[11px] font-semibold text-slate-500">
+                                {confirmedCnt}/{validCnt}
+                              </span>
+                            )}
+                            <span
+                              className={`font-extrabold ${
+                                assocVal === null
+                                  ? 'text-slate-400'
+                                  : assocVal >= 90
+                                    ? 'text-emerald-600'
+                                    : assocVal >= 65
+                                      ? 'text-indigo-700'
+                                      : 'text-amber-600'
+                              }`}
+                            >
+                              {assocVal !== null ? `${assocVal}%` : '暂无数据'}
+                            </span>
+                          </span>
+                        </div>
+                        <div className="h-1.5 w-full rounded-full bg-slate-200/80 overflow-hidden">
+                          <div
+                            className={`h-full rounded-full transition-all duration-300 ${assocBarCls}`}
+                            style={{ width: `${assocVal !== null ? Math.min(100, assocVal) : 0}%` }}
+                          />
+                        </div>
+                      </button>
+                    </div>
+                  );
+                })()}
               </div>
 
               {/* Clean Borderless 5-Metric Key Strip */}

@@ -683,6 +683,20 @@ export function reviewQuestionShareRequest(
 
   if (publicQuestionId !== questionId) {
     cloneQuestionMediaToPublicCopy(questionId, publicQuestionId);
+    // Carry over any confirmed KP links from the source private question (same course) before auto-linking
+    const confirmedSrcLinks = db
+      .prepare("SELECT kp_id, confidence, match_method, matched_term FROM question_knowledge_points WHERE question_id = ? AND status = 'confirmed'")
+      .all(questionId) as Array<{ kp_id: string; confidence: number; match_method: string; matched_term: string }>;
+    if (confirmedSrcLinks.length > 0) {
+      const insLink = db.prepare(`
+        INSERT OR IGNORE INTO question_knowledge_points (question_id, kp_id, confidence, match_method, status, matched_term, created_at, updated_at)
+        VALUES (?, ?, ?, ?, 'confirmed', ?, ?, ?)
+      `);
+      for (const l of confirmedSrcLinks) {
+        insLink.run(publicQuestionId, l.kp_id, l.confidence, l.match_method, l.matched_term || '共享继承已确认关联', now, now);
+      }
+      db.prepare("UPDATE questions SET kp_link_state = 'linked' WHERE id = ?").run(publicQuestionId);
+    }
     autoLinkQuestion(String(row.course_id), publicQuestionId);
   }
 

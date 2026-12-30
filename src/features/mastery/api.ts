@@ -14,6 +14,46 @@ export const masteryApi = {
     api.patch<{ ok: boolean }>('/api/kp-engine/links', payload),
   aiMatchUnlinked: (courseId: string, limit = 15) =>
     api.post<{ processed: number; matched: number }>(`/api/kp-engine/course/${courseId}/ai-match-unlinked`, { limit }),
+  // KP Association Management Center & Tiered Smart Batch Matching
+  getKpLinks: <T = Record<string, unknown>>(
+    courseId: string,
+    query: Record<string, string | number | undefined> = {}
+  ) => {
+    const sp = new URLSearchParams();
+    for (const [k, v] of Object.entries(query)) {
+      if (v !== undefined && v !== '') sp.set(k, String(v));
+    }
+    const qs = sp.toString();
+    return api.get<T>(`/api/kp-engine/course/${courseId}/links${qs ? `?${qs}` : ''}`);
+  },
+  batchUpdateKpLinks: <T = Record<string, unknown>>(
+    courseId: string,
+    actions: Array<{ questionId: string; kpId: string; status: 'confirmed' | 'rejected' }>
+  ) => api.post<T>(`/api/kp-engine/course/${courseId}/links/batch-update`, { actions }),
+  setQuestionKps: <T = Record<string, unknown>>(
+    questionId: string,
+    payload: { kpIds: string[]; markNoMatch?: boolean; suggestedKpName?: string }
+  ) => api.put<T>(`/api/kp-engine/questions/${questionId}/links`, payload),
+  revokeQuestionKpLink: <T = Record<string, unknown>>(questionId: string, kpId: string) =>
+    api.delete<T>(`/api/kp-engine/questions/${questionId}/links/${kpId}`),
+  rematchQuestion: <T = Record<string, unknown>>(
+    questionId: string,
+    payload: { useAi?: boolean; providerId?: string; modelName?: string } = {}
+  ) => api.post<T>(`/api/kp-engine/questions/${questionId}/rematch`, payload),
+  previewSmartMatch: <T = Record<string, unknown>>(courseId: string, payload: Record<string, unknown> = {}) =>
+    api.post<T>(`/api/kp-engine/course/${courseId}/smart-match/preview`, payload),
+  startSmartMatch: <T = Record<string, unknown>>(courseId: string, payload: Record<string, unknown> = {}) =>
+    api.post<T>(`/api/kp-engine/course/${courseId}/smart-match/start`, payload),
+  getSmartMatchJobs: <T = unknown>(courseId: string) =>
+    api.get<T[]>(`/api/kp-engine/course/${courseId}/smart-match/jobs`),
+  pauseSmartMatchJob: <T = Record<string, unknown>>(jobId: string) =>
+    api.post<T>(`/api/kp-engine/smart-match/jobs/${jobId}/pause`),
+  resumeSmartMatchJob: <T = Record<string, unknown>>(jobId: string) =>
+    api.post<T>(`/api/kp-engine/smart-match/jobs/${jobId}/resume`),
+  cancelSmartMatchJob: <T = Record<string, unknown>>(jobId: string) =>
+    api.post<T>(`/api/kp-engine/smart-match/jobs/${jobId}/cancel`),
+  retrySmartMatchJob: <T = Record<string, unknown>>(jobId: string) =>
+    api.post<T>(`/api/kp-engine/smart-match/jobs/${jobId}/retry-failed`),
   updateScopeRule: (ruleId: string, payload: Record<string, unknown>) =>
     api.put<{ ok: boolean }>(`/api/kp-engine/scope-rules/${ruleId}`, payload),
   createScopeRule: (courseId: string, payload: Record<string, unknown>) =>

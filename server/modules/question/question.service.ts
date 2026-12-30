@@ -462,6 +462,76 @@ ${orig.options.join('\n') || '无'}
   return serializeQuestion(saved);
 }
 
+export function createManualQuestionForUser(
+  user: AuthUser,
+  courseId: string,
+  payload: {
+    type?: string;
+    difficulty?: string;
+    chapterId?: string | null;
+    stem?: string;
+    options?: string[];
+    answer?: string;
+    explanation?: string;
+    knowledgePoints?: string[];
+    tags?: string[];
+    visibility?: 'public' | 'private';
+    conciseAnswer?: string;
+  }
+): SerializedQuestion {
+  assertCourseAccess(user, courseId);
+  const stem = String(payload.stem || '').trim();
+  if (!stem) throw new HttpError(400, '题干不能为空', 'VALIDATION_ERROR');
+  const type = String(payload.type || 'single_choice').trim();
+  const answer = String(payload.answer || '').trim();
+  const options = Array.isArray(payload.options)
+    ? payload.options.map((o) => String(o ?? '').trim())
+    : type === 'true_false'
+      ? ['正确', '错误']
+      : [];
+
+  if (type === 'single_choice' || type === 'multiple_choice') {
+    assertChoiceQuestionValidForVerification({ type, stem, options, answer }, '手动新增选择题');
+  }
+
+  const isPublic = user.role === 'admin' && payload.visibility === 'public';
+  const id = uid();
+  insertQuestionRecord({
+    id,
+    courseId,
+    chapterId: payload.chapterId || null,
+    source: 'manual',
+    type,
+    difficulty: payload.difficulty === 'easy' || payload.difficulty === 'hard' ? payload.difficulty : 'medium',
+    stem,
+    options,
+    answer,
+    rubric: [],
+    explanation: String(payload.explanation || '').trim(),
+    knowledgePoints: Array.isArray(payload.knowledgePoints) ? payload.knowledgePoints.map(String) : [],
+    tags: Array.isArray(payload.tags) ? payload.tags.map(String) : ['手动录入'],
+    verifiedStatus: isPublic ? 'human_verified' : 'unverified',
+    qualityStatus: isPublic ? 'human_verified' : 'unverified',
+    verifyNote: isPublic ? '管理员手动录入' : '学生私人录入',
+    scopeStatus: 'in_scope',
+    isAiGenerated: false,
+    sourceBasis: '手动新增',
+    commonMistake: '',
+    conciseAnswer: String(payload.conciseAnswer || '').trim(),
+    stemHash: computeStemHash(stem),
+    ownerUserId: isPublic ? null : user.id,
+    creatorUserId: user.id,
+    visibility: isPublic ? 'public' : 'private',
+    createdAt: nowIso(),
+  });
+
+  // Automatically link to course knowledge points on manual creation
+  autoLinkQuestion(courseId, id);
+  const saved = findQuestionRowById(id);
+  if (!saved) throw new HttpError(500, '题目保存失败', 'INTERNAL_ERROR');
+  return serializeQuestion(saved);
+}
+
 export function updateQuestionByAdmin(questionId: string, fields: Record<string, unknown>): SerializedQuestion {
   const existing = findQuestionRowById(questionId);
   if (!existing) throw new HttpError(404, '题目不存在', 'NOT_FOUND');
@@ -482,6 +552,8 @@ export function updateQuestionByAdmin(questionId: string, fields: Record<string,
 
   const updated = updateQuestionFields(questionId, fields);
   if (!updated) throw new HttpError(404, '题目不存在', 'NOT_FOUND');
+  // Auto-link only if question does not already have confirmed links (strictly preserves manual confirmations)
+  autoLinkQuestion(String(updated.course_id), questionId, { skipIfConfirmed: true });
   return serializeQuestion(updated);
 }
 

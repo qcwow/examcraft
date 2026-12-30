@@ -8,6 +8,7 @@ import {
   Database,
   Flag,
   Globe,
+  Link2,
   Loader2,
   Lock,
   Play,
@@ -37,6 +38,7 @@ interface QuestionBankViewProps {
   courses: Course[];
   activeCourseId: string | null;
   onPracticeQuestion: (courseId: string, question: Question) => void;
+  onOpenKpLinks?: (courseId: string) => void;
 }
 
 const CATEGORIES: Array<{ id: string; label: string }> = [
@@ -56,6 +58,7 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({
   courses,
   activeCourseId,
   onPracticeQuestion,
+  onOpenKpLinks,
 }) => {
   const [category, setCategory] = useState<string>('all');
   const [courseId, setCourseId] = useState<string>(activeCourseId || 'all');
@@ -199,7 +202,15 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({
               统一检索课程公共题库、你用 AI 生成的专项题/模拟考补题/变式题与收藏题目；优质个人题可一键申请共享给同课程同学（零个人数据泄露）。
             </p>
           </div>
-          <div className="flex items-center gap-3 text-xs shrink-0">
+          <div className="flex flex-wrap items-center gap-2.5 text-xs shrink-0">
+            {onOpenKpLinks && (courseId !== 'all' || courses.length > 0) && (
+              <button
+                onClick={() => onOpenKpLinks(courseId !== 'all' ? courseId : activeCourseId || courses[0].id)}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-500 hover:bg-indigo-400 px-3.5 py-2.5 text-xs font-bold text-white shadow-xs transition"
+              >
+                <Link2 className="h-3.5 w-3.5" /> 智能关联知识点
+              </button>
+            )}
             <div className="rounded-xl bg-white/10 px-3 py-2 text-center">
               <div className="text-base font-bold text-white">{categoryCounts.course_public ?? 0}</div>
               <div className="text-[10px] text-slate-300">课程公共题</div>

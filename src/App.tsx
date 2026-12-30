@@ -110,6 +110,7 @@ export default function App() {
   const [specialtyId, setSpecialtyId] = useState<string | null>(null);
   const [memorizeMode, setMemorizeMode] = useState<string | undefined>(undefined);
   const [openExamId, setOpenExamId] = useState<string | null>(null);
+  const [kpmapSubTab, setKpmapSubTab] = useState<'matrix' | 'links' | 'scope' | 'health'>('matrix');
 
   const isAdmin = currentUser?.role === 'admin';
 
@@ -131,6 +132,7 @@ export default function App() {
     setTextbookChapterId(null);
     setSpecialtyId(null);
     setMemorizeMode(undefined);
+    setKpmapSubTab('matrix');
     setSettingsOpen(false);
     setCourseModalOpen(false);
     setShelfSettingsCourse(null);
@@ -337,6 +339,14 @@ export default function App() {
     }
     if (params?.specialtyId && typeof params.specialtyId === 'string') setSpecialtyId(params.specialtyId);
     if (params?.mode && typeof params.mode === 'string') setMemorizeMode(params.mode);
+    if (tab === 'kpmap') {
+      const st = params?.subTab;
+      if (st === 'matrix' || st === 'links' || st === 'scope' || st === 'health') {
+        setKpmapSubTab(st);
+      } else {
+        setKpmapSubTab('matrix');
+      }
+    }
 
     setActiveTab(tab as NavTab);
     setMobileMenuOpen(false);
@@ -1001,6 +1011,7 @@ export default function App() {
                   setDrillKpId(null);
                   setActiveTab('drill');
                 }}
+                onOpenKpLinks={(cid) => handleJump(cid, 'kpmap', { subTab: 'links' })}
               />
             )}
 
@@ -1040,6 +1051,7 @@ export default function App() {
                 key={`${currentUser.id}-${activeCourse.id}`}
                 course={activeCourse}
                 isAdmin={isAdmin}
+                initialSubTab={kpmapSubTab}
                 onJumpToDrill={(p) => {
                   setDrillKpId(p.kpId || null);
                   setDrillChapterId(p.chapterId || null);

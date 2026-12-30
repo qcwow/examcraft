@@ -323,7 +323,10 @@ export function recomputeSingleKnowledgePointMastery(kpId: string, userId: strin
       SELECT qkp.question_id
       FROM question_knowledge_points qkp
       JOIN questions q ON qkp.question_id = q.id
-      WHERE qkp.kp_id = ? AND qkp.status = 'confirmed' AND q.scope_status != 'out_of_scope'
+      WHERE qkp.kp_id = ?
+        AND qkp.status = 'confirmed'
+        AND COALESCE(q.scope_status, 'in_scope') != 'out_of_scope'
+        AND COALESCE(q.quality_status, 'unverified') != 'disabled'
         AND (q.owner_user_id IS NULL OR q.owner_user_id = ?)
     `)
     .all(kpId, userId) as Array<{ question_id: string }>;
@@ -611,6 +614,62 @@ export function recomputeCourseMasteryForAllUsers(courseId: string): { usersUpda
     updatedKPs = res.updatedKPs;
   }
   return { usersUpdated: userRows.length, updatedKPs };
+}
+
+/**
+ * After KP link changes (confirm, reject, manual edit, revoke, batch match),
+ * recalculate personal KP mastery ONLY for affected users from their own valid historical attempts.
+ * Never mixes accounts and never duplicates attempt counts.
+ */
+export function syncLearningDataAfterKpLinkChange(
+  courseId: string,
+  options?: { questionIds?: string[]; userId?: string; isPrivateOnly?: boolean }
+): { usersUpdated: number; updatedKPs: number } {
+  if (options?.isPrivateOnly && options.userId) {
+    const res = recomputeCourseMastery(courseId, options.userId);
+    return { usersUpdated: 1, updatedKPs: res.updatedKPs };
+  }
+
+  const qIds = Array.from(new Set((options?.questionIds || []).filter(Boolean)));
+  let userIds: string[];
+
+  if (qIds.length > 0 && qIds.length <= 200) {
+    const placeholders = qIds.map(() => '?').join(',');
+    const rows = db
+      .prepare(`
+        SELECT DISTINCT user_id FROM question_attempts
+        WHERE course_id = ? AND question_id IN (${placeholders})
+        UNION
+        SELECT DISTINCT user_id FROM user_kp_mastery
+        WHERE course_id = ?
+      `)
+      .all(courseId, ...qIds, courseId) as Array<{ user_id: string }>;
+    userIds = rows.map((r) => r.user_id).filter(Boolean);
+  } else {
+    const rows = db
+      .prepare(`
+        SELECT DISTINCT user_id FROM question_attempts WHERE course_id = ?
+        UNION
+        SELECT DISTINCT user_id FROM user_kp_mastery WHERE course_id = ?
+      `)
+      .all(courseId, courseId) as Array<{ user_id: string }>;
+    userIds = rows.map((r) => r.user_id).filter(Boolean);
+  }
+
+  if (options?.userId && !userIds.includes(options.userId)) {
+    // Only add if user has any attempts or mastery rows in this course
+    const hasHistory = db
+      .prepare('SELECT 1 FROM question_attempts WHERE user_id = ? AND course_id = ? LIMIT 1')
+      .get(options.userId, courseId);
+    if (hasHistory) userIds.push(options.userId);
+  }
+
+  let updatedKPs = 0;
+  for (const uidVal of userIds) {
+    const res = recomputeCourseMastery(courseId, uidVal);
+    updatedKPs = res.updatedKPs;
+  }
+  return { usersUpdated: userIds.length, updatedKPs };
 }
 
 /**
