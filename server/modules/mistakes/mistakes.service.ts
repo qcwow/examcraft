@@ -1,5 +1,6 @@
 import { nowIso, safeJsonParse } from '../../db.ts';
 import { assertMistakeOwned } from '../../services/permissions.ts';
+import { getQuestionMediaMap } from '../../services/questionMedia.service.ts';
 import { queryMistakeRowsForUser, updateMistakeRecordRow } from './mistakes.repository.ts';
 
 export interface ListMistakesFilter {
@@ -16,6 +17,11 @@ export function listMistakesForUser(userId: string, courseId: string, filter?: L
     category: filter?.category || 'all',
     dueBeforeIso: filter?.dueOnly ? nowIso() : undefined,
   });
+
+  const mediaMap = getQuestionMediaMap(
+    rows.map((r) => String(r.question_id)),
+    true
+  );
 
   return rows.map((r) => ({
     id: String(r.id),
@@ -51,6 +57,8 @@ export function listMistakesForUser(userId: string, courseId: string, filter?: L
       subQuestions: safeJsonParse(String(r.sub_questions_json || '[]'), []),
       verifiedStatus: String(r.verified_status || 'unverified'),
       verifyNote: String(r.verify_note || ''),
+      media: mediaMap.get(String(r.question_id)) || [],
+      needsImage: Boolean(r.needs_image),
     },
   }));
 }

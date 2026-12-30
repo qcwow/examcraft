@@ -24,6 +24,7 @@ import {
   type Question,
 } from '../types';
 import { RichContent } from './RichContent';
+import { MissingImageNotice, QuestionMedia } from '../shared/components/QuestionMedia';
 import { QuestionVerifyBar } from './QuestionVerifyBar';
 import { QuestionAiDrawer, SelectionAskPopover, type SelectionAskRequest } from './QuestionAiDrawer';
 import { MaterialSubScoresView, parseMaterialAnswers } from './MaterialAnalysisSection';
@@ -317,6 +318,11 @@ export const MistakesView: React.FC<MistakesViewProps> = ({
 
                 {/* Stem */}
                 <RichContent content={m.question.stem} />
+                <QuestionMedia media={m.question.media} role={['stem', 'option', 'sub_question']} compact />
+                {m.question.needsImage &&
+                  !(m.question.media || []).some((x) => x.role === 'stem' || x.role === 'option' || x.role === 'sub_question') && (
+                    <MissingImageNotice reason={m.question.missingImageReason} />
+                  )}
 
                 {/* Error Attribution Editor */}
                 <div className="grid grid-cols-1 md:grid-cols-12 gap-2 rounded-xl bg-slate-50 border border-slate-200/80 p-3 text-xs items-center">

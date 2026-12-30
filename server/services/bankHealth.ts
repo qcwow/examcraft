@@ -5,6 +5,7 @@ import {
   type ChoiceAnomalyCategory,
   type ChoiceQualityAuditItem,
 } from './choiceOptionQuality.ts';
+import { scanMissingImageQuestions, type MissingImageAuditItem } from './questionMedia.service.ts';
 import { normalizeTerm } from './kpMatcher.ts';
 import { detectCourseProfile } from './courseProfiles.ts';
 
@@ -70,6 +71,15 @@ export interface BankHealthReport {
     type: string;
     stemPreview: string;
   }>;
+  missingImageSummary: {
+    hasMediaCount: number;
+    needsImageCount: number;
+    textCompleteWithDiagramTermsCount: number;
+    reviewRecommendedCount: number;
+    autoRecoverableCount: number;
+    manualUploadNeededCount: number;
+  };
+  missingImageAuditItems: MissingImageAuditItem[];
   choiceQualitySummary: {
     totalChoiceQuestions: number;
     anomalyCount: number;
@@ -337,6 +347,7 @@ export function analyzeBankHealth(courseId: string): BankHealthReport {
   const estimatedCostCny = Number(((estimatedTokens / 1000) * 0.003).toFixed(2));
 
   const choiceScan = scanQuestionBankChoiceQuality({ courseId });
+  const missingImgScan = scanMissingImageQuestions({ courseId });
 
   return {
     courseId,
@@ -356,7 +367,20 @@ export function analyzeBankHealth(courseId: string): BankHealthReport {
     duplicateGroups,
     missingAnswerOrExplanation: missingAnswerOrExplanation.slice(0, 60),
     misclassifiedQuestions: misclassifiedQuestions.slice(0, 60),
-    missingImageQuestions: missingImageQuestions.slice(0, 60),
+    missingImageQuestions: missingImgScan.items.slice(0, 60).map((it) => ({
+      questionId: it.questionId,
+      type: it.type,
+      stemPreview: it.stemPreview,
+    })),
+    missingImageSummary: {
+      hasMediaCount: missingImgScan.hasMediaCount,
+      needsImageCount: missingImgScan.needsImageCount,
+      textCompleteWithDiagramTermsCount: missingImgScan.textCompleteWithDiagramTermsCount,
+      reviewRecommendedCount: missingImgScan.reviewRecommendedCount,
+      autoRecoverableCount: missingImgScan.autoRecoverableCount,
+      manualUploadNeededCount: missingImgScan.manualUploadNeededCount,
+    },
+    missingImageAuditItems: missingImgScan.items.slice(0, 80),
     choiceQualitySummary: {
       totalChoiceQuestions: choiceScan.totalChoiceQuestionsScanned,
       anomalyCount: choiceScan.anomalyCount,

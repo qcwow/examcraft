@@ -245,7 +245,9 @@ function syncChaptersFromMaterial(materialId: string, courseId: string, title: s
 
 async function runSinglePdfOcrJob(job: OcrJob): Promise<void> {
   const mat = db
-    .prepare('SELECT id, course_id, title, category, file_path, raw_text, ocr_total_pages FROM materials WHERE id = ?')
+    .prepare(
+      "SELECT id, course_id, title, category, file_path, raw_text, ocr_total_pages, COALESCE(visibility, 'public') AS visibility, owner_user_id FROM materials WHERE id = ?"
+    )
     .get(job.materialId) as
     | {
         id: string;
@@ -255,6 +257,8 @@ async function runSinglePdfOcrJob(job: OcrJob): Promise<void> {
         file_path: string;
         raw_text: string;
         ocr_total_pages: number;
+        visibility: string;
+        owner_user_id: string | null;
       }
     | undefined;
 
@@ -291,6 +295,12 @@ async function runSinglePdfOcrJob(job: OcrJob): Promise<void> {
         totalPages: detectedPages,
         token: aiSettings.mineruToken,
         modelVersion: aiSettings.mineruModelVersion,
+        mediaContext: {
+          materialId: mat.id,
+          courseId: mat.course_id,
+          visibility: mat.visibility === 'private' ? 'private' : 'public',
+          ownerUserId: mat.owner_user_id || null,
+        },
         onProgress: (extracted, _total) => {
           if (isCancelled()) return;
           const progressPage = Math.min(endPage, startPage - 1 + extracted);

@@ -292,6 +292,23 @@ export const RichContent: React.FC<RichContentProps> = React.memo(({ content, cl
         remarkPlugins={[remarkGfm, remarkMath]}
         rehypePlugins={[rehypeKatex, rehypeHighlight]}
         components={{
+          img({ src, alt, ...props }) {
+            if (!src) return null;
+            return (
+              <span className="my-2.5 block print:break-inside-avoid">
+                <img
+                  src={src}
+                  alt={alt || '教材/题目原图'}
+                  loading="lazy"
+                  className="max-h-[460px] w-auto max-w-full rounded-xl border border-slate-200 bg-white p-1 shadow-xs object-contain"
+                  {...props}
+                />
+                {alt && alt !== '教材/题目原图' && (
+                  <span className="mt-1 block text-center text-[11px] text-slate-500">{alt}</span>
+                )}
+              </span>
+            );
+          },
           pre({ children, ...props }) {
             // Unwrap <pre> when rendering a Mermaid diagram so it doesn't get trapped inside a dark code box
             const child = React.Children.toArray(children)[0] as React.ReactElement<{ className?: string; children?: React.ReactNode }> | undefined;

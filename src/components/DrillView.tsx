@@ -56,6 +56,7 @@ import {
   type QuestionType,
 } from '../types';
 import { RichContent } from './RichContent';
+import { MissingImageNotice, QuestionMedia } from '../shared/components/QuestionMedia';
 import { AnswerPhoto, ReferenceDiagram } from './AnswerMedia';
 import { QuestionVerifyBar } from './QuestionVerifyBar';
 import { QuestionAiDrawer, SelectionAskPopover, type SelectionAskRequest } from './QuestionAiDrawer';
@@ -1420,6 +1421,18 @@ export const DrillView: React.FC<DrillViewProps> = ({
                 {/* Stem */}
                 <div className="text-base">
                   <RichContent content={currentQ.stem} />
+                  <QuestionMedia media={currentQ.media} role={['stem', 'sub_question']} />
+                  {currentQ.needsImage &&
+                    !(currentQ.media || []).some((m) => m.role === 'stem' || m.role === 'option' || m.role === 'sub_question') && (
+                      <MissingImageNotice
+                        reason={currentQ.missingImageReason}
+                        onSkip={() => {
+                          if (activeIdx + 1 < filteredQuestions.length) {
+                            setCurrentQuestionId(filteredQuestions[activeIdx + 1].id);
+                          }
+                        }}
+                      />
+                    )}
                 </div>
 
                 {/* Answer Input Area */}
@@ -1463,6 +1476,7 @@ export const DrillView: React.FC<DrillViewProps> = ({
                             </span>
                             <div className="flex-1 text-sm">
                               <RichContent content={opt.replace(/^[A-F][.、\s]+/i, '')} />
+                              <QuestionMedia media={currentQ.media} role="option" optionKey={letter} compact />
                             </div>
                           </button>
                         );
@@ -1496,6 +1510,7 @@ export const DrillView: React.FC<DrillViewProps> = ({
                             </span>
                             <div className="flex-1 text-sm">
                               <RichContent content={opt.replace(/^[A-F][.、\s]+/i, '')} />
+                              <QuestionMedia media={currentQ.media} role="option" optionKey={letter} compact />
                             </div>
                           </button>
                         );
@@ -1771,11 +1786,13 @@ export const DrillView: React.FC<DrillViewProps> = ({
                     <div className="rounded-xl bg-white p-4 border border-slate-200/80 space-y-2">
                       <div className="text-xs font-bold text-emerald-700">标准答案</div>
                       <RichContent content={currentQ.answer || currentRes.standardAnswer} className="text-sm" />
+                      <QuestionMedia media={currentQ.media} role="reference_answer" />
                       <ReferenceDiagram key={currentQ.id} question={currentQ} />
                       {(currentQ.explanation || currentRes.explanation) && (
                         <>
                           <div className="text-xs font-bold text-slate-500 pt-2">详细解析</div>
                           <RichContent content={currentQ.explanation || currentRes.explanation} className="text-sm" />
+                          <QuestionMedia media={currentQ.media} role="explanation" />
                         </>
                       )}
                     </div>

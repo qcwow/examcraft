@@ -44,6 +44,50 @@ export type QuestionQualityStatus =
   | 'disabled';
 export type QuestionSharePolicy = 'course_shared' | 'private';
 
+export type QuestionMediaRole = 'stem' | 'option' | 'sub_question' | 'explanation' | 'reference_answer';
+export type ImageReviewStatus = 'none' | 'needs_image' | 'recovered' | 'verified' | 'text_complete';
+
+export interface QuestionMediaItem {
+  id: string;
+  questionId: string;
+  courseId: string;
+  role: QuestionMediaRole;
+  optionKey?: string;
+  subQuestionId?: string;
+  sortOrder: number;
+  caption: string;
+  altText: string;
+  url: string;
+  mimeType: string;
+  fileSize: number;
+  width: number | null;
+  height: number | null;
+  sourceMaterialId?: string | null;
+  sourcePage?: number | null;
+  sourceQuestionNo?: string;
+  extractionMethod: string;
+  visibility: 'public' | 'private';
+  createdAt?: string;
+}
+
+export interface MaterialMediaItem {
+  id: string;
+  materialId: string;
+  courseId: string;
+  pageNumber: number | null;
+  sortOrder: number;
+  originalRef: string;
+  caption: string;
+  contextText: string;
+  url: string;
+  mimeType: string;
+  fileSize: number;
+  width: number | null;
+  height: number | null;
+  extractionMethod: string;
+  createdAt?: string;
+}
+
 export interface QuestionFeedbackItem {
   id: string;
   questionId: string;
@@ -111,6 +155,13 @@ export interface Question {
   keywords?: string[];
   memoryTip?: string;
   textbookRef?: string;
+  media?: QuestionMediaItem[];
+  needsImage?: boolean;
+  missingImageReason?: string;
+  imageReviewStatus?: ImageReviewStatus;
+  sourceMaterialId?: string | null;
+  sourcePage?: number | null;
+  sourceQuestionNo?: string;
   createdAt?: string;
 }
 

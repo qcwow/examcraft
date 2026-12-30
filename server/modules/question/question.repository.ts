@@ -6,6 +6,12 @@ import {
   assertChoiceQuestionValidForVerification,
   isChoiceQuestionStructurallyValid,
 } from '../../services/choiceOptionQuality.ts';
+import {
+  cloneQuestionMediaToPublicCopy,
+  containsLargeInlineBase64Image,
+  getQuestionMediaMap,
+  listQuestionMedia,
+} from '../../services/questionMedia.service.ts';
 import { autoLinkQuestion } from '../../services/kpMatcher.ts';
 import { HttpError } from '../../services/permissions.ts';
 import type { GradeOutcome, QuestionBankFilter, QuestionListFilter, SerializedQuestion, SubQuestionDef } from './question.types.ts';
@@ -109,6 +115,13 @@ export function serializeQuestion(row: Record<string, unknown>, includeLinks = t
     keywords: safeJsonParse<string[]>(String(row.keywords_json || '[]'), []),
     memoryTip: String(row.memory_tip || ''),
     textbookRef: String(row.textbook_ref || ''),
+    media: includeLinks ? listQuestionMedia(id, true) : undefined,
+    needsImage: Boolean(row.needs_image),
+    missingImageReason: String(row.missing_image_reason || ''),
+    imageReviewStatus: String(row.image_review_status || 'none') as SerializedQuestion['imageReviewStatus'],
+    sourceMaterialId: row.source_material_id ? String(row.source_material_id) : null,
+    sourcePage: row.source_page !== null && row.source_page !== undefined ? Number(row.source_page) : null,
+    sourceQuestionNo: row.source_question_no ? String(row.source_question_no) : undefined,
     createdAt: String(row.created_at),
   };
 }
@@ -127,6 +140,7 @@ export function listVisibleQuestions(filter: QuestionListFilter): SerializedQues
     'q.course_id = ?',
     "((q.owner_user_id IS NULL AND COALESCE(q.visibility, 'public') = 'public') OR q.owner_user_id = ?)",
     "COALESCE(q.quality_status, 'unverified') != 'disabled'",
+    'COALESCE(q.needs_image, 0) = 0',
   ];
   const params: string[] = [filter.courseId, filter.userId];
 
@@ -188,23 +202,28 @@ export function listVisibleQuestions(filter: QuestionListFilter): SerializedQues
     linkMap.set(lr.question_id, arr);
   }
 
-  return rows
-    .filter((r) =>
-      isChoiceQuestionStructurallyValid({
-        type: String(r.type || ''),
-        stem: String(r.stem || ''),
-        options: r.options_json,
-        answer: String(r.answer || ''),
-      })
-    )
-    .map((r) => {
-      const q = serializeQuestion(r, false);
-      const links = linkMap.get(q.id) || [];
-      q.linkedKps = links;
-      const confirmedNames = links.filter((l) => l.status === 'confirmed').map((l) => l.kpName);
-      if (confirmedNames.length > 0) q.knowledgePoints = confirmedNames;
-      return q;
-    });
+  const validRows = rows.filter((r) =>
+    isChoiceQuestionStructurallyValid({
+      type: String(r.type || ''),
+      stem: String(r.stem || ''),
+      options: r.options_json,
+      answer: String(r.answer || ''),
+    })
+  );
+  const mediaMap = getQuestionMediaMap(
+    validRows.map((r) => String(r.id)),
+    true
+  );
+
+  return validRows.map((r) => {
+    const q = serializeQuestion(r, false);
+    const links = linkMap.get(q.id) || [];
+    q.linkedKps = links;
+    const confirmedNames = links.filter((l) => l.status === 'confirmed').map((l) => l.kpName);
+    if (confirmedNames.length > 0) q.knowledgePoints = confirmedNames;
+    q.media = mediaMap.get(q.id) || [];
+    return q;
+  });
 }
 
 export interface InsertQuestionParams {
@@ -251,6 +270,9 @@ export interface InsertQuestionParams {
 }
 
 export function insertQuestionRecord(p: InsertQuestionParams): void {
+  if (containsLargeInlineBase64Image(p.stem)) {
+    throw new HttpError(400, '禁止将大体积 Base64 图片直接写入题干，请通过独立媒体接口上传题目图片', 'INLINE_BASE64_FORBIDDEN');
+  }
   const visibility = p.visibility || (p.ownerUserId ? 'private' : 'public');
   const creatorUserId = p.creatorUserId !== undefined ? p.creatorUserId : p.ownerUserId;
   const shareStatus = p.shareStatus || (visibility === 'pending_review' ? 'pending_review' : 'none');
@@ -660,6 +682,7 @@ export function reviewQuestionShareRequest(
   });
 
   if (publicQuestionId !== questionId) {
+    cloneQuestionMediaToPublicCopy(questionId, publicQuestionId);
     autoLinkQuestion(String(row.course_id), publicQuestionId);
   }
 

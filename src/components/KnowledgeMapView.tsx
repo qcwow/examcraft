@@ -19,6 +19,8 @@ import {
   Trash2,
 } from 'lucide-react';
 import { masteryApi } from '../features/mastery';
+import { mediaApi } from '../shared/api/media';
+import { AdminQuestionMediaManager } from '../shared/components/QuestionMedia';
 import { useAiPageContext } from '../features/ai-agent';
 import {
   MASTERY_STATUS_META,
@@ -124,6 +126,34 @@ interface BankHealth {
   missingAnswerOrExplanation: Array<{ questionId: string; type: string; stemPreview: string; missingAnswer: boolean; missingExplanation: boolean }>;
   misclassifiedQuestions: Array<{ questionId: string; currentType: string; suggestedType: string; reason: string; stemPreview: string }>;
   missingImageQuestions: Array<{ questionId: string; type: string; stemPreview: string }>;
+  missingImageSummary?: {
+    hasMediaCount: number;
+    needsImageCount: number;
+    textCompleteWithDiagramTermsCount: number;
+    reviewRecommendedCount: number;
+    autoRecoverableCount: number;
+    manualUploadNeededCount: number;
+  };
+  missingImageAuditItems?: Array<{
+    questionId: string;
+    courseId: string;
+    courseName: string;
+    type: string;
+    stemPreview: string;
+    needsImage: boolean;
+    currentNeedsImageFlag: boolean;
+    matchedCues: string[];
+    reason: string;
+    mediaCount: number;
+    recoverableMaterialMedia: Array<{
+      materialMediaId: string;
+      materialId: string;
+      pageNumber: number | null;
+      caption: string;
+      score: number;
+      url: string;
+    }>;
+  }>;
   choiceQualitySummary?: {
     totalChoiceQuestions: number;
     anomalyCount: number;
@@ -451,6 +481,44 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
       if (applied.rollbackFileName) setLastChoiceRollbackFile(applied.rollbackFileName);
       setEditingChoiceId(null);
       setMsg({ type: 'ok', text: `已确认修复题目（${item.questionId.slice(0, 8)}），并生成自动备份与回滚清单。` });
+      await loadAll();
+      onRefreshCourse();
+    } catch (err) {
+      setMsg({ type: 'err', text: (err as Error).message });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleRunMissingImageGovernance = async () => {
+    setBusy('missing-img-gov');
+    setMsg(null);
+    try {
+      const preview = await mediaApi.runMissingImageGovernance({
+        courseId: course.id,
+        autoRecoverFromMaterials: true,
+        dryRun: true,
+      });
+      if (preview.markedNeedsImageCount === 0 && preview.autoRecoveredCount === 0) {
+        setMsg({ type: 'ok', text: '本课程当前无未处理的缺图题。' });
+        return;
+      }
+      if (
+        !confirm(
+          `将对本课程执行缺图治理：可从已上传原资料恢复 ${preview.autoRecoveredCount} 题，标记 ${preview.markedNeedsImageCount} 题为「缺失必要原图（暂停进入自动组卷与常规刷题）」。执行前会自动备份数据库，绝不编造图片。确认执行？`
+        )
+      ) {
+        return;
+      }
+      const res = await mediaApi.runMissingImageGovernance({
+        courseId: course.id,
+        autoRecoverFromMaterials: true,
+        dryRun: false,
+      });
+      setMsg({
+        type: 'ok',
+        text: `缺图治理完成：从原始资料恢复 ${res.autoRecoveredCount} 题，标记 ${res.markedNeedsImageCount} 题进入人工补图列表（已自动备份数据库）。`,
+      });
       await loadAll();
       onRefreshCourse();
     } catch (err) {
@@ -1384,6 +1452,120 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
               </table>
             </div>
           </div>
+
+          {/* Missing-Image Governance & Manual Upload Workbench */}
+          {health.missingImageSummary && (
+            <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">
+                    题目原图与历史缺图治理工作台（缺图 {health.missingImageSummary.needsImageCount} 题）
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    区分必要原图题与文字完整题；优先从已上传原始资料恢复真图，严禁 AI 编造原图。标记为缺图的题目自动暂停进入自动组卷与常规刷题推荐，已有试卷中跳过不计错。
+                  </p>
+                </div>
+                {isAdmin && health.missingImageSummary.needsImageCount > 0 && (
+                  <button
+                    onClick={handleRunMissingImageGovernance}
+                    disabled={busy !== null}
+                    className="rounded-xl bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700"
+                  >
+                    执行缺图治理与原资料恢复
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-wrap gap-2 text-xs">
+                <span className="rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 font-semibold text-emerald-800">
+                  已配图/Mermaid：{health.missingImageSummary.hasMediaCount}
+                </span>
+                <span className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 font-semibold text-rose-800">
+                  缺失必要原图：{health.missingImageSummary.needsImageCount}
+                </span>
+                <span className="rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1 font-semibold text-indigo-800">
+                  可从原资料恢复：{health.missingImageSummary.autoRecoverableCount}
+                </span>
+                <span className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1 font-semibold text-amber-800">
+                  待人工补图：{health.missingImageSummary.manualUploadNeededCount}
+                </span>
+                <span className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 font-semibold text-slate-600">
+                  文字完整免配图：{health.missingImageSummary.textCompleteWithDiagramTermsCount}
+                </span>
+              </div>
+
+              {(health.missingImageAuditItems || []).length === 0 ? (
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 px-4 py-3 text-xs font-semibold text-emerald-800">
+                  ✅ 本课程无缺失必要原图的题目！
+                </div>
+              ) : (
+                <div className="space-y-3 max-h-[540px] overflow-y-auto pr-1">
+                  {(health.missingImageAuditItems || []).slice(0, 25).map((item) => (
+                    <div key={item.questionId} className="rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 text-xs space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-mono text-[11px] text-slate-500">{item.questionId.slice(0, 8)}</span>
+                          <span className="rounded bg-slate-200 px-1.5 py-0.5 font-semibold text-slate-700">
+                            {QUESTION_TYPE_META[item.type as QuestionType]?.label || item.type}
+                          </span>
+                          <span
+                            className={`rounded px-1.5 py-0.5 font-semibold ${
+                              item.currentNeedsImageFlag ? 'bg-amber-100 text-amber-800' : 'bg-rose-100 text-rose-700'
+                            }`}
+                          >
+                            {item.currentNeedsImageFlag ? '已暂停推荐 · 待补图' : '检出缺图 · 待标记'}
+                          </span>
+                          {item.matchedCues.map((cue, idx) => (
+                            <span key={idx} className="rounded bg-white border border-slate-200 px-1.5 py-0.5 text-[10px] text-slate-600">
+                              {cue}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="text-slate-800 leading-relaxed">{item.stemPreview}</div>
+                      {item.recoverableMaterialMedia.length > 0 && isAdmin && (
+                        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-indigo-200 bg-indigo-50/60 p-2">
+                          <span className="font-semibold text-indigo-800">匹配到已上传资料原图：</span>
+                          {item.recoverableMaterialMedia.map((cand) => (
+                            <button
+                              key={cand.materialMediaId}
+                              type="button"
+                              disabled={busy !== null}
+                              onClick={async () => {
+                                setBusy(`attach-${item.questionId}`);
+                                try {
+                                  await mediaApi.attachMaterialMedia(item.questionId, {
+                                    materialMediaId: cand.materialMediaId,
+                                    role: 'stem',
+                                    caption: cand.caption,
+                                  });
+                                  await loadAll();
+                                } finally {
+                                  setBusy(null);
+                                }
+                              }}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-white border border-indigo-300 px-2 py-1 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-100"
+                            >
+                              <img src={cand.url} alt="" className="h-6 w-8 rounded object-contain bg-slate-50" />
+                              采用（第{cand.pageNumber ?? '?'}页 · 匹配度{cand.score}）
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      {isAdmin && (
+                        <AdminQuestionMediaManager
+                          questionId={item.questionId}
+                          media={[]}
+                          needsImage={true}
+                          onChanged={loadAll}
+                        />
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Empty Must-Exam KPs */}
           {health.emptyMustExamKPs.length > 0 && (

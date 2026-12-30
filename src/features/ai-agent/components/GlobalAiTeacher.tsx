@@ -37,6 +37,9 @@ import {
   X,
 } from 'lucide-react';
 import { RichContent } from '../../../components/RichContent';
+import { mediaApi } from '../../../shared/api/media';
+import { QuestionMedia } from '../../../shared/components/QuestionMedia';
+import type { QuestionMediaItem } from '../../../../shared/contracts/index';
 import type {
   AiPageContext,
   AiProviderId,
@@ -192,6 +195,7 @@ export const GlobalAiTeacher: React.FC<{
   const [input, setInput] = useState('');
   const [quotedText, setQuotedText] = useState('');
   const [images, setImages] = useState<PendingImageAttachment[]>([]);
+  const [contextQuestionMedia, setContextQuestionMedia] = useState<QuestionMediaItem[]>([]);
   const [includeQuestionImage, setIncludeQuestionImage] = useState(false);
   const [streaming, setStreaming] = useState(false);
   const [streamingText, setStreamingText] = useState('');
@@ -699,6 +703,30 @@ export const GlobalAiTeacher: React.FC<{
   const badge = providerShortBadge(selectedProvider);
   const quickPrompts = useMemo(() => getQuickPromptsForPage(effectiveContext), [effectiveContext]);
   const visionBlocked = (images.length > 0 || includeQuestionImage) && currentTeacherInfo && !currentTeacherInfo.supportsVision;
+
+  useEffect(() => {
+    const qId = effectiveContext.questionId;
+    if (!qId) {
+      setContextQuestionMedia([]);
+      return;
+    }
+    let cancelled = false;
+    mediaApi
+      .listQuestionMedia(qId, false)
+      .then((res) => {
+        if (!cancelled) {
+          setContextQuestionMedia(
+            (res.items || []).filter((m) => m.role === 'stem' || m.role === 'option' || m.role === 'sub_question')
+          );
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setContextQuestionMedia([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveContext.questionId]);
 
   const isDesktopFloating = layout === 'floating' && !isMobile;
 
@@ -1614,6 +1642,30 @@ export const GlobalAiTeacher: React.FC<{
                   <button type="button" onClick={() => setPageSnapshotPreview(null)} className="hover:text-rose-600">
                     <X className="h-3 w-3" />
                   </button>
+                </div>
+              )}
+
+              {/* Auto-attached Question Original Stem Media Preview + Vision Capability Notice */}
+              {contextQuestionMedia.length > 0 && (
+                <div className="rounded-lg border border-indigo-200/80 bg-indigo-50/40 px-2.5 py-2 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 text-[10px]">
+                    <span className="font-bold text-indigo-800">
+                      当前题含 {contextQuestionMedia.length} 张原图（{currentTeacherInfo?.supportsVision ? '提问时自动附带识图' : '当前模型不支持看图'}）
+                    </span>
+                    {!currentTeacherInfo?.supportsVision && teachersState?.teachers.find((t) => t.ready && t.supportsVision) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const vt = teachersState.teachers.find((t) => t.ready && t.supportsVision);
+                          if (vt) void handleSelectTeacher(vt.providerId, vt.defaultModel);
+                        }}
+                        className="rounded bg-indigo-600 px-2 py-0.5 font-bold text-white shrink-0"
+                      >
+                        切换识图老师
+                      </button>
+                    )}
+                  </div>
+                  <QuestionMedia media={contextQuestionMedia} compact />
                 </div>
               )}
 

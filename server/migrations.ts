@@ -1731,6 +1731,80 @@ const MIGRATIONS: MigrationDef[] = [
       `);
     },
   },
+  {
+    version: '20261230_018_question_media_and_assets',
+    description:
+      'Add persistent question_media and material_media asset tables, missing-image audit metadata columns, and media access indexes',
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS material_media (
+          id TEXT PRIMARY KEY,
+          material_id TEXT NOT NULL,
+          course_id TEXT NOT NULL,
+          page_number INTEGER DEFAULT NULL,
+          sort_order INTEGER NOT NULL DEFAULT 0,
+          original_ref TEXT DEFAULT '',
+          caption TEXT DEFAULT '',
+          context_text TEXT DEFAULT '',
+          storage_path TEXT NOT NULL,
+          mime_type TEXT NOT NULL DEFAULT 'image/png',
+          file_size INTEGER NOT NULL DEFAULT 0,
+          width INTEGER DEFAULT NULL,
+          height INTEGER DEFAULT NULL,
+          extraction_method TEXT NOT NULL DEFAULT 'unknown',
+          bbox_json TEXT DEFAULT NULL,
+          visibility TEXT NOT NULL DEFAULT 'public',
+          owner_user_id TEXT DEFAULT NULL,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (material_id) REFERENCES materials(id) ON DELETE CASCADE,
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS question_media (
+          id TEXT PRIMARY KEY,
+          question_id TEXT NOT NULL,
+          course_id TEXT NOT NULL,
+          role TEXT NOT NULL CHECK(role IN ('stem', 'option', 'sub_question', 'explanation', 'reference_answer')),
+          option_key TEXT DEFAULT '',
+          sub_question_id TEXT DEFAULT '',
+          sort_order INTEGER NOT NULL DEFAULT 0,
+          caption TEXT DEFAULT '',
+          alt_text TEXT DEFAULT '',
+          storage_path TEXT NOT NULL,
+          mime_type TEXT NOT NULL DEFAULT 'image/png',
+          file_size INTEGER NOT NULL DEFAULT 0,
+          width INTEGER DEFAULT NULL,
+          height INTEGER DEFAULT NULL,
+          source_material_id TEXT DEFAULT NULL,
+          source_page INTEGER DEFAULT NULL,
+          source_question_no TEXT DEFAULT '',
+          extraction_method TEXT NOT NULL DEFAULT 'manual_upload',
+          bbox_json TEXT DEFAULT NULL,
+          visibility TEXT NOT NULL DEFAULT 'public',
+          owner_user_id TEXT DEFAULT NULL,
+          uploaded_by_user_id TEXT DEFAULT NULL,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE,
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE
+        );
+      `);
+
+      ensureColumn(db, 'questions', 'needs_image', 'INTEGER NOT NULL DEFAULT 0');
+      ensureColumn(db, 'questions', 'missing_image_reason', "TEXT DEFAULT ''");
+      ensureColumn(db, 'questions', 'image_review_status', "TEXT NOT NULL DEFAULT 'none'");
+      ensureColumn(db, 'questions', 'source_material_id', 'TEXT DEFAULT NULL');
+      ensureColumn(db, 'questions', 'source_page', 'INTEGER DEFAULT NULL');
+      ensureColumn(db, 'questions', 'source_question_no', "TEXT DEFAULT ''");
+
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_question_media_q_role ON question_media(question_id, role, sort_order ASC);
+        CREATE INDEX IF NOT EXISTS idx_question_media_course ON question_media(course_id, visibility, owner_user_id);
+        CREATE INDEX IF NOT EXISTS idx_material_media_mat_page ON material_media(material_id, page_number, sort_order ASC);
+        CREATE INDEX IF NOT EXISTS idx_material_media_course ON material_media(course_id, visibility, owner_user_id);
+        CREATE INDEX IF NOT EXISTS idx_questions_needs_image ON questions(course_id, needs_image, image_review_status);
+      `);
+    },
+  },
 ];
 
 export function runMigrations(db: DatabaseSync, dbPath: string, options?: { skipBackup?: boolean }): MigrationResult {

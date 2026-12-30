@@ -8,10 +8,12 @@ const DATA_DIR = path.resolve(process.cwd(), process.env.EXAMCRAFT_DATA_DIR || '
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(path.join(DATA_DIR, 'uploads'), { recursive: true });
 fs.mkdirSync(path.join(DATA_DIR, 'backups'), { recursive: true });
+fs.mkdirSync(path.join(DATA_DIR, 'media'), { recursive: true });
 
 export const DB_PATH = path.join(DATA_DIR, 'review.db');
 export const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 export const BACKUPS_DIR = path.join(DATA_DIR, 'backups');
+export const MEDIA_DIR = path.join(DATA_DIR, 'media');
 
 export const db = new DatabaseSync(DB_PATH);
 

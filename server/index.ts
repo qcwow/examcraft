@@ -16,6 +16,7 @@ import specialtiesRoutes from './routes/specialties.ts';
 import studyHubRoutes from './routes/studyHub.ts';
 import aiUsageRoutes from './routes/aiUsage.ts';
 import questionAiRoutes from './routes/questionAi.ts';
+import mediaRoutes from './routes/media.ts';
 import { aiAgentRoutes } from './modules/ai-agent/index.ts';
 import { resumePendingOcrJobs } from './services/ocr.ts';
 import { AiQuotaExceededError } from './services/aiMetering.ts';
@@ -183,6 +184,7 @@ app.use('/api/specialties', specialtiesRoutes);
 app.use('/api/hub', studyHubRoutes);
 app.use('/api/ai-usage', aiUsageRoutes);
 app.use('/api/question-ai', questionAiRoutes);
+app.use('/api/media', mediaRoutes);
 app.use('/api/ai-agent', aiAgentRoutes);
 
 // Serve built frontend in production

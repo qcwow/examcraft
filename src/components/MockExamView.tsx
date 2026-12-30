@@ -46,6 +46,7 @@ import {
   type QuestionSharePolicy,
 } from '../types';
 import { RichContent } from './RichContent';
+import { MissingImageNotice, QuestionMedia } from '../shared/components/QuestionMedia';
 import { AnswerPhoto, ReferenceDiagram } from './AnswerMedia';
 import { QuestionVerifyBar } from './QuestionVerifyBar';
 import { QuestionAiDrawer, SelectionAskPopover, type SelectionAskRequest } from './QuestionAiDrawer';
@@ -1288,6 +1289,11 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
                   </div>
 
                   <RichContent content={q.stem} />
+                  <QuestionMedia media={q.media} role={['stem', 'sub_question']} hideAnswerMedia={!isGraded} />
+                  {q.needsImage &&
+                    !(q.media || []).some((m) => m.role === 'stem' || m.role === 'option' || m.role === 'sub_question') && (
+                      <MissingImageNotice reason={q.missingImageReason} />
+                    )}
 
                   {/* Options / Answer input */}
                   {q.type === 'single_choice' && (
@@ -1316,6 +1322,13 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
                             </span>
                             <div className="flex-1">
                               <RichContent content={opt.replace(/^[A-F][.、\s]+/i, '')} />
+                              <QuestionMedia
+                                media={q.media}
+                                role="option"
+                                optionKey={letter}
+                                compact
+                                hideAnswerMedia={!isGraded}
+                              />
                             </div>
                           </button>
                         );
@@ -1347,6 +1360,13 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
                             </span>
                             <div className="flex-1">
                               <RichContent content={opt.replace(/^[A-F][.、\s]+/i, '')} />
+                              <QuestionMedia
+                                media={q.media}
+                                role="option"
+                                optionKey={letter}
+                                compact
+                                hideAnswerMedia={!isGraded}
+                              />
                             </div>
                           </button>
                         );
@@ -1495,6 +1515,7 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
                       <div className="border-t border-slate-200 pt-2.5">
                         <div className="text-xs font-bold text-emerald-700 mb-1">标准答案</div>
                         <RichContent content={q.answer || ''} className="text-xs" />
+                        <QuestionMedia media={q.media} role="reference_answer" />
                         <ReferenceDiagram key={q.id} question={q} />
                       </div>
 
@@ -1502,6 +1523,7 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
                         <div className="border-t border-slate-200 pt-2.5">
                           <div className="text-xs font-bold text-slate-600 mb-1">解析与知识点回顾</div>
                           <RichContent content={q.explanation || item.knowledgeReviewMarkdown || ''} className="text-xs" />
+                          <QuestionMedia media={q.media} role="explanation" />
                         </div>
                       )}
 

@@ -11,6 +11,18 @@ import { truncateText } from '../services/retrieval.ts';
 import { autoLinkQuestion } from '../services/kpMatcher.ts';
 import { computeStemHash } from '../services/bankHealth.ts';
 import { inspectChoiceQuestion } from '../services/choiceOptionQuality.ts';
+import {
+  extractDocxMedia,
+  extractPdfMedia,
+  extractPptxMedia,
+  saveScannedImageAsMaterialMedia,
+} from '../services/mediaExtractor.ts';
+import {
+  assessQuestionImageDependency,
+  attachMaterialMediaToQuestion,
+  listMaterialMediaForUser,
+  stripLargeInlineBase64FromStem,
+} from '../services/questionMedia.service.ts';
 import { getReqUser } from '../shared/authContext.ts';
 import { getShanghaiDate } from '../services/time.ts';
 import { HttpError } from '../services/permissions.ts';
@@ -271,11 +283,10 @@ router.post('/course/:courseId/upload', upload.single('file'), async (req, res, 
     const parsed = await parseUploadedFile(file.path, originalName);
 
     const isPdf = parsed.fileType === 'pdf';
+    const isDocx = parsed.fileType === 'docx';
+    const isPptx = parsed.fileType === 'pptx';
+    const isImageUpload = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'tif', 'tiff'].includes(parsed.fileType);
     const savedFileName = isPdf ? path.basename(file.path) : '';
-
-    if (!isPdf) {
-      await fs.unlink(file.path).catch(() => {});
-    }
 
     if (parsed.needsOcr && isPdf) {
       const totalPages = parsed.pageOrSlideCount || (await getPdfPageCount(file.path)) || 1;
@@ -313,7 +324,7 @@ router.post('/course/:courseId/upload', upload.single('file'), async (req, res, 
     }
 
     if (!parsed.text || parsed.text.length < 5) {
-      if (isPdf) await fs.unlink(file.path).catch(() => {});
+      await fs.unlink(file.path).catch(() => {});
       res.status(400).json({ error: '未能从文件中提取到有效文字内容，请确认文件是否清晰或未加密。' });
       return;
     }
@@ -334,7 +345,38 @@ router.post('/course/:courseId/upload', upload.single('file'), async (req, res, 
       uploadedByUserId: user.id,
     });
 
-    res.status(201).json(result);
+    let extractedImageCount = 0;
+    const mediaCtx = {
+      materialId: result.id,
+      courseId,
+      visibility: visibility === 'private' ? ('private' as const) : ('public' as const),
+      ownerUserId,
+    };
+    try {
+      if (isPdf) {
+        const imgs = await extractPdfMedia({ pdfPath: file.path, pagesText: parsed.pagesText, ctx: mediaCtx });
+        extractedImageCount = imgs.length;
+      } else if (isDocx) {
+        const buf = await fs.readFile(file.path);
+        const imgs = await extractDocxMedia(buf, mediaCtx);
+        extractedImageCount = imgs.length;
+      } else if (isPptx) {
+        const buf = await fs.readFile(file.path);
+        const imgs = await extractPptxMedia(buf, mediaCtx);
+        extractedImageCount = imgs.length;
+      } else if (isImageUpload) {
+        const img = await saveScannedImageAsMaterialMedia(file.path, originalName, parsed.text, mediaCtx);
+        extractedImageCount = img ? 1 : 0;
+      }
+    } catch (mediaErr) {
+      console.warn(`[MediaExtract] Failed extracting media for material=${result.id}:`, (mediaErr as Error).message);
+    } finally {
+      if (!isPdf) {
+        await fs.unlink(file.path).catch(() => {});
+      }
+    }
+
+    res.status(201).json({ ...result, extractedImageCount });
   } catch (err) {
     if (file) await fs.unlink(file.path).catch(() => {});
     next(err);
@@ -538,6 +580,19 @@ router.post('/:id/extract-questions', async (req, res, next) => {
     }
 
     const excerpt = truncateText(mat.raw_text, 10000);
+    const matMediaList = listMaterialMediaForUser(user, mat.id);
+    const matMediaCatalog =
+      matMediaList.length > 0
+        ? `\n【本资料已提取原图清单（如题目依赖原图，请通过 mediaRefs 关联对应 materialMediaId，严禁编造或内联 Base64）】\n` +
+          matMediaList
+            .slice(0, 40)
+            .map(
+              (m) =>
+                `- mediaId="${m.id}" | 第${m.pageNumber ?? '?'}页 | 标题="${m.caption}" | 上下文="${m.contextText.slice(0, 80)}"`
+            )
+            .join('\n')
+        : '';
+
     const parsed = await chatJSON<{
       questions: Array<{
         type: string;
@@ -548,6 +603,15 @@ router.post('/:id/extract-questions', async (req, res, next) => {
         rubric?: string[];
         explanation?: string;
         knowledgePoints?: string[];
+        sourcePage?: number;
+        sourceQuestionNo?: string;
+        mediaRefs?: Array<{
+          materialMediaId: string;
+          role?: 'stem' | 'option' | 'sub_question' | 'explanation' | 'reference_answer';
+          optionKey?: string;
+          subQuestionId?: string;
+          caption?: string;
+        }>;
       }>;
     }>([
       { role: 'system', content: STEM_SYSTEM_PROMPT },
@@ -556,6 +620,7 @@ router.post('/:id/extract-questions', async (req, res, next) => {
         content: `请将下面这份往年试题/习题文档《${mat.title}》中的题目提取为结构化题库（最多提取 15 道代表性题目；若原卷没有标准答案或解析，请你作为教授补全准确答案、采分点 rubric 与详细解析）。
 允许的 type 值：single_choice, multiple_choice, true_false, fill_blank, short_answer, analysis, calculation, programming。
 单选题答案只写单个字母（如 "A"），多选题写字母组合（如 "ABC"），判断题写 "正确" 或 "错误"。
+如题目含图示且在下方原图清单中有对应原图，请在 mediaRefs 中关联；若无对应原图，切勿编造图片或输出 Base64。${matMediaCatalog}
 
 【试题文本】
 ${excerpt}
@@ -571,7 +636,10 @@ ${excerpt}
       "answer": "A",
       "rubric": ["采分点1", "采分点2"],
       "explanation": "详细解析",
-      "knowledgePoints": ["知识点1"]
+      "knowledgePoints": ["知识点1"],
+      "sourcePage": 1,
+      "sourceQuestionNo": "1",
+      "mediaRefs": []
     }
   ]
 }`,
@@ -592,21 +660,32 @@ ${excerpt}
     const isPrivateMat = mat.visibility === 'private';
     const qOwnerId = isPrivateMat || user.role !== 'admin' ? user.id : null;
     const qVisibility = qOwnerId ? 'private' : 'public';
+    const validMatMediaIds = new Set(matMediaList.map((m) => m.id));
 
     const insertQ = db.prepare(`
-      INSERT INTO questions (id, course_id, chapter_id, source, type, difficulty, stem, options_json, answer, rubric_json, explanation, knowledge_points_json, tags_json, source_basis, stem_hash, owner_user_id, visibility, creator_user_id, created_at)
-      VALUES (?, ?, NULL, 'extracted_past_exam', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO questions (
+        id, course_id, chapter_id, source, type, difficulty, stem, options_json, answer, rubric_json,
+        explanation, knowledge_points_json, tags_json, source_basis, stem_hash, owner_user_id,
+        visibility, creator_user_id, needs_image, missing_image_reason, image_review_status,
+        source_material_id, source_page, source_question_no, created_at
+      )
+      VALUES (?, ?, NULL, 'extracted_past_exam', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     const now = nowIso();
     let count = 0;
     let skippedInvalid = 0;
+    let attachedImagesCount = 0;
+    let flaggedNeedsImageCount = 0;
+
     for (const q of parsed.questions || []) {
       if (!q.stem || !q.answer) continue;
+      const { cleaned: cleanStem } = stripLargeInlineBase64FromStem(q.stem);
+      if (!cleanStem) continue;
       const qType = allowedTypes.has(q.type) ? q.type : 'short_answer';
       let opts = Array.isArray(q.options) ? q.options.map((o) => String(o ?? '').trim()) : [];
       if (qType === 'single_choice' || qType === 'multiple_choice') {
-        const check = inspectChoiceQuestion({ type: qType, stem: q.stem, options: opts, answer: String(q.answer) });
+        const check = inspectChoiceQuestion({ type: qType, stem: cleanStem, options: opts, answer: String(q.answer) });
         if (!check.valid) {
           if (check.repairability === 'auto_high' && check.proposedOptions) {
             opts = check.proposedOptions;
@@ -616,6 +695,16 @@ ${excerpt}
           }
         }
       }
+      const validRefs = (Array.isArray(q.mediaRefs) ? q.mediaRefs : []).filter(
+        (ref) => ref && typeof ref.materialMediaId === 'string' && validMatMediaIds.has(ref.materialMediaId)
+      );
+      const imgAssessment = assessQuestionImageDependency({
+        stem: cleanStem,
+        options: opts,
+        mediaCount: validRefs.length,
+      });
+      if (imgAssessment.needsImage) flaggedNeedsImageCount += 1;
+
       const diff = q.difficulty === 'easy' || q.difficulty === 'hard' ? q.difficulty : 'medium';
       const qId = uid();
       insertQ.run(
@@ -623,7 +712,7 @@ ${excerpt}
         mat.course_id,
         qType,
         diff,
-        q.stem,
+        cleanStem,
         JSON.stringify(opts),
         String(q.answer),
         JSON.stringify(Array.isArray(q.rubric) ? q.rubric : []),
@@ -631,17 +720,51 @@ ${excerpt}
         JSON.stringify(Array.isArray(q.knowledgePoints) ? q.knowledgePoints : []),
         JSON.stringify(['往年真题', mat.title]),
         `提取自往年真题：${mat.title}`,
-        computeStemHash(q.stem),
+        computeStemHash(cleanStem),
         qOwnerId,
         qVisibility,
         user.id,
+        imgAssessment.needsImage ? 1 : 0,
+        imgAssessment.needsImage ? imgAssessment.reason : '',
+        imgAssessment.needsImage ? 'needs_image' : validRefs.length > 0 ? 'recovered' : 'none',
+        mat.id,
+        typeof q.sourcePage === 'number' && Number.isFinite(q.sourcePage) ? Math.floor(q.sourcePage) : null,
+        typeof q.sourceQuestionNo === 'string' ? q.sourceQuestionNo.slice(0, 40) : '',
         now
       );
+
+      for (let mIdx = 0; mIdx < validRefs.length; mIdx++) {
+        const ref = validRefs[mIdx];
+        try {
+          attachMaterialMediaToQuestion({
+            materialMediaId: ref.materialMediaId,
+            questionId: qId,
+            role: ref.role || 'stem',
+            optionKey: ref.optionKey,
+            subQuestionId: ref.subQuestionId,
+            sortOrder: mIdx,
+            caption: ref.caption,
+            sourceQuestionNo: typeof q.sourceQuestionNo === 'string' ? q.sourceQuestionNo : undefined,
+            extractionMethod: 'past_exam_extract',
+            uploadedByUserId: user.id,
+          });
+          attachedImagesCount += 1;
+        } catch {
+          // ignore
+        }
+      }
+
       autoLinkQuestion(mat.course_id, qId);
       count += 1;
     }
 
-    res.json({ ok: true, extractedCount: count, skippedInvalidCount: skippedInvalid });
+    res.json({
+      ok: true,
+      extractedCount: count,
+      skippedInvalidCount: skippedInvalid,
+      attachedImagesCount,
+      flaggedNeedsImageCount,
+    });
   } catch (err) {
     next(err);
   }

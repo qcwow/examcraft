@@ -11,6 +11,7 @@ import {
 } from '../../db.ts';
 import { runWithAiContext } from '../../infrastructure/ai/metering.ts';
 import { computeStemHash } from '../../services/bankHealth.ts';
+import { getQuestionMediaMap } from '../../services/questionMedia.service.ts';
 import { buildCourseContext } from '../../services/courseContext.ts';
 import { assertCourseAccess, assertCourseManage, getCourseRowById, getEffectiveCourseConfigForUser, getEffectiveExamDateForUser } from '../../services/coursePermissions.ts';
 import { runAiQuestionQualityGate } from '../../services/questionQuality.ts';
@@ -168,6 +169,11 @@ export function getExamDetailForUser(userId: string, examId: string) {
       ? rawJobStatus
       : 'idle';
 
+  const mediaMap = getQuestionMediaMap(
+    items.map((row) => String(row.question_id)),
+    showAnswers
+  );
+
   return {
     id: exam.id,
     courseId: exam.course_id,
@@ -250,6 +256,10 @@ export function getExamDetailForUser(userId: string, examId: string) {
         codeVerificationStatus: row.code_verification_status || 'not_applicable',
         commonMistake: showAnswers ? row.common_mistake || '' : '',
         sourceBasis: row.source_basis || '',
+        media: mediaMap.get(String(row.question_id)) || [],
+        needsImage: Boolean(row.needs_image),
+        missingImageReason: String(row.missing_image_reason || ''),
+        imageReviewStatus: String(row.image_review_status || 'none'),
       },
     })),
   };

@@ -1,3 +1,4 @@
+import type { ImageReviewStatus, QuestionMediaItem } from '../../../shared/contracts/index.ts';
 import type { GradeOutcome, SubQuestionDef } from '../../services/grading.ts';
 
 export type { GradeOutcome, SubQuestionDef };
@@ -49,6 +50,13 @@ export interface SerializedQuestion {
   keywords: string[];
   memoryTip: string;
   textbookRef: string;
+  media?: QuestionMediaItem[];
+  needsImage?: boolean;
+  missingImageReason?: string;
+  imageReviewStatus?: ImageReviewStatus;
+  sourceMaterialId?: string | null;
+  sourcePage?: number | null;
+  sourceQuestionNo?: string;
   createdAt: string;
 }
 

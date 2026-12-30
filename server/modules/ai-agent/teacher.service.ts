@@ -34,6 +34,7 @@ import {
   type GlobalMessageRecord,
 } from '../../services/globalTutorStore.ts';
 import { HttpError } from '../../services/permissions.ts';
+import { loadQuestionMediaForAi } from '../../services/questionMedia.service.ts';
 import { sanitizeControlledUiAction } from '../../services/systemHelpCatalog.ts';
 import { runAgentTool } from './tools/toolExecutor.ts';
 import { AGENT_TOOLS, findAgentTool } from './tools/toolRegistry.ts';
@@ -336,17 +337,19 @@ export async function streamGlobalTeacherReply(params: SendTeacherMessageParams)
   // Hydrate server-verified authorized page context (including real formal mock exam lock!)
   const hydrated = hydratePageContextForUser(user, effectivePageContext, effectiveUserPrompt);
 
-  // Prepare image attachments
-  const attachments: Array<{ type: 'image'; mimeType: string; data: string; label?: string }> = [];
+  // Prepare image attachments with strict role separation:
+  // 1) Question original stem/option/sub_question images (auto-attached when model supports vision!)
+  // 2) Student-uploaded images & student's own answer photo
+  const userUploadedAttachments: Array<{ type: 'image'; mimeType: string; data: string; label?: string }> = [];
   if (Array.isArray(params.images)) {
     for (const img of params.images.slice(0, 4)) {
       if (img && typeof img.data === 'string' && img.data.length > 0) {
         const parsed = parseDataUrlImage(img.data);
-        attachments.push({
+        userUploadedAttachments.push({
           type: 'image',
           mimeType: parsed?.mimeType || img.mimeType || 'image/png',
           data: parsed?.data || img.data,
-          label: img.label || '上传图片',
+          label: img.label || '学生上传图片',
         });
       }
     }
@@ -354,23 +357,56 @@ export async function streamGlobalTeacherReply(params: SendTeacherMessageParams)
   if (params.includeQuestionImage && hydrated.questionUserImageData) {
     const parsed = parseDataUrlImage(hydrated.questionUserImageData);
     if (parsed) {
-      attachments.push({
+      userUploadedAttachments.push({
         type: 'image',
         mimeType: parsed.mimeType,
         data: parsed.data,
-        label: '当前题目作答图',
+        label: '学生作答照片',
       });
     }
   }
 
-  // Verify vision support BEFORE calling model — never silently drop images!
-  if (attachments.length > 0 && !runtime.supportsVision) {
+  const questionStemMedia = hydrated.questionId
+    ? loadQuestionMediaForAi(hydrated.questionId, {
+        includeStem: true,
+        includeReferenceAnswer: false, // Never auto-leak reference answer diagrams to student chat!
+        maxImages: 4,
+      })
+    : [];
+
+  // Verify vision support BEFORE calling model — never silently drop student-uploaded images!
+  if (userUploadedAttachments.length > 0 && !runtime.supportsVision) {
     const visionTeacher = teachersView.teachers.find((t) => t.ready && t.supportsVision && t.providerId !== runtime.providerId);
     const hint = visionTeacher
       ? `请点击顶部切换至支持图片理解的「${visionTeacher.displayName}」后再发送图片。`
       : '请管理员在系统设置中启用支持视觉理解的模型（如 Google Gemini）。';
     throw new HttpError(400, `当前老师「${runtime.displayName} (${runtime.modelName})」不支持图片识别。${hint}`, 'VISION_NOT_SUPPORTED');
   }
+
+  const attachments: Array<{ type: 'image'; mimeType: string; data: string; label?: string }> = [];
+  let visionLimitationNotice = '';
+
+  if (questionStemMedia.length > 0) {
+    if (runtime.supportsVision) {
+      for (const qm of questionStemMedia) {
+        const parsed = parseDataUrlImage(qm.dataUrl);
+        if (parsed) {
+          attachments.push({
+            type: 'image',
+            mimeType: parsed.mimeType,
+            data: parsed.data,
+            label: `【${qm.roleLabel}】${qm.caption ? ` ${qm.caption}` : ''}`.trim(),
+          });
+        }
+      }
+    } else {
+      const visionTeacher = teachersView.teachers.find((t) => t.ready && t.supportsVision && t.providerId !== runtime.providerId);
+      visionLimitationNotice = visionTeacher
+        ? `本题包含 ${questionStemMedia.length} 张题目原图，但当前模型「${runtime.displayName} (${runtime.modelName})」不支持视觉理解，无法读取题图。请切换至「${visionTeacher.displayName}」以看图讲解。`
+        : `本题包含 ${questionStemMedia.length} 张题目原图，但当前模型「${runtime.displayName} (${runtime.modelName})」不支持视觉理解，无法读取题图。`;
+    }
+  }
+  attachments.push(...userUploadedAttachments);
 
   // Sync conversation metadata (provider/model/title)
   const shouldUpdateTitle = conv.messageCount === 0 && effectiveUserPrompt.length > 0;
@@ -431,7 +467,7 @@ export async function streamGlobalTeacherReply(params: SendTeacherMessageParams)
   }
   const recentHistory = priorHistory.slice(-10);
 
-  const systemPrompt = buildTeacherSystemPrompt({
+  const baseSystemPrompt = buildTeacherSystemPrompt({
     teacherName: runtime.displayName,
     teachingMode: params.teachingMode || 'auto',
     examLockActive: hydrated.examLockActive,
@@ -442,6 +478,11 @@ export async function streamGlobalTeacherReply(params: SendTeacherMessageParams)
     conversationSummary: convSummary,
     userRole: user.role,
   });
+  const systemPrompt = visionLimitationNotice
+    ? `${baseSystemPrompt}\n\n【重要视觉限制】${visionLimitationNotice} 严禁编造或臆测图片中的拓扑、数值或图形细节；请先在回答开头明确告知学生当前模型不支持看图并建议切换视觉模型，再仅针对文字部分给予启发。`
+    : attachments.length > 0
+      ? `${baseSystemPrompt}\n\n【多模态图片角色说明】本轮消息附带的图片按标签严格区分：标有「【题目原图】/【选项图示】/【子问题图示】」的是题目本身图形，标有「学生上传图片/学生作答照片」的是学生手写或上传图片，请勿混淆。`
+      : baseSystemPrompt;
 
   const llmMessages: UnifiedChatMessage[] = [{ role: 'system', content: systemPrompt }];
   for (const h of recentHistory) {
@@ -460,8 +501,11 @@ export async function streamGlobalTeacherReply(params: SendTeacherMessageParams)
     .join('\n\n');
 
   if (attachments.length > 0) {
+    const attachmentManifest = attachments
+      .map((a, idx) => `图${idx + 1}：${a.label || '附带图片'}`)
+      .join('；');
     const parts: ContentPart[] = [
-      { type: 'text', text: finalUserText || '请帮我分析这张图片。' },
+      { type: 'text', text: `${finalUserText || '请帮我分析这张图片。'}\n\n[附带图片角色清单：${attachmentManifest}]` },
       ...attachments.map((a): ContentPart => ({
         type: 'image_url',
         image_url: { url: `data:${a.mimeType};base64,${a.data}` },

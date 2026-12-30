@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { drillApi } from '../api';
 import { RichContent } from '../../../components/RichContent';
+import { AdminQuestionMediaManager, MissingImageNotice, QuestionMedia } from '../../../shared/components/QuestionMedia';
 import { QUESTION_TYPE_META, type AuthUser, type Course, type Question, type QuestionQualityStatus } from '../../../shared/types';
 
 const QUALITY_META: Record<QuestionQualityStatus, { label: string; cls: string }> = {
@@ -411,6 +412,11 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({
                 {/* Stem preview */}
                 <div className="text-sm text-slate-800 leading-relaxed">
                   <RichContent content={expanded ? q.stem : q.stem.slice(0, 260) + (q.stem.length > 260 ? '…' : '')} />
+                  <QuestionMedia media={q.media} role={['stem', 'option', 'sub_question']} compact />
+                  {q.needsImage &&
+                    !(q.media || []).some((m) => m.role === 'stem' || m.role === 'option' || m.role === 'sub_question') && (
+                      <MissingImageNotice reason={q.missingImageReason} />
+                    )}
                 </div>
 
                 {/* Knowledge points */}
@@ -437,11 +443,23 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({
                     <div className="pt-2 border-t border-slate-200">
                       <span className="font-bold text-emerald-700">标准答案：</span>
                       <span className="text-slate-800">{q.answer}</span>
+                      <QuestionMedia media={q.media} role="reference_answer" compact />
                     </div>
                     {q.explanation && (
                       <div>
                         <div className="font-bold text-slate-700 mb-1">详细解析：</div>
                         <RichContent content={q.explanation} />
+                        <QuestionMedia media={q.media} role="explanation" compact />
+                      </div>
+                    )}
+                    {(currentUser.role === 'admin' || q.ownerUserId === currentUser.id) && (
+                      <div className="pt-2">
+                        <AdminQuestionMediaManager
+                          questionId={q.id}
+                          media={q.media}
+                          needsImage={q.needsImage}
+                          onChanged={loadBank}
+                        />
                       </div>
                     )}
                     {q.sourceBasis && (

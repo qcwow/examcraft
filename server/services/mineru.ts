@@ -3,7 +3,7 @@ import { promisify } from 'node:util';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import JSZip from 'jszip';
+import { extractMinerUZipWithMedia, type MaterialMediaContext } from './mediaExtractor.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -118,31 +118,23 @@ async function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-async function downloadAndExtractMarkdown(zipUrl: string): Promise<string> {
+async function downloadAndExtractMarkdown(
+  zipUrl: string,
+  mediaContext?: MaterialMediaContext,
+  pageOffset = 0
+): Promise<{ markdown: string; mediaCount: number }> {
   const resp = await fetch(zipUrl, { signal: AbortSignal.timeout(120000) });
   if (!resp.ok) {
     throw new Error(`下载 MinerU 解析结果 ZIP 失败 (${resp.status})`);
   }
   const arrayBuf = await resp.arrayBuffer();
-  const zip = await JSZip.loadAsync(arrayBuf);
-
-  // Prefer full.md, else any .md file inside the zip
-  const mdName =
-    Object.keys(zip.files).find((k) => /(^|\/)full\.md$/i.test(k)) ||
-    Object.keys(zip.files).find((k) => k.toLowerCase().endsWith('.md'));
-
-  if (!mdName) {
-    throw new Error('MinerU 返回的 ZIP 包中未找到 Markdown 文件');
-  }
-
-  const md = await zip.files[mdName].async('string');
-  // Strip local relative image references like ![](images/xxx.jpg) that cannot load without extracted assets
-  return md.replace(/!\[[^\]]*\]\(images\/[^)]+\)\s*/g, '').trim();
+  const { markdown, media } = await extractMinerUZipWithMedia(arrayBuf, mediaContext, pageOffset);
+  return { markdown, mediaCount: media.length };
 }
 
 /**
  * Parse an entire PDF (any length — auto-splits >180 pages into parallel chunks!)
- * using MinerU v4 Cloud GPU Precision API.
+ * using MinerU v4 Cloud GPU Precision API, preserving and persisting all extracted images!
  */
 export async function parsePdfWithMinerU(params: {
   pdfPath: string;
@@ -151,10 +143,11 @@ export async function parsePdfWithMinerU(params: {
   totalPages: number;
   token: string;
   modelVersion: 'vlm' | 'pipeline';
+  mediaContext?: MaterialMediaContext;
   onProgress?: (extractedPages: number, totalPages: number) => void;
   isCancelled?: () => boolean;
 }): Promise<string> {
-  const { pdfPath, startPage, endPage, totalPages, token, modelVersion, onProgress, isCancelled } = params;
+  const { pdfPath, startPage, endPage, totalPages, token, modelVersion, mediaContext, onProgress, isCancelled } = params;
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'examcraft-mineru-'));
 
   try {
@@ -260,20 +253,28 @@ export async function parsePdfWithMinerU(params: {
       }
     }
 
-    // Step 4: Download & extract full.md for each chunk in original page order
+    // Step 4: Download & extract full.md + embedded images for each chunk in original page order
     const mdParts: string[] = [];
+    let totalExtractedImages = 0;
     for (const chunk of chunks) {
       const matched = results.find((r) => r.data_id === chunk.dataId || r.file_name === chunk.fileName);
       if (!matched?.full_zip_url) {
         throw new Error(`未获取到分片 ${chunk.fileName} 的解析结果链接`);
       }
       console.log(`[MinerU] Downloading ZIP for ${chunk.fileName}...`);
-      const md = await downloadAndExtractMarkdown(matched.full_zip_url);
+      const { markdown: md, mediaCount } = await downloadAndExtractMarkdown(
+        matched.full_zip_url,
+        mediaContext,
+        Math.max(0, chunk.startPage - 1)
+      );
+      totalExtractedImages += mediaCount;
       if (md) mdParts.push(md);
     }
 
     const combined = mdParts.join('\n\n---\n\n').trim();
-    console.log(`[MinerU] Batch ${batchId} complete! Total markdown chars: ${combined.length}`);
+    console.log(
+      `[MinerU] Batch ${batchId} complete! Total markdown chars: ${combined.length}, preserved images: ${totalExtractedImages}`
+    );
     return combined;
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});

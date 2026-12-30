@@ -36,7 +36,10 @@ export function findExamItemsWithQuestions(examId: string): Array<Record<string,
               q.code_verification_status, q.common_mistake, q.source_basis, q.owner_user_id,
               COALESCE(q.visibility, 'public') AS visibility,
               COALESCE(q.share_status, 'none') AS share_status,
-              q.shared_from_question_id
+              q.shared_from_question_id,
+              COALESCE(q.needs_image, 0) AS needs_image,
+              COALESCE(q.missing_image_reason, '') AS missing_image_reason,
+              COALESCE(q.image_review_status, 'none') AS image_review_status
        FROM exam_items ei
        JOIN questions q ON ei.question_id = q.id
        WHERE ei.exam_id = ?
@@ -71,6 +74,7 @@ export function findVisibleCourseQuestionsByType(courseId: string, type: string,
       FROM questions
       WHERE course_id = ? AND type = ? AND scope_status != 'out_of_scope'
         AND COALESCE(quality_status, 'unverified') != 'disabled'
+        AND COALESCE(needs_image, 0) = 0
         AND ((owner_user_id IS NULL AND COALESCE(visibility, 'public') = 'public') OR owner_user_id = ?)
     `)
     .all(courseId, type, userId) as Array<{
@@ -116,6 +120,7 @@ export function findShareablePublicQuestionsByType(courseId: string, type: strin
       WHERE course_id = ? AND type = ? AND scope_status != 'out_of_scope'
         AND owner_user_id IS NULL AND COALESCE(visibility, 'public') = 'public'
         AND COALESCE(quality_status, 'unverified') != 'disabled'
+        AND COALESCE(needs_image, 0) = 0
       ORDER BY CASE COALESCE(quality_status, 'unverified')
                  WHEN 'human_verified' THEN 1
                  WHEN 'corrected' THEN 2
@@ -169,6 +174,7 @@ export function isQuestionPublicShareable(questionId: string, courseId: string):
       WHERE id = ? AND course_id = ?
         AND owner_user_id IS NULL AND COALESCE(visibility, 'public') = 'public'
         AND COALESCE(quality_status, 'unverified') != 'disabled'
+        AND COALESCE(needs_image, 0) = 0
       LIMIT 1
     `)
     .get(questionId, courseId) as { type: string; stem: string; options_json: string; answer: string } | undefined;

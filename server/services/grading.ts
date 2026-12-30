@@ -29,6 +29,7 @@ export interface SubScoreOutcome {
 export type GradeFailureCategory =
   | 'none'
   | 'unanswered'
+  | 'missing_image_exempt'
   | 'vision_unsupported'
   | 'photo_unreadable'
   | 'model_invalid_output'
