@@ -1,4 +1,5 @@
 import { db, runInTransaction, uid, withDbRetry } from '../../db.ts';
+import { isChoiceQuestionStructurallyValid } from '../../services/choiceOptionQuality.ts';
 
 export function findExamRowById(examId: string): Record<string, unknown> | undefined {
   return db.prepare('SELECT * FROM exams WHERE id = ?').get(examId) as Record<string, unknown> | undefined;
@@ -62,9 +63,9 @@ export function findVisibleCourseQuestionsForPreflight(courseId: string, userId:
 }
 
 export function findVisibleCourseQuestionsByType(courseId: string, type: string, userId: string) {
-  return db
+  const rows = db
     .prepare(`
-      SELECT id, chapter_id, type, difficulty, stem, source, verified_status,
+      SELECT id, chapter_id, type, difficulty, stem, options_json, answer, source, verified_status,
              COALESCE(quality_status, 'unverified') AS quality_status, scope_status,
              owner_user_id, COALESCE(visibility, 'public') AS visibility
       FROM questions
@@ -78,6 +79,8 @@ export function findVisibleCourseQuestionsByType(courseId: string, type: string,
     type: string;
     difficulty: string;
     stem: string;
+    options_json: string;
+    answer: string;
     source: string;
     verified_status: string;
     quality_status: string;
@@ -85,6 +88,14 @@ export function findVisibleCourseQuestionsByType(courseId: string, type: string,
     owner_user_id: string | null;
     visibility: string;
   }>;
+  return rows.filter((r) =>
+    isChoiceQuestionStructurallyValid({
+      type: r.type,
+      stem: r.stem,
+      options: r.options_json,
+      answer: r.answer,
+    })
+  );
 }
 
 export function findShareablePublicQuestionsByType(courseId: string, type: string): Array<{
@@ -96,9 +107,9 @@ export function findShareablePublicQuestionsByType(courseId: string, type: strin
   verified_status: string;
   knowledge_points_json: string;
 }> {
-  return db
+  const rows = db
     .prepare(`
-      SELECT id, type, stem, scope_status,
+      SELECT id, type, stem, options_json, answer, scope_status,
              COALESCE(quality_status, 'unverified') AS quality_status,
              verified_status, knowledge_points_json
       FROM questions
@@ -118,11 +129,21 @@ export function findShareablePublicQuestionsByType(courseId: string, type: strin
     id: string;
     type: string;
     stem: string;
+    options_json: string;
+    answer: string;
     scope_status: string;
     quality_status: string;
     verified_status: string;
     knowledge_points_json: string;
   }>;
+  return rows.filter((r) =>
+    isChoiceQuestionStructurallyValid({
+      type: r.type,
+      stem: r.stem,
+      options: r.options_json,
+      answer: r.answer,
+    })
+  );
 }
 
 export function findApprovedPublicCopyForPrivateQuestion(privateQuestionId: string, courseId: string): string | null {
@@ -143,15 +164,21 @@ export function findApprovedPublicCopyForPrivateQuestion(privateQuestionId: stri
 export function isQuestionPublicShareable(questionId: string, courseId: string): boolean {
   const row = db
     .prepare(`
-      SELECT 1
+      SELECT type, stem, options_json, answer
       FROM questions
       WHERE id = ? AND course_id = ?
         AND owner_user_id IS NULL AND COALESCE(visibility, 'public') = 'public'
         AND COALESCE(quality_status, 'unverified') != 'disabled'
       LIMIT 1
     `)
-    .get(questionId, courseId);
-  return Boolean(row);
+    .get(questionId, courseId) as { type: string; stem: string; options_json: string; answer: string } | undefined;
+  if (!row) return false;
+  return isChoiceQuestionStructurallyValid({
+    type: row.type,
+    stem: row.stem,
+    options: row.options_json,
+    answer: row.answer,
+  });
 }
 
 export function findUserPracticedQuestionIds(userId: string, courseId: string): Set<string> {

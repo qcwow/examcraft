@@ -1,6 +1,7 @@
 import type { AuthUser } from '../../../shared/contracts/index.ts';
 import { getAISettings, nowIso, uid } from '../../db.ts';
 import { computeStemHash } from '../../services/bankHealth.ts';
+import { assertChoiceQuestionValidForVerification } from '../../services/choiceOptionQuality.ts';
 import { buildCourseContext } from '../../services/courseContext.ts';
 import { assertCourseAccess, canManageCourse } from '../../services/coursePermissions.ts';
 import { autoLinkQuestion } from '../../services/kpMatcher.ts';
@@ -418,6 +419,9 @@ ${orig.options.join('\n') || '无'}
     userId: user.id,
     targetShared: false,
   });
+  if (variantGate.action === 'reject') {
+    throw new HttpError(422, variantGate.rejectReason || 'AI 生成的变式题未通过结构校验，请重试', 'CHOICE_STRUCTURE_INVALID');
+  }
   insertQuestionRecord({
     id,
     courseId: orig.courseId,
@@ -461,6 +465,21 @@ ${orig.options.join('\n') || '无'}
 export function updateQuestionByAdmin(questionId: string, fields: Record<string, unknown>): SerializedQuestion {
   const existing = findQuestionRowById(questionId);
   if (!existing) throw new HttpError(404, '题目不存在', 'NOT_FOUND');
+  const nextType = typeof fields.type === 'string' ? fields.type : String(existing.type);
+  const nextStem = typeof fields.stem === 'string' ? fields.stem : String(existing.stem || '');
+  const nextOptions = Array.isArray(fields.options) ? fields.options : existing.options_json;
+  const nextAnswer = typeof fields.answer === 'string' ? fields.answer : String(existing.answer || '');
+
+  if (
+    (nextType === 'single_choice' || nextType === 'multiple_choice') &&
+    (fields.type !== undefined || fields.options !== undefined || fields.answer !== undefined || fields.stem !== undefined)
+  ) {
+    assertChoiceQuestionValidForVerification(
+      { type: nextType, stem: nextStem, options: nextOptions, answer: nextAnswer },
+      '保存选择题修改'
+    );
+  }
+
   const updated = updateQuestionFields(questionId, fields);
   if (!updated) throw new HttpError(404, '题目不存在', 'NOT_FOUND');
   return serializeQuestion(updated);
@@ -475,6 +494,10 @@ export async function verifyQuestionByAdmin(
   const q = serializeQuestion(row);
 
   const nextAnswer = params.answer !== undefined && params.answer.trim() ? params.answer.trim() : q.answer;
+  assertChoiceQuestionValidForVerification(
+    { type: q.type, stem: q.stem, options: q.options, answer: nextAnswer },
+    '标记人工已核验'
+  );
   let nextExplanation = params.explanation !== undefined ? params.explanation : q.explanation;
 
   if (params.regenerateExplanation) {

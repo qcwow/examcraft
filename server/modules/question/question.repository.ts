@@ -2,6 +2,10 @@ import type { AuthUser } from '../../../shared/contracts/index.ts';
 import { db, nowIso, runInTransaction, safeJsonParse, uid } from '../../db.ts';
 import { canAccessCourse, getCourseRowById } from '../../services/coursePermissions.ts';
 import { computeStemHash } from '../../services/bankHealth.ts';
+import {
+  assertChoiceQuestionValidForVerification,
+  isChoiceQuestionStructurallyValid,
+} from '../../services/choiceOptionQuality.ts';
 import { autoLinkQuestion } from '../../services/kpMatcher.ts';
 import { HttpError } from '../../services/permissions.ts';
 import type { GradeOutcome, QuestionBankFilter, QuestionListFilter, SerializedQuestion, SubQuestionDef } from './question.types.ts';
@@ -184,14 +188,23 @@ export function listVisibleQuestions(filter: QuestionListFilter): SerializedQues
     linkMap.set(lr.question_id, arr);
   }
 
-  return rows.map((r) => {
-    const q = serializeQuestion(r, false);
-    const links = linkMap.get(q.id) || [];
-    q.linkedKps = links;
-    const confirmedNames = links.filter((l) => l.status === 'confirmed').map((l) => l.kpName);
-    if (confirmedNames.length > 0) q.knowledgePoints = confirmedNames;
-    return q;
-  });
+  return rows
+    .filter((r) =>
+      isChoiceQuestionStructurallyValid({
+        type: String(r.type || ''),
+        stem: String(r.stem || ''),
+        options: r.options_json,
+        answer: String(r.answer || ''),
+      })
+    )
+    .map((r) => {
+      const q = serializeQuestion(r, false);
+      const links = linkMap.get(q.id) || [];
+      q.linkedKps = links;
+      const confirmedNames = links.filter((l) => l.status === 'confirmed').map((l) => l.kpName);
+      if (confirmedNames.length > 0) q.knowledgePoints = confirmedNames;
+      return q;
+    });
 }
 
 export interface InsertQuestionParams {
@@ -560,6 +573,15 @@ export function reviewQuestionShareRequest(
   if (stem.length < 6 || !answer) {
     throw new HttpError(400, '题目题干或标准答案不完整，无法进入公共题库', 'QUALITY_CHECK_FAILED');
   }
+  assertChoiceQuestionValidForVerification(
+    {
+      type: String(row.type || ''),
+      stem,
+      options: row.options_json,
+      answer,
+    },
+    '审核发布至公共题库'
+  );
   const stemHash = String(row.stem_hash || computeStemHash(stem));
   const dupPublic = db
     .prepare("SELECT id FROM questions WHERE course_id = ? AND owner_user_id IS NULL AND COALESCE(visibility, 'public') = 'public' AND stem_hash = ? AND id != ? LIMIT 1")
@@ -648,12 +670,19 @@ export function updateQuestionFields(
   questionId: string,
   fields: Record<string, unknown>
 ): Record<string, unknown> | undefined {
-  const { type, scopeStatus, difficulty, answer, explanation, chapterId, specialtyTag, codeVerificationStatus } = fields;
+  const { type, scopeStatus, difficulty, stem, options, answer, explanation, chapterId, specialtyTag, codeVerificationStatus } =
+    fields;
+  const nextStem = typeof stem === 'string' && stem.trim() ? stem.trim() : null;
+  const nextOptionsJson = Array.isArray(options) ? JSON.stringify(options.map((o) => String(o ?? '').trim())) : null;
+  const nextStemHash = nextStem ? computeStemHash(nextStem) : null;
   db.prepare(`
     UPDATE questions
     SET type = COALESCE(?, type),
         scope_status = COALESCE(?, scope_status),
         difficulty = COALESCE(?, difficulty),
+        stem = COALESCE(?, stem),
+        options_json = COALESCE(?, options_json),
+        stem_hash = COALESCE(?, stem_hash),
         answer = COALESCE(?, answer),
         explanation = COALESCE(?, explanation),
         chapter_id = CASE WHEN ? IS NOT NULL THEN ? ELSE chapter_id END,
@@ -664,6 +693,9 @@ export function updateQuestionFields(
     typeof type === 'string' ? type : null,
     typeof scopeStatus === 'string' ? scopeStatus : null,
     typeof difficulty === 'string' ? difficulty : null,
+    nextStem,
+    nextOptionsJson,
+    nextStemHash,
     typeof answer === 'string' ? answer : null,
     typeof explanation === 'string' ? explanation : null,
     chapterId !== undefined ? 1 : null,

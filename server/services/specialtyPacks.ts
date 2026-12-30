@@ -1,5 +1,6 @@
 import { db, uid, nowIso } from '../db.ts';
 import { computeStemHash } from './bankHealth.ts';
+import { inspectChoiceQuestion } from './choiceOptionQuality.ts';
 import { autoLinkQuestion } from './kpMatcher.ts';
 import { detectCourseProfile, type CourseProfileKey } from './courseProfiles.ts';
 
@@ -1747,6 +1748,14 @@ export function importCuratedPackForCourse(courseId: string): {
       skipped += 1;
       continue;
     }
+    const seedOpts = s.options || (s.type === 'true_false' ? ['正确', '错误'] : []);
+    if (s.type === 'single_choice' || s.type === 'multiple_choice') {
+      const check = inspectChoiceQuestion({ type: s.type, stem: s.stem, options: seedOpts, answer: s.answer });
+      if (!check.valid) {
+        skipped += 1;
+        continue;
+      }
+    }
     const qId = uid();
     insertQ.run(
       qId,
@@ -1754,7 +1763,7 @@ export function importCuratedPackForCourse(courseId: string): {
       s.type,
       s.difficulty,
       s.stem,
-      JSON.stringify(s.options || (s.type === 'true_false' ? ['正确', '错误'] : [])),
+      JSON.stringify(seedOpts),
       s.answer,
       JSON.stringify(s.rubric || []),
       s.explanation,

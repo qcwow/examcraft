@@ -11,7 +11,7 @@
     "build:server": "esbuild server/index.ts --bundle --platform=node --target=node24 --format=esm --packages=external --outfile=dist-server/index.mjs",
     "start": "NODE_ENV=production node --no-warnings dist-server/index.mjs",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit",
-    "test": "tsx --test server/tests/regression.test.ts server/tests/architecture.test.ts server/tests/multiProviderTeacher.test.ts server/tests/drillPersistence.test.ts server/tests/floatingWindow.test.ts server/tests/multiSchoolLibrary.test.ts server/tests/security.test.ts server/tests/multiCurrencyCost.test.ts server/tests/sharedAiBankAndTemplates.test.ts",
+    "test": "tsx --test server/tests/regression.test.ts server/tests/architecture.test.ts server/tests/multiProviderTeacher.test.ts server/tests/drillPersistence.test.ts server/tests/floatingWindow.test.ts server/tests/multiSchoolLibrary.test.ts server/tests/security.test.ts server/tests/multiCurrencyCost.test.ts server/tests/sharedAiBankAndTemplates.test.ts server/tests/choiceOptionQuality.test.ts",
     "db:migrate": "tsx server/cli/migrate.ts migrate",
     "db:check": "tsx server/cli/migrate.ts check",
     "db:repair": "tsx server/cli/migrate.ts repair",

@@ -15,6 +15,13 @@ import {
   type ScopeStatus,
 } from '../services/scopeEngine.ts';
 import { analyzeBankHealth, deduplicateCourseQuestions, computeStemHash } from '../services/bankHealth.ts';
+import {
+  inspectChoiceQuestion,
+  previewChoiceGradeImpact,
+  repairChoiceQuestionsByAdmin,
+  rollbackChoiceQuestionsByAdmin,
+  scanQuestionBankChoiceQuality,
+} from '../services/choiceOptionQuality.ts';
 import { createConsistentBackup } from '../migrations.ts';
 import { chatJSON, QUESTION_TYPE_LABELS, STEM_SYSTEM_PROMPT } from '../services/llm.ts';
 import { buildCourseContext } from '../services/courseContext.ts';
@@ -481,6 +488,71 @@ router.post('/course/:courseId/fix-misclassified', requireAdmin, (req, res) => {
   }
 });
 
+router.get('/course/:courseId/choice-quality', requireAdmin, (req, res, next) => {
+  try {
+    res.json(scanQuestionBankChoiceQuality({ courseId: req.params.courseId }));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/course/:courseId/choice-quality/impact-preview', requireAdmin, (req, res, next) => {
+  try {
+    res.json(previewChoiceGradeImpact({ courseId: req.params.courseId }));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/course/:courseId/choice-quality/repair', requireAdmin, (req, res, next) => {
+  try {
+    const admin = getReqUser(req);
+    const body = (req.body || {}) as Record<string, unknown>;
+    const mode = body.mode === 'single' ? 'single' : 'batch_auto';
+    const result = repairChoiceQuestionsByAdmin(admin, {
+      courseId: req.params.courseId,
+      mode,
+      questionId: typeof body.questionId === 'string' ? body.questionId : undefined,
+      questionIds: Array.isArray(body.questionIds) ? body.questionIds.map((x) => String(x)) : undefined,
+      manualOptions: Array.isArray(body.manualOptions) ? body.manualOptions.map((x) => String(x)) : undefined,
+      manualAnswer: typeof body.manualAnswer === 'string' ? body.manualAnswer : undefined,
+      manualStem: typeof body.manualStem === 'string' ? body.manualStem : undefined,
+      markVerified: body.markVerified === true,
+      dryRun: body.dryRun === true,
+    });
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/system/choice-quality', requireAdmin, (_req, res, next) => {
+  try {
+    res.json(scanQuestionBankChoiceQuality());
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/system/choice-quality/impact-preview', requireAdmin, (_req, res, next) => {
+  try {
+    res.json(previewChoiceGradeImpact());
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/system/choice-quality/rollback', requireAdmin, (req, res, next) => {
+  try {
+    const admin = getReqUser(req);
+    const rollbackFileName = typeof req.body?.rollbackFileName === 'string' ? req.body.rollbackFileName : '';
+    const result = rollbackChoiceQuestionsByAdmin(admin, rollbackFileName);
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // Active in-memory runner handles for pause/resume of batch gap-fill jobs
 const runningBatchAbort = new Map<string, boolean>();
 
@@ -608,8 +680,30 @@ ${ctx.textbookExcerpt}
       const now = nowIso();
       const codeVer = ['code_reading', 'code_fill', 'programming'].includes(chunk.type) ? 'pending_verify' : 'not_applicable';
       let added = 0;
+      let rejectedInvalid = 0;
       for (const q of (generated.questions || []).slice(0, chunk.count)) {
         if (!q.stem || !q.answer) continue;
+        let opts = Array.isArray(q.options)
+          ? q.options.map((o) => String(o ?? '').trim())
+          : chunk.type === 'true_false'
+            ? ['正确', '错误']
+            : [];
+        if (chunk.type === 'single_choice' || chunk.type === 'multiple_choice') {
+          const choiceCheck = inspectChoiceQuestion({
+            type: chunk.type,
+            stem: q.stem,
+            options: opts,
+            answer: String(q.answer),
+          });
+          if (!choiceCheck.valid) {
+            if (choiceCheck.repairability === 'auto_high' && choiceCheck.proposedOptions) {
+              opts = choiceCheck.proposedOptions;
+            } else {
+              rejectedInvalid += 1;
+              continue;
+            }
+          }
+        }
         const qId = uid();
         insertQ.run(
           qId,
@@ -617,7 +711,7 @@ ${ctx.textbookExcerpt}
           chunk.type,
           q.difficulty === 'easy' || q.difficulty === 'hard' ? q.difficulty : 'medium',
           q.stem,
-          JSON.stringify(Array.isArray(q.options) ? q.options : chunk.type === 'true_false' ? ['正确', '错误'] : []),
+          JSON.stringify(opts),
           String(q.answer),
           JSON.stringify(Array.isArray(q.rubric) ? q.rubric : []),
           q.explanation || '',

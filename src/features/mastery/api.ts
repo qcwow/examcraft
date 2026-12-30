@@ -25,6 +25,15 @@ export const masteryApi = {
     api.post<{ removedCount: number }>(`/api/kp-engine/course/${courseId}/dedupe`),
   fixMisclassified: (courseId: string) =>
     api.post<{ fixed: number }>(`/api/kp-engine/course/${courseId}/fix-misclassified`),
+  getChoiceImpactPreview: <T = Record<string, unknown>>(courseId: string) =>
+    api.get<T>(`/api/kp-engine/course/${courseId}/choice-quality/impact-preview`),
+  repairChoiceQuestions: <T = Record<string, unknown>>(courseId: string, payload: Record<string, unknown>) =>
+    api.post<T>(`/api/kp-engine/course/${courseId}/choice-quality/repair`, payload),
+  rollbackChoiceRepair: (rollbackFileName: string) =>
+    api.post<{ ok: boolean; restoredCount: number; rollbackFileName: string }>(
+      '/api/kp-engine/system/choice-quality/rollback',
+      { rollbackFileName }
+    ),
   startBatchJob: (courseId: string, payload: Record<string, unknown>) =>
     api.post<{ ok: boolean }>(`/api/kp-engine/course/${courseId}/batch-jobs/start`, payload),
   pauseBatchJob: (jobId: string) => api.post<{ ok: boolean }>(`/api/kp-engine/batch-jobs/${jobId}/pause`),

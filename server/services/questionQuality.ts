@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { AuthUser, QuestionFeedbackItem, QuestionQualityStatus } from '../../shared/contracts/index.ts';
 import { db, nowIso, runInTransaction, safeJsonParse, uid } from '../db.ts';
 import { computeStemHash } from './bankHealth.ts';
+import { assertChoiceQuestionValidForVerification, inspectChoiceQuestion } from './choiceOptionQuality.ts';
 import { assertCourseAccess } from './coursePermissions.ts';
 import { assertQuestionVisible, HttpError } from './permissions.ts';
 import { isQuestionAllowedInExamSlot } from './scopeEngine.ts';
@@ -114,16 +115,24 @@ export function runAiQuestionQualityGate(params: {
       similarityNote: '',
     };
   }
-  if ((normalizedType === 'single_choice' || normalizedType === 'multiple_choice') && opts.length < 2) {
-    return {
-      action: 'reject',
-      rejectReason: '选择题缺少完整选项',
-      normalizedType,
-      stemHash,
-      fingerprint,
-      scopeStatus: 'in_scope',
-      similarityNote: '',
-    };
+  if (normalizedType === 'single_choice' || normalizedType === 'multiple_choice') {
+    const choiceCheck = inspectChoiceQuestion({
+      type: normalizedType,
+      stem: cleanStem,
+      options: opts,
+      answer: cleanAnswer,
+    });
+    if (!choiceCheck.valid) {
+      return {
+        action: 'reject',
+        rejectReason: `选择题结构校验未通过：${choiceCheck.anomalies.map((a) => a.message).join('；')}`,
+        normalizedType,
+        stemHash,
+        fingerprint,
+        scopeStatus: 'in_scope',
+        similarityNote: '',
+      };
+    }
   }
 
   // 2. Exact dedupe (stem_hash OR stem+options fingerprint) against non-disabled questions in this course
@@ -356,6 +365,28 @@ export function resolveQuestionFeedbackByAdmin(
     nextFeedbackStatus = 'dismissed';
   }
 
+  const qCur = db.prepare('SELECT type, stem, options_json, answer, explanation FROM questions WHERE id = ?').get(questionId) as {
+    type: string;
+    stem: string;
+    options_json: string;
+    answer: string;
+    explanation: string;
+  };
+  const effectiveAnswer =
+    payload.action === 'correct' && payload.answer?.trim() ? payload.answer.trim() : qCur.answer;
+
+  if (nextQuality === 'human_verified' || nextQuality === 'corrected') {
+    assertChoiceQuestionValidForVerification(
+      {
+        type: qCur.type,
+        stem: qCur.stem,
+        options: qCur.options_json,
+        answer: effectiveAnswer,
+      },
+      '标记人工已核验/已纠正'
+    );
+  }
+
   runInTransaction(() => {
     db.prepare(`
       UPDATE question_feedbacks
@@ -371,17 +402,13 @@ export function resolveQuestionFeedbackByAdmin(
 
     const verStatus = mapQualityToVerifiedStatus(nextQuality);
     if (payload.action === 'correct') {
-      const qCur = db.prepare('SELECT answer, explanation FROM questions WHERE id = ?').get(questionId) as {
-        answer: string;
-        explanation: string;
-      };
       db.prepare(`
         UPDATE questions
         SET answer = ?, explanation = ?, quality_status = 'corrected', verified_status = 'human_verified',
             verify_note = ?, feedback_count = ?
         WHERE id = ?
       `).run(
-        payload.answer?.trim() || qCur.answer,
+        effectiveAnswer,
         payload.explanation !== undefined ? payload.explanation : qCur.explanation,
         note || '管理员已根据用户反馈纠正答案与解析',
         openRemaining,
@@ -418,10 +445,25 @@ export function updateQuestionQualityStatusByAdmin(
   if (!valid.has(payload.qualityStatus)) {
     throw new HttpError(400, '无效的题目质量状态', 'VALIDATION_ERROR');
   }
-  const existing = db.prepare('SELECT id, answer, explanation, verify_note FROM questions WHERE id = ?').get(questionId) as
-    | { id: string; answer: string; explanation: string; verify_note: string }
+  const existing = db
+    .prepare('SELECT id, type, stem, options_json, answer, explanation, verify_note FROM questions WHERE id = ?')
+    .get(questionId) as
+    | { id: string; type: string; stem: string; options_json: string; answer: string; explanation: string; verify_note: string }
     | undefined;
   if (!existing) throw new HttpError(404, '题目不存在', 'NOT_FOUND');
+
+  const nextAnswer = payload.answer !== undefined && payload.answer.trim() ? payload.answer.trim() : existing.answer;
+  if (payload.qualityStatus === 'human_verified' || payload.qualityStatus === 'corrected') {
+    assertChoiceQuestionValidForVerification(
+      {
+        type: existing.type,
+        stem: existing.stem,
+        options: existing.options_json,
+        answer: nextAnswer,
+      },
+      '标记人工已核验/已纠正'
+    );
+  }
 
   const verStatus = mapQualityToVerifiedStatus(payload.qualityStatus);
   db.prepare(`
@@ -431,7 +473,7 @@ export function updateQuestionQualityStatusByAdmin(
   `).run(
     payload.qualityStatus,
     verStatus,
-    payload.answer !== undefined && payload.answer.trim() ? payload.answer.trim() : existing.answer,
+    nextAnswer,
     payload.explanation !== undefined ? payload.explanation : existing.explanation,
     payload.verifyNote !== undefined ? payload.verifyNote : existing.verify_note,
     questionId

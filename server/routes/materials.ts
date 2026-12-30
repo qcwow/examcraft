@@ -10,6 +10,7 @@ import { chatJSON, STEM_SYSTEM_PROMPT } from '../services/llm.ts';
 import { truncateText } from '../services/retrieval.ts';
 import { autoLinkQuestion } from '../services/kpMatcher.ts';
 import { computeStemHash } from '../services/bankHealth.ts';
+import { inspectChoiceQuestion } from '../services/choiceOptionQuality.ts';
 import { getReqUser } from '../shared/authContext.ts';
 import { getShanghaiDate } from '../services/time.ts';
 import { HttpError } from '../services/permissions.ts';
@@ -599,9 +600,22 @@ ${excerpt}
 
     const now = nowIso();
     let count = 0;
+    let skippedInvalid = 0;
     for (const q of parsed.questions || []) {
       if (!q.stem || !q.answer) continue;
       const qType = allowedTypes.has(q.type) ? q.type : 'short_answer';
+      let opts = Array.isArray(q.options) ? q.options.map((o) => String(o ?? '').trim()) : [];
+      if (qType === 'single_choice' || qType === 'multiple_choice') {
+        const check = inspectChoiceQuestion({ type: qType, stem: q.stem, options: opts, answer: String(q.answer) });
+        if (!check.valid) {
+          if (check.repairability === 'auto_high' && check.proposedOptions) {
+            opts = check.proposedOptions;
+          } else {
+            skippedInvalid += 1;
+            continue;
+          }
+        }
+      }
       const diff = q.difficulty === 'easy' || q.difficulty === 'hard' ? q.difficulty : 'medium';
       const qId = uid();
       insertQ.run(
@@ -610,7 +624,7 @@ ${excerpt}
         qType,
         diff,
         q.stem,
-        JSON.stringify(Array.isArray(q.options) ? q.options : []),
+        JSON.stringify(opts),
         String(q.answer),
         JSON.stringify(Array.isArray(q.rubric) ? q.rubric : []),
         q.explanation || '',
@@ -627,7 +641,7 @@ ${excerpt}
       count += 1;
     }
 
-    res.json({ ok: true, extractedCount: count });
+    res.json({ ok: true, extractedCount: count, skippedInvalidCount: skippedInvalid });
   } catch (err) {
     next(err);
   }

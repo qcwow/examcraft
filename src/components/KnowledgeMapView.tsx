@@ -124,7 +124,66 @@ interface BankHealth {
   missingAnswerOrExplanation: Array<{ questionId: string; type: string; stemPreview: string; missingAnswer: boolean; missingExplanation: boolean }>;
   misclassifiedQuestions: Array<{ questionId: string; currentType: string; suggestedType: string; reason: string; stemPreview: string }>;
   missingImageQuestions: Array<{ questionId: string; type: string; stemPreview: string }>;
+  choiceQualitySummary?: {
+    totalChoiceQuestions: number;
+    anomalyCount: number;
+    autoRepairableCount: number;
+    manualReviewCount: number;
+    breakdownByCategory: Record<string, number>;
+  };
+  choiceQualityIssues?: Array<{
+    questionId: string;
+    courseId: string;
+    courseName: string;
+    type: 'single_choice' | 'multiple_choice';
+    source: string;
+    visibility: string;
+    verifiedStatus: string;
+    qualityStatus: string;
+    stem: string;
+    rawOptions: string[];
+    answer: string;
+    anomalies: Array<{ code: string; category: string; severity: string; message: string }>;
+    primaryCategory: string;
+    repairability: 'auto_high' | 'manual_review';
+    repairConfidence: 'high' | 'low' | 'none';
+    proposedOptions: string[] | null;
+    repairSummary: string;
+    impact: {
+      attemptCount: number;
+      examItemCount: number;
+      mistakeCount: number;
+      affectedUserCount: number;
+      potentiallyMisgradedAttempts: number;
+      unselectableAnswerLetters: string[];
+    };
+  }>;
   estimatedFillCost: { totalRecommendedNew: number; estimatedTokens: number; estimatedCostCny: number };
+}
+
+interface ChoiceGradeImpactPreview {
+  generatedAt: string;
+  questionCount: number;
+  affectedAttemptsCount: number;
+  potentiallyMisgradedCount: number;
+  affectedExamItemsCount: number;
+  affectedMistakesCount: number;
+  affectedUsersCount: number;
+  note: string;
+  items: Array<{
+    questionId: string;
+    answer: string;
+    unselectableAnswerLetters: string[];
+    userIdMasked: string;
+    sourceMode: string;
+    examTitle: string | null;
+    userAnswer: string | null;
+    currentEarnedScore: number;
+    maxScore: number;
+    currentIsCorrect: boolean;
+    hasActiveMistake: boolean;
+    reason: string;
+  }>;
 }
 
 interface BatchJob {
@@ -157,6 +216,13 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
   onRefreshCourse,
 }) => {
   const [subTab, setSubTab] = useState<'matrix' | 'links' | 'scope' | 'health'>('matrix');
+  const [choiceFilter, setChoiceFilter] = useState<'all' | 'auto_high' | 'manual_review' | 'option_merged' | 'answer_not_in_options' | 'option_missing'>('all');
+  const [editingChoiceId, setEditingChoiceId] = useState<string | null>(null);
+  const [editChoiceStem, setEditChoiceStem] = useState('');
+  const [editChoiceOptionsText, setEditChoiceOptionsText] = useState('');
+  const [editChoiceAnswer, setEditChoiceAnswer] = useState('');
+  const [choiceImpactPreview, setChoiceImpactPreview] = useState<ChoiceGradeImpactPreview | null>(null);
+  const [lastChoiceRollbackFile, setLastChoiceRollbackFile] = useState<string | null>(null);
   const { openTeacher } = useAiPageContext();
   const [matrix, setMatrix] = useState<MatrixItem[]>([]);
   const [matchReport, setMatchReport] = useState<MatchReport | null>(null);
@@ -301,6 +367,112 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
       const res = await masteryApi.fixMisclassified(course.id);
       setMsg({ type: 'ok', text: `已自动修正 ${res.fixed} 道疑似分类错误题目的题型！` });
       await loadAll();
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleLoadChoiceImpactPreview = async () => {
+    setBusy('choice-impact');
+    setMsg(null);
+    try {
+      const preview = await masteryApi.getChoiceImpactPreview<ChoiceGradeImpactPreview>(course.id);
+      setChoiceImpactPreview(preview);
+    } catch (err) {
+      setMsg({ type: 'err', text: (err as Error).message });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleBatchRepairChoices = async () => {
+    setBusy('choice-batch');
+    setMsg(null);
+    try {
+      const preview = await masteryApi.repairChoiceQuestions<{
+        repairedCount: number;
+        skippedCount: number;
+      }>(course.id, { mode: 'batch_auto', dryRun: true });
+      if (preview.repairedCount === 0) {
+        setMsg({ type: 'ok', text: '当前没有可自动修复的高置信度异常题，其余异常需逐题人工复核。' });
+        return;
+      }
+      if (
+        !confirm(
+          `将自动修复 ${preview.repairedCount} 道高置信度选项粘连/缺失前缀题（跳过 ${preview.skippedCount} 道需人工复核题）。\n修复前会自动备份数据库并生成回滚清单，且绝不改动任何用户的历史成绩。确认执行？`
+        )
+      ) {
+        return;
+      }
+      const applied = await masteryApi.repairChoiceQuestions<{
+        repairedCount: number;
+        skippedCount: number;
+        rollbackFileName: string | null;
+      }>(course.id, { mode: 'batch_auto', dryRun: false });
+      if (applied.rollbackFileName) setLastChoiceRollbackFile(applied.rollbackFileName);
+      setMsg({
+        type: 'ok',
+        text: `已安全修复 ${applied.repairedCount} 道高置信度选择题（保留原题 ID 与关联记录，已生成数据库备份与回滚清单）。`,
+      });
+      await loadAll();
+      onRefreshCourse();
+    } catch (err) {
+      setMsg({ type: 'err', text: (err as Error).message });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleConfirmSingleChoiceRepair = async (
+    item: NonNullable<BankHealth['choiceQualityIssues']>[number],
+    useManualEdit: boolean
+  ) => {
+    setBusy(`choice-fix-${item.questionId}`);
+    setMsg(null);
+    try {
+      const payload: Record<string, unknown> = {
+        mode: 'single',
+        questionId: item.questionId,
+        dryRun: false,
+      };
+      if (useManualEdit) {
+        payload.manualStem = editChoiceStem.trim();
+        payload.manualAnswer = editChoiceAnswer.trim();
+        payload.manualOptions = editChoiceOptionsText
+          .split('\n')
+          .map((line) => line.trim())
+          .filter(Boolean);
+        payload.markVerified = true;
+      }
+      const applied = await masteryApi.repairChoiceQuestions<{
+        repairedCount: number;
+        rollbackFileName: string | null;
+      }>(course.id, payload);
+      if (applied.rollbackFileName) setLastChoiceRollbackFile(applied.rollbackFileName);
+      setEditingChoiceId(null);
+      setMsg({ type: 'ok', text: `已确认修复题目（${item.questionId.slice(0, 8)}），并生成自动备份与回滚清单。` });
+      await loadAll();
+      onRefreshCourse();
+    } catch (err) {
+      setMsg({ type: 'err', text: (err as Error).message });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleRollbackChoiceRepair = async () => {
+    if (!lastChoiceRollbackFile) return;
+    if (!confirm(`确定回滚上次选择题修复（${lastChoiceRollbackFile}）？将恢复修复前的原始题干、选项与答案。`)) return;
+    setBusy('choice-rollback');
+    setMsg(null);
+    try {
+      const res = await masteryApi.rollbackChoiceRepair(lastChoiceRollbackFile);
+      setMsg({ type: 'ok', text: `已回滚 ${res.restoredCount} 道题目至修复前原始数据。` });
+      setLastChoiceRollbackFile(null);
+      await loadAll();
+      onRefreshCourse();
+    } catch (err) {
+      setMsg({ type: 'err', text: (err as Error).message });
     } finally {
       setBusy(null);
     }
@@ -829,7 +1001,7 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
       {/* TAB 4: 题库健康检查与智能补全 */}
       {subTab === 'health' && health && (
         <div className="space-y-4">
-          <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+          <div className="grid grid-cols-2 lg:grid-cols-6 gap-3">
             <div className="rounded-2xl border border-slate-200 bg-white p-4">
               <div className="text-xs text-slate-500">题库完整度</div>
               <div className="text-2xl font-extrabold text-indigo-700 mt-1">{health.completenessScore}%</div>
@@ -856,7 +1028,286 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
               <div className="text-xs text-slate-500">依赖缺失图片题</div>
               <div className="text-xl font-extrabold text-rose-600 mt-1">{health.missingImageQuestions.length}</div>
             </div>
+            <div className="rounded-2xl border border-slate-200 bg-white p-4">
+              <div className="text-xs text-slate-500">选择题结构异常</div>
+              <div className="text-xl font-extrabold text-rose-600 mt-1">
+                {health.choiceQualitySummary?.anomalyCount ?? 0}
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                可自动修 {health.choiceQualitySummary?.autoRepairableCount ?? 0} · 待人工{' '}
+                {health.choiceQualitySummary?.manualReviewCount ?? 0}
+              </div>
+            </div>
           </div>
+
+          {/* Choice Option Quality & Repair Center */}
+          {health.choiceQualitySummary && (
+            <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">
+                    选择题选项结构体检与修复中心（共检 {health.choiceQualitySummary.totalChoiceQuestions} 题）
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    检测选项粘连、缺失编号、编号重复、空选项、标准答案不可选与多选答案异常；结构异常题目已自动拦截，禁止进入刷题、模考与人工已核验。
+                  </p>
+                </div>
+                {isAdmin && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      onClick={handleLoadChoiceImpactPreview}
+                      disabled={busy !== null}
+                      className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                    >
+                      预览受影响历史成绩
+                    </button>
+                    {health.choiceQualitySummary.autoRepairableCount > 0 && (
+                      <button
+                        onClick={handleBatchRepairChoices}
+                        disabled={busy !== null}
+                        className="rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700"
+                      >
+                        批量修复高置信度项 ({health.choiceQualitySummary.autoRepairableCount})
+                      </button>
+                    )}
+                    {lastChoiceRollbackFile && (
+                      <button
+                        onClick={handleRollbackChoiceRepair}
+                        disabled={busy !== null}
+                        className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100"
+                      >
+                        撤销上次修复
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Category Summary Pills */}
+              <div className="flex flex-wrap gap-2 text-xs">
+                {[
+                  { key: 'option_merged', label: '选项粘连' },
+                  { key: 'answer_not_in_options', label: '答案不可选' },
+                  { key: 'option_missing', label: '编号缺失' },
+                  { key: 'option_duplicate', label: '编号重复' },
+                  { key: 'option_empty', label: '空选项' },
+                  { key: 'option_unlabeled', label: '缺少编号前缀' },
+                  { key: 'choice_answer_invalid', label: '答案格式异常' },
+                ].map((cat) => {
+                  const cnt = health.choiceQualitySummary?.breakdownByCategory?.[cat.key] || 0;
+                  return (
+                    <span
+                      key={cat.key}
+                      className={`rounded-lg px-2.5 py-1 font-semibold ${
+                        cnt > 0 ? 'bg-rose-50 text-rose-700 border border-rose-200' : 'bg-slate-50 text-slate-500 border border-slate-200'
+                      }`}
+                    >
+                      {cat.label}：{cnt}
+                    </span>
+                  );
+                })}
+              </div>
+
+              {/* Grade Impact Preview Panel (Read-only) */}
+              {choiceImpactPreview && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-3.5 text-xs space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-amber-900">
+                      历史成绩影响预览（只读）：影响作答 {choiceImpactPreview.affectedAttemptsCount} 次 · 潜在误判{' '}
+                      {choiceImpactPreview.potentiallyMisgradedCount} 次 · 涉及用户 {choiceImpactPreview.affectedUsersCount} 人 ·
+                      错题 {choiceImpactPreview.affectedMistakesCount} 条
+                    </span>
+                    <button
+                      onClick={() => setChoiceImpactPreview(null)}
+                      className="text-amber-700 hover:underline font-semibold"
+                    >
+                      收起
+                    </button>
+                  </div>
+                  <p className="text-amber-800">{choiceImpactPreview.note}</p>
+                  {choiceImpactPreview.items.length > 0 && (
+                    <div className="space-y-1 max-h-40 overflow-y-auto">
+                      {choiceImpactPreview.items.map((it, idx) => (
+                        <div key={`${it.questionId}-${idx}`} className="rounded-lg bg-white/80 px-2.5 py-1.5 border border-amber-200/70">
+                          <span className="font-mono text-slate-600">{it.questionId.slice(0, 8)}</span> · 用户 {it.userIdMasked} ·
+                          得分 {it.currentEarnedScore}/{it.maxScore} · {it.reason}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Filter Tabs & Issue List */}
+              {(health.choiceQualityIssues?.length ?? 0) === 0 ? (
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 px-4 py-3 text-xs font-semibold text-emerald-800">
+                  ✅ 本课程所有选择题均通过选项连续性、唯一性、无粘连及标准答案有效性检查！
+                </div>
+              ) : (
+                <>
+                  <div className="flex flex-wrap gap-1.5">
+                    {[
+                      { id: 'all', label: `全部异常 (${health.choiceQualityIssues?.length ?? 0})` },
+                      { id: 'auto_high', label: `可自动修复 (${health.choiceQualitySummary.autoRepairableCount})` },
+                      { id: 'manual_review', label: `待人工复核 (${health.choiceQualitySummary.manualReviewCount})` },
+                      { id: 'option_merged', label: '选项粘连' },
+                      { id: 'answer_not_in_options', label: '答案不可选' },
+                      { id: 'option_missing', label: '编号缺失/重复' },
+                    ].map((tab) => (
+                      <button
+                        key={tab.id}
+                        onClick={() => setChoiceFilter(tab.id as typeof choiceFilter)}
+                        className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
+                          choiceFilter === tab.id
+                            ? 'bg-slate-900 text-white'
+                            : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="space-y-3">
+                    {(health.choiceQualityIssues || [])
+                      .filter((it) => {
+                        if (choiceFilter === 'all') return true;
+                        if (choiceFilter === 'auto_high' || choiceFilter === 'manual_review') {
+                          return it.repairability === choiceFilter;
+                        }
+                        if (choiceFilter === 'option_missing') {
+                          return it.anomalies.some((a) => a.category === 'option_missing' || a.category === 'option_duplicate');
+                        }
+                        return it.anomalies.some((a) => a.category === choiceFilter);
+                      })
+                      .map((it) => {
+                        const isEditing = editingChoiceId === it.questionId;
+                        return (
+                          <div key={it.questionId} className="rounded-xl border border-slate-200 bg-slate-50/50 p-4 space-y-2.5 text-xs">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-mono text-[11px] text-slate-500">{it.questionId.slice(0, 8)}</span>
+                                <span className="rounded bg-slate-200 px-1.5 py-0.5 font-semibold text-slate-700">
+                                  {it.type === 'single_choice' ? '单选' : '多选'}
+                                </span>
+                                <span
+                                  className={`rounded px-1.5 py-0.5 font-semibold ${
+                                    it.repairability === 'auto_high'
+                                      ? 'bg-emerald-100 text-emerald-800'
+                                      : 'bg-amber-100 text-amber-800'
+                                  }`}
+                                >
+                                  {it.repairability === 'auto_high' ? '高置信度可自动修' : '待人工复核'}
+                                </span>
+                                <span className="rounded bg-indigo-50 px-1.5 py-0.5 font-semibold text-indigo-700">
+                                  答案：{it.answer || '空'}
+                                </span>
+                                <span className="text-slate-500">
+                                  作答 {it.impact.attemptCount} · 潜在误判 {it.impact.potentiallyMisgradedAttempts}
+                                </span>
+                              </div>
+                              {isAdmin && (
+                                <div className="flex items-center gap-1.5">
+                                  {it.repairability === 'auto_high' && it.proposedOptions && !isEditing && (
+                                    <button
+                                      onClick={() => handleConfirmSingleChoiceRepair(it, false)}
+                                      disabled={busy !== null}
+                                      className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-700"
+                                    >
+                                      确认应用修复
+                                    </button>
+                                  )}
+                                  <button
+                                    onClick={() => {
+                                      if (isEditing) {
+                                        setEditingChoiceId(null);
+                                      } else {
+                                        setEditingChoiceId(it.questionId);
+                                        setEditChoiceStem(it.stem);
+                                        setEditChoiceAnswer(it.answer);
+                                        setEditChoiceOptionsText((it.proposedOptions || it.rawOptions).join('\n'));
+                                      }
+                                    }}
+                                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
+                                  >
+                                    {isEditing ? '取消编辑' : '人工编辑修复'}
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="font-medium text-slate-900">{it.stem}</div>
+
+                            <div className="flex flex-wrap gap-1.5">
+                              {it.anomalies.map((an, idx) => (
+                                <span key={idx} className="rounded bg-rose-100 px-2 py-0.5 text-[11px] font-medium text-rose-800">
+                                  {an.message}
+                                </span>
+                              ))}
+                            </div>
+
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                              <div className="rounded-lg border border-rose-200/80 bg-white p-2.5">
+                                <div className="text-[11px] font-bold text-rose-700 mb-1">原始选项数据</div>
+                                <pre className="whitespace-pre-wrap break-all font-mono text-[11px] text-slate-700">
+                                  {JSON.stringify(it.rawOptions, null, 2)}
+                                </pre>
+                              </div>
+                              <div className="rounded-lg border border-emerald-200/80 bg-white p-2.5">
+                                <div className="text-[11px] font-bold text-emerald-700 mb-1">
+                                  {it.proposedOptions ? `修复预览（${it.repairSummary}）` : '处理建议'}
+                                </div>
+                                {it.proposedOptions ? (
+                                  <pre className="whitespace-pre-wrap break-all font-mono text-[11px] text-emerald-900">
+                                    {JSON.stringify(it.proposedOptions, null, 2)}
+                                  </pre>
+                                ) : (
+                                  <div className="text-[11px] text-amber-800">{it.repairSummary}</div>
+                                )}
+                              </div>
+                            </div>
+
+                            {isEditing && isAdmin && (
+                              <div className="rounded-lg border border-indigo-200 bg-white p-3 space-y-2">
+                                <div className="font-bold text-indigo-800">人工编辑题干、选项（每行一个选项）与标准答案</div>
+                                <input
+                                  value={editChoiceStem}
+                                  onChange={(e) => setEditChoiceStem(e.target.value)}
+                                  className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
+                                  placeholder="题干"
+                                />
+                                <textarea
+                                  rows={5}
+                                  value={editChoiceOptionsText}
+                                  onChange={(e) => setEditChoiceOptionsText(e.target.value)}
+                                  className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono text-xs"
+                                  placeholder="每行一个选项，如 A. ..."
+                                />
+                                <div className="flex items-center gap-2">
+                                  <input
+                                    value={editChoiceAnswer}
+                                    onChange={(e) => setEditChoiceAnswer(e.target.value)}
+                                    className="w-36 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-bold"
+                                    placeholder="标准答案，如 C 或 ACD"
+                                  />
+                                  <button
+                                    onClick={() => handleConfirmSingleChoiceRepair(it, true)}
+                                    disabled={busy !== null}
+                                    className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700"
+                                  >
+                                    保存并通过校验
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                  </div>
+                </>
+              )}
+            </div>
+          )}
 
           {/* Type Gap Table + Batch Fill Trigger */}
           <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-3">

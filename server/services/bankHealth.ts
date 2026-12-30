@@ -1,5 +1,10 @@
 import crypto from 'node:crypto';
 import { db, safeJsonParse, DEFAULT_BLUEPRINT, type ExamBlueprint } from '../db.ts';
+import {
+  scanQuestionBankChoiceQuality,
+  type ChoiceAnomalyCategory,
+  type ChoiceQualityAuditItem,
+} from './choiceOptionQuality.ts';
 import { normalizeTerm } from './kpMatcher.ts';
 import { detectCourseProfile } from './courseProfiles.ts';
 
@@ -65,6 +70,14 @@ export interface BankHealthReport {
     type: string;
     stemPreview: string;
   }>;
+  choiceQualitySummary: {
+    totalChoiceQuestions: number;
+    anomalyCount: number;
+    autoRepairableCount: number;
+    manualReviewCount: number;
+    breakdownByCategory: Record<ChoiceAnomalyCategory, number>;
+  };
+  choiceQualityIssues: ChoiceQualityAuditItem[];
   estimatedFillCost: {
     totalRecommendedNew: number;
     estimatedTokens: number;
@@ -323,6 +336,8 @@ export function analyzeBankHealth(courseId: string): BankHealthReport {
   // ~0.002 CNY per 1k tokens average (e.g. deepseek-chat)
   const estimatedCostCny = Number(((estimatedTokens / 1000) * 0.003).toFixed(2));
 
+  const choiceScan = scanQuestionBankChoiceQuality({ courseId });
+
   return {
     courseId,
     courseName: course.name,
@@ -342,6 +357,14 @@ export function analyzeBankHealth(courseId: string): BankHealthReport {
     missingAnswerOrExplanation: missingAnswerOrExplanation.slice(0, 60),
     misclassifiedQuestions: misclassifiedQuestions.slice(0, 60),
     missingImageQuestions: missingImageQuestions.slice(0, 60),
+    choiceQualitySummary: {
+      totalChoiceQuestions: choiceScan.totalChoiceQuestionsScanned,
+      anomalyCount: choiceScan.anomalyCount,
+      autoRepairableCount: choiceScan.autoRepairableCount,
+      manualReviewCount: choiceScan.manualReviewCount,
+      breakdownByCategory: choiceScan.breakdownByCategory,
+    },
+    choiceQualityIssues: choiceScan.items.slice(0, 80),
     estimatedFillCost: {
       totalRecommendedNew,
       estimatedTokens,
