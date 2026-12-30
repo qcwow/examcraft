@@ -22,6 +22,7 @@
 </p>
 
 <p>
+  <a href="#界面预览">界面预览</a> ·
   <a href="#核心架构与数据模型">核心架构</a> ·
   <a href="#核心功能">核心功能</a> ·
   <a href="#本地开发与运行">本地开发</a> ·
@@ -29,11 +30,58 @@
   <a href="#ai-接口与多币种配置">AI 配置</a>
 </p>
 
+<br />
+
+<p>
+  <img src="./docs/screenshots/dashboard.png" alt="ExamCraft 复习总览与今日提分作战图" width="88%" />
+</p>
+
 </div>
 
 ---
 
 ExamCraft 采用「**公共复习资源共享、个人学习数据严格隔离**」模式，基于 React 19 + TypeScript + Vite + Express 5 + Node 内置 SQLite (`node:sqlite`) 构建，采用模块化单体（Modular Monolith）架构，支持本地运行与 Docker 容器化部署。
+
+## 界面预览
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="./docs/screenshots/dashboard.png" alt="复习总览与今日提分作战图" width="100%" /><br />
+      <strong>复习总览与每日计划</strong><br />
+      <sub>个人独立进度、考试倒计时、今日可执行任务与续学入口</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="./docs/screenshots/ai-teacher.png" alt="双模型全局 AI 老师浮窗" width="100%" /><br />
+      <strong>双模型全局 AI 老师</strong><br />
+      <sub>支持 DeepSeek / Gemini 切换、页面上下文感知与历史会话恢复</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="./docs/screenshots/drill.png" alt="专项题型刷题与公式渲染" width="100%" /><br />
+      <strong>专项题型刷题与统一阅卷</strong><br />
+      <sub>LaTeX 数学公式渲染、轮次隔离持久化、个人笔记与变式题生成</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="./docs/screenshots/mock-exam.png" alt="全真限时模拟考试" width="100%" /><br />
+      <strong>全真限时模拟考试</strong><br />
+      <sub>服务端持久化倒计时、防抖自动保存、三方草稿合并与共享卷审核</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="./docs/screenshots/knowledge-map.png" alt="考点图谱与多维掌握度" width="100%" /><br />
+      <strong>考点地图与掌握度体检</strong><br />
+      <sub>覆盖率 / 正确率 / 掌握度多维追踪、必考范围与直达刷题</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="./docs/screenshots/ai-usage.png" alt="多币种 AI 用量与费用中心" width="100%" /><br />
+      <strong>多币种 AI 用量与配额中心</strong><br />
+      <sub>DeepSeek (CNY) 与 Gemini (USD) 独立分币种计费、额度与趋势图</sub>
+    </td>
+  </tr>
+</table>
 
 ## 核心架构与数据模型
 
