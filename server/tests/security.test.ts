@@ -47,8 +47,10 @@ async function startIsolatedServer(extraEnv: Record<string, string> = {}): Promi
   const baseUrl = `http://127.0.0.1:${port}`;
   let stderrBuf = '';
 
-  const child: ChildProcess = spawn('npx', ['tsx', 'server/index.ts'], {
+  const tsxBin = path.join(PROJECT_ROOT, 'node_modules', '.bin', process.platform === 'win32' ? 'tsx.cmd' : 'tsx');
+  const child: ChildProcess = spawn(tsxBin, ['server/index.ts'], {
     cwd: PROJECT_ROOT,
+    detached: process.platform !== 'win32',
     env: {
       ...process.env,
       NODE_ENV: 'production',
@@ -65,6 +67,18 @@ async function startIsolatedServer(extraEnv: Record<string, string> = {}): Promi
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
+  const killChildTree = (signal: NodeJS.Signals) => {
+    try {
+      if (process.platform !== 'win32' && child.pid) {
+        process.kill(-child.pid, signal);
+      } else {
+        child.kill(signal);
+      }
+    } catch {
+      // process already exited
+    }
+  };
+
   child.stderr?.on('data', (chunk) => {
     stderrBuf += String(chunk);
   });
@@ -72,7 +86,9 @@ async function startIsolatedServer(extraEnv: Record<string, string> = {}): Promi
   try {
     await waitForHealth(baseUrl);
   } catch (err) {
-    child.kill('SIGKILL');
+    killChildTree('SIGKILL');
+    child.stdout?.destroy();
+    child.stderr?.destroy();
     throw new Error(`${(err as Error).message}\nstderr:\n${stderrBuf}`);
   }
 
@@ -81,11 +97,20 @@ async function startIsolatedServer(extraEnv: Record<string, string> = {}): Promi
     dbPath,
     tempDir,
     stop: async () => {
-      if (!child.killed) {
-        child.kill('SIGTERM');
-        await new Promise((r) => setTimeout(r, 300));
-        if (!child.killed) child.kill('SIGKILL');
+      if (child.exitCode === null) {
+        const exited = new Promise<void>((resolve) => {
+          child.once('exit', () => resolve());
+        });
+        killChildTree('SIGTERM');
+        await Promise.race([exited, new Promise((r) => setTimeout(r, 500))]);
+        if (child.exitCode === null) {
+          killChildTree('SIGKILL');
+          await Promise.race([exited, new Promise((r) => setTimeout(r, 300))]);
+        }
       }
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      child.unref();
       fs.rmSync(tempDir, { recursive: true, force: true });
     },
   };

@@ -5,24 +5,23 @@
 <p><strong>面向多名大学生共同使用的多账号智能期末复习系统</strong></p>
 
 <p>
-  <a href="https://github.com/qcwow/examcraft/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/qcwow/examcraft/ci.yml?branch=main&label=build&style=flat" alt="Build Status" /></a>
-  <a href="./LICENSE"><img src="https://img.shields.io/github/license/qcwow/examcraft?style=flat&color=blue" alt="License" /></a>
-  <a href="https://github.com/qcwow/examcraft/stargazers"><img src="https://img.shields.io/github/stars/qcwow/examcraft?style=flat&color=brightgreen" alt="GitHub Stars" /></a>
-  <a href="https://github.com/qcwow/examcraft/commits/main"><img src="https://img.shields.io/github/last-commit/qcwow/examcraft?style=flat&color=blue" alt="Last Commit" /></a>
-  <img src="https://img.shields.io/badge/tests-87%20passed-brightgreen?style=flat" alt="Tests" />
-  <img src="https://img.shields.io/badge/docker-ready-2496ED?style=flat&logo=docker&logoColor=white" alt="Docker Ready" />
+  <a href="https://github.com/qcwow/examcraft/actions/workflows/ci.yml"><img src="https://github.com/qcwow/examcraft/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI Status" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/github/license/qcwow/examcraft?style=flat&color=007ec6" alt="MIT License" /></a>
+  <a href="https://github.com/qcwow/examcraft/stargazers"><img src="https://img.shields.io/github/stars/qcwow/examcraft?style=flat&color=4c1" alt="GitHub Stars" /></a>
+  <a href="https://github.com/qcwow/examcraft/commits/main"><img src="https://img.shields.io/github/last-commit/qcwow/examcraft?style=flat&color=007ec6" alt="Last Commit" /></a>
+  <a href="./server/tests"><img src="https://img.shields.io/badge/tests-87%20passed-4c1?style=flat" alt="87 Automated Tests" /></a>
+  <a href="./Dockerfile"><img src="https://img.shields.io/badge/docker-ready-2496ED?style=flat&logo=docker&logoColor=white" alt="Docker Ready" /></a>
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/React-19-61DAFB?style=flat&logo=react&logoColor=black" alt="React 19" />
-  <img src="https://img.shields.io/badge/TypeScript-5.8-3178C6?style=flat&logo=typescript&logoColor=white" alt="TypeScript 5.8" />
-  <img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933?style=flat&logo=node.js&logoColor=white" alt="Node.js 24+" />
-  <img src="https://img.shields.io/badge/SQLite-node%3Asqlite-003B57?style=flat&logo=sqlite&logoColor=white" alt="SQLite" />
-  <img src="https://img.shields.io/badge/AI-DeepSeek%20%7C%20Gemini-blueviolet?style=flat" alt="DeepSeek and Gemini" />
+  <a href="https://react.dev/"><img src="https://img.shields.io/badge/React-19-61DAFB?style=flat&logo=react&logoColor=black" alt="React 19" /></a>
+  <a href="https://www.typescriptlang.org/"><img src="https://img.shields.io/badge/TypeScript-5.8-3178C6?style=flat&logo=typescript&logoColor=white" alt="TypeScript 5.8" /></a>
+  <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933?style=flat&logo=node.js&logoColor=white" alt="Node.js 24+" /></a>
+  <a href="./server/db.ts"><img src="https://img.shields.io/badge/SQLite-node%3Asqlite-003B57?style=flat&logo=sqlite&logoColor=white" alt="SQLite" /></a>
+  <a href="./server/infrastructure/ai/router.ts"><img src="https://img.shields.io/badge/AI-DeepSeek%20%7C%20Gemini-blueviolet?style=flat" alt="DeepSeek and Gemini" /></a>
 </p>
 
 <p>
-  <a href="#界面预览">界面预览</a> ·
   <a href="#核心架构与数据模型">核心架构</a> ·
   <a href="#核心功能">核心功能</a> ·
   <a href="#本地开发与运行">本地开发</a> ·
@@ -30,58 +29,11 @@
   <a href="#ai-接口与多币种配置">AI 配置</a>
 </p>
 
-<br />
-
-<p>
-  <img src="./docs/screenshots/dashboard.png" alt="ExamCraft 复习总览与今日提分作战图" width="88%" />
-</p>
-
 </div>
 
 ---
 
 ExamCraft 采用「**公共复习资源共享、个人学习数据严格隔离**」模式，基于 React 19 + TypeScript + Vite + Express 5 + Node 内置 SQLite (`node:sqlite`) 构建，采用模块化单体（Modular Monolith）架构，支持本地运行与 Docker 容器化部署。
-
-## 界面预览
-
-<table>
-  <tr>
-    <td width="50%" align="center">
-      <img src="./docs/screenshots/dashboard.png" alt="复习总览与今日提分作战图" width="100%" /><br />
-      <strong>复习总览与每日计划</strong><br />
-      <sub>个人独立进度、考试倒计时、今日可执行任务与续学入口</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="./docs/screenshots/ai-teacher.png" alt="双模型全局 AI 老师浮窗" width="100%" /><br />
-      <strong>双模型全局 AI 老师</strong><br />
-      <sub>支持 DeepSeek / Gemini 切换、页面上下文感知与历史会话恢复</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
-      <img src="./docs/screenshots/drill.png" alt="专项题型刷题与公式渲染" width="100%" /><br />
-      <strong>专项题型刷题与统一阅卷</strong><br />
-      <sub>LaTeX 数学公式渲染、轮次隔离持久化、个人笔记与变式题生成</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="./docs/screenshots/mock-exam.png" alt="全真限时模拟考试" width="100%" /><br />
-      <strong>全真限时模拟考试</strong><br />
-      <sub>服务端持久化倒计时、防抖自动保存、三方草稿合并与共享卷审核</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
-      <img src="./docs/screenshots/knowledge-map.png" alt="考点图谱与多维掌握度" width="100%" /><br />
-      <strong>考点地图与掌握度体检</strong><br />
-      <sub>覆盖率 / 正确率 / 掌握度多维追踪、必考范围与直达刷题</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="./docs/screenshots/ai-usage.png" alt="多币种 AI 用量与费用中心" width="100%" /><br />
-      <strong>多币种 AI 用量与配额中心</strong><br />
-      <sub>DeepSeek (CNY) 与 Gemini (USD) 独立分币种计费、额度与趋势图</sub>
-    </td>
-  </tr>
-</table>
 
 ## 核心架构与数据模型
 
