@@ -18,7 +18,7 @@ import { analyzeBankHealth, deduplicateCourseQuestions, computeStemHash } from '
 import { createConsistentBackup } from '../migrations.ts';
 import { chatJSON, QUESTION_TYPE_LABELS, STEM_SYSTEM_PROMPT } from '../services/llm.ts';
 import { buildCourseContext } from '../services/courseContext.ts';
-import { getReqUserId, requireAdmin } from './auth.ts';
+import { getReqUserId, requireAdmin } from '../shared/authContext.ts';
 
 const router = Router();
 

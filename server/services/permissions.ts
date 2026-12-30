@@ -1,6 +1,6 @@
 import type { Request } from 'express';
 import { db } from '../db.ts';
-import type { AuthUser } from '../routes/auth.ts';
+import type { AuthUser } from '../../shared/contracts/index.ts';
 
 export class HttpError extends Error {
   public readonly statusCode: number;

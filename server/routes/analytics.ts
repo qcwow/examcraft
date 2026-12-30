@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { db, uid, nowIso, safeJsonParse, runInTransaction } from '../db.ts';
-import { getReqUserId, requireAdmin } from './auth.ts';
+import { getReqUserId, requireAdmin } from '../shared/authContext.ts';
 import { computeCoursePersonalStats } from '../services/stats.ts';
 import { assertExamItemOwned } from '../services/permissions.ts';
 

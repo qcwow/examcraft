@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { db, uid, nowIso, safeJsonParse, withDbRetry } from '../db.ts';
-import { getReqUserId } from './auth.ts';
+import { getReqUserId } from '../shared/authContext.ts';
 import {
   chatCompletion,
   streamChatCompletion,

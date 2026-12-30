@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Flame, Printer, Download, AlertTriangle, CheckCircle2, FileText, Loader2, Sparkles } from 'lucide-react';
-import { api } from '../lib/api';
+import { studyPlanApi } from '../features/study-plan';
 import { QUESTION_TYPE_META, type Course, type QuestionType } from '../types';
 import { RichContent } from './RichContent';
 
@@ -68,8 +68,8 @@ export const SprintView: React.FC<SprintViewProps> = ({ course, onJumpToDrill })
 
   useEffect(() => {
     setLoading(true);
-    api
-      .get<SprintPayload>(`/api/hub/sprint/course/${course.id}?mode=${mode}`)
+    studyPlanApi
+      .getSprint<SprintPayload>(course.id, mode)
       .then(setData)
       .finally(() => setLoading(false));
   }, [course.id, mode]);

@@ -23,7 +23,7 @@ import {
   NotebookPen,
   Search,
 } from 'lucide-react';
-import { api } from '../lib/api';
+import { drillApi } from '../features/drill';
 import {
   QUESTION_TYPE_META,
   type ChapterSummary,
@@ -155,11 +155,9 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
   }, [initialKpId, course.id]);
 
   useEffect(() => {
-    api.get<ChapterSummary[]>(`/api/chapters/course/${course.id}`).then(setChapters).catch(() => {});
-    api
-      .get<Array<{ targetId: string; isBookmarked: boolean; noteMarkdown: string }>>(
-        `/api/hub/bookmarks/course/${course.id}?targetType=question`
-      )
+    drillApi.listChapters(course.id).then(setChapters).catch(() => {});
+    drillApi
+      .listQuestionBookmarks(course.id)
       .then((list) => {
         const m: Record<string, { isBookmarked: boolean; noteMarkdown: string }> = {};
         for (const it of list) m[it.targetId] = { isBookmarked: it.isBookmarked, noteMarkdown: it.noteMarkdown };
@@ -174,7 +172,7 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
     if (filterChapter !== 'all') qs.set('chapterId', filterChapter);
     if (filterKpId !== 'all') qs.set('kpId', filterKpId);
     if (includeOutOfScope) qs.set('includeOutOfScope', '1');
-    const list = await api.get<Question[]>(`/api/questions/course/${course.id}?${qs.toString()}`);
+    const list = await drillApi.listQuestions(course.id, qs);
     setQuestions(list);
     setActiveIdx((prev) => (prev >= list.length ? 0 : prev));
   };
@@ -213,7 +211,7 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
     setGenerating(true);
     setBanner(null);
     try {
-      const res = await api.post<{ questions: Question[] }>(`/api/questions/course/${course.id}/generate`, {
+      const res = await drillApi.generateQuestions(course.id, {
         type: genType,
         count: genCount,
         difficulty: genDifficulty,
@@ -262,7 +260,7 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
     setGrading(true);
     setBanner(null);
     try {
-      const res = await api.post<GradeResult>(`/api/questions/${q.id}/grade`, {
+      const res = await drillApi.gradeAnswer(q.id, {
         userAnswer: ansToGrade,
         userImageData: photos[q.id],
         subAnswers,
@@ -340,7 +338,7 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
     setCreatingVariant(true);
     setBanner(null);
     try {
-      const variant = await api.post<Question>(`/api/questions/${currentQ.id}/variant`);
+      const variant = await drillApi.generateVariant(currentQ.id);
       setQuestions((prev) => {
         const copy = [...prev];
         copy.splice(activeIdx + 1, 0, variant);
@@ -358,7 +356,7 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
 
   const handleDeleteQuestion = async (id: string) => {
     if (!confirm('确定从题库中删除这道题？')) return;
-    await api.delete(`/api/questions/${id}`);
+    await drillApi.deleteQuestion(id);
     await loadQuestions();
     onRefreshCourse();
   };
@@ -697,7 +695,7 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
                         const prev = bookmarkMap[currentQ.id] || { isBookmarked: false, noteMarkdown: '' };
                         const nextFav = !prev.isBookmarked;
                         setBookmarkMap((m) => ({ ...m, [currentQ.id]: { ...prev, isBookmarked: nextFav } }));
-                        await api.put('/api/hub/bookmarks', {
+                        await drillApi.upsertQuestionBookmark({
                           courseId: course.id,
                           targetType: 'question',
                           targetId: currentQ.id,
@@ -746,7 +744,7 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
                           setSavingNote(true);
                           try {
                             const cur = bookmarkMap[currentQ.id] || { isBookmarked: false, noteMarkdown: '' };
-                            await api.put('/api/hub/bookmarks', {
+                            await drillApi.upsertQuestionBookmark({
                               courseId: course.id,
                               targetType: 'question',
                               targetId: currentQ.id,
@@ -1039,10 +1037,11 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
                           <button
                             onClick={async () => {
                               try {
-                                const res = await api.post<{ earnedScore: number; maxScore: number; isCorrect: boolean; aiFeedbackMarkdown: string }>(
-                                  `/api/questions/${currentQ.id}/manual-grade`,
-                                  { examItemId: currentRes.examItemId, earnedScore: draftScore, maxScore: effectiveMax }
-                                );
+                                const res = await drillApi.manualGrade(currentQ.id, {
+                                  examItemId: currentRes.examItemId,
+                                  earnedScore: draftScore,
+                                  maxScore: effectiveMax,
+                                });
                                 setResults((p) => ({
                                   ...p,
                                   [currentQ.id]: {
@@ -1329,7 +1328,7 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
                         const prev = bookmarkMap[currentQ.id] || { isBookmarked: false, noteMarkdown: '' };
                         const nextFav = !prev.isBookmarked;
                         setBookmarkMap((m) => ({ ...m, [currentQ.id]: { ...prev, isBookmarked: nextFav } }));
-                        await api.put('/api/hub/bookmarks', {
+                        await drillApi.upsertQuestionBookmark({
                           courseId: course.id,
                           targetType: 'question',
                           targetId: currentQ.id,
@@ -1370,7 +1369,7 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
                       setSavingNote(true);
                       try {
                         const cur = bookmarkMap[currentQ.id] || { isBookmarked: false, noteMarkdown: '' };
-                        await api.put('/api/hub/bookmarks', {
+                        await drillApi.upsertQuestionBookmark({
                           courseId: course.id,
                           targetType: 'question',
                           targetId: currentQ.id,

@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { db, uid, nowIso, safeJsonParse, withDbRetry } from '../db.ts';
-import { getReqUserId, requireAdmin } from './auth.ts';
+import { getReqUserId, requireAdmin } from '../shared/authContext.ts';
 import {
   AI_FEATURE_LABELS,
   getShanghaiDateParts,

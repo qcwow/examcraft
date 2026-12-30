@@ -2,11 +2,11 @@ import { Router } from 'express';
 import { db } from '../db.ts';
 import { detectCourseProfile } from '../services/courseProfiles.ts';
 import { getSpecialtiesForProfile, importCuratedPackForCourse } from '../services/specialtyPacks.ts';
-import { serializeQuestion } from './questions.ts';
+import { serializeQuestion } from '../modules/question/index.ts';
 import { syncCourseCanonicalKPs, batchMatchCourseQuestions } from '../services/kpMatcher.ts';
 import { syncCourseDefaultScopeRules } from '../services/scopeEngine.ts';
 import { supportsVisionModel } from '../services/llm.ts';
-import { getReqUserId, requireAdmin } from './auth.ts';
+import { getReqUserId, requireAdmin } from '../shared/authContext.ts';
 
 const router = Router();
 

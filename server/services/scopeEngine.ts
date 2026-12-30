@@ -392,3 +392,13 @@ export function buildScopePromptInstruction(courseId: string, requestedType?: st
   }
   return lines.join('\n');
 }
+
+/**
+ * Public domain query returning serialized exam scope rules for a course.
+ */
+export function listCourseScopeRules(courseId: string): ScopeRuleRow[] {
+  const rows = db
+    .prepare('SELECT * FROM exam_scope_rules WHERE course_id = ? ORDER BY source_priority ASC, updated_at DESC')
+    .all(courseId) as Array<Record<string, unknown>>;
+  return rows.map(serializeScopeRule);
+}

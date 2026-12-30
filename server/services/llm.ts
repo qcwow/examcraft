@@ -1,5 +1,21 @@
-import crypto from 'node:crypto';
-import { db, uid, getAISettings, nowIso, withDbRetry, type AISettings } from '../db.ts';
+import { db, uid, getAISettings, nowIso, type AISettings } from '../db.ts';
+import {
+  acquireAiSlot,
+  releaseAiSlot,
+  getAiQueueStats,
+  MAX_CONCURRENT_AI,
+} from '../infrastructure/ai/queue.ts';
+import {
+  makeAiCacheKey,
+  getCachedAiContent,
+  setCachedAiContent,
+} from '../infrastructure/ai/cache.ts';
+import {
+  normalizeChatEndpoint as normalizeEndpoint,
+  supportsVisionModel,
+  isReasoningModel,
+  assertAIConfigured,
+} from '../infrastructure/ai/providers/deepseek.ts';
 import {
   resolveEffectiveUsageContext,
   reserveUserQuota,
@@ -8,78 +24,43 @@ import {
   findModelPricing,
   type AiUsageContext,
   type RecordedUsageSummary,
-} from './aiMetering.ts';
+} from '../infrastructure/ai/metering.ts';
 
-// ===== MULTI-USER AI CONCURRENCY LIMITER, QUEUE & SHARED RESPONSE CACHE =====
-const MAX_CONCURRENT_AI = Number(process.env.AI_MAX_CONCURRENCY) || 4;
-let activeAiCalls = 0;
-const aiWaitQueue: Array<() => void> = [];
-
-async function acquireAiSlot(): Promise<void> {
-  if (activeAiCalls < MAX_CONCURRENT_AI) {
-    activeAiCalls += 1;
-    return;
-  }
-  await new Promise<void>((resolve) => {
-    aiWaitQueue.push(() => {
-      activeAiCalls += 1;
-      resolve();
-    });
-  });
-}
-
-function releaseAiSlot(): void {
-  activeAiCalls = Math.max(0, activeAiCalls - 1);
-  const next = aiWaitQueue.shift();
-  if (next) next();
-}
-
-export function getAiQueueStats() {
-  return { active: activeAiCalls, queued: aiWaitQueue.length, maxConcurrency: MAX_CONCURRENT_AI };
-}
-
-export function makeAiCacheKey(purpose: string, payload: unknown): string {
-  return crypto.createHash('sha256').update(`${purpose}:${JSON.stringify(payload)}`).digest('hex');
-}
-
-export function getCachedAiContent(cacheKey: string): string | null {
-  try {
-    const row = db.prepare('SELECT content FROM ai_response_cache WHERE cache_key = ?').get(cacheKey) as
-      | { content: string }
-      | undefined;
-    if (!row) return null;
-    withDbRetry(() => {
-      db.prepare('UPDATE ai_response_cache SET hit_count = hit_count + 1, updated_at = ? WHERE cache_key = ?').run(
-        nowIso(),
-        cacheKey
-      );
-    });
-    return row.content;
-  } catch {
-    return null;
-  }
-}
-
-export function setCachedAiContent(cacheKey: string, purpose: string, content: string): void {
-  if (!content || content.length < 10) return;
-  try {
-    const now = nowIso();
-    withDbRetry(() => {
-      db.prepare(`
-        INSERT INTO ai_response_cache (cache_key, purpose, content, hit_count, created_at, updated_at)
-        VALUES (?, ?, ?, 0, ?, ?)
-        ON CONFLICT(cache_key) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at
-      `).run(cacheKey, purpose, content, now, now);
-    });
-  } catch {
-    // non-fatal cache write error
-  }
-}
+export {
+  getAiQueueStats,
+  makeAiCacheKey,
+  getCachedAiContent,
+  setCachedAiContent,
+  supportsVisionModel,
+  isReasoningModel,
+  assertAIConfigured,
+};
 
 interface UpstreamAttemptResult {
   response: Response;
   attemptNo: number;
   attemptStarted: number;
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    const err = new Error('用户已停止生成');
+    err.name = 'AbortError';
+    return Promise.reject(err);
+  }
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      const err = new Error('用户已停止生成');
+      err.name = 'AbortError';
+      reject(err);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 /**
@@ -119,7 +100,7 @@ async function fetchWithRetry(
         });
         const delayMs = 800 * Math.pow(2, attempt) + Math.floor(Math.random() * 300);
         console.warn(`[AI] Transient HTTP ${resp.status}, retrying in ${delayMs}ms (${attemptNo}/${retries + 1})`);
-        await new Promise((r) => setTimeout(r, delayMs));
+        await sleepWithAbort(delayMs, options?.externalSignal);
         continue;
       }
       return { response: resp, attemptNo, attemptStarted };
@@ -140,7 +121,7 @@ async function fetchWithRetry(
         });
         const delayMs = 800 * Math.pow(2, attempt) + Math.floor(Math.random() * 300);
         console.warn(`[AI] Transient network error (${e.message}), retrying in ${delayMs}ms (${attemptNo}/${retries + 1})`);
-        await new Promise((r) => setTimeout(r, delayMs));
+        await sleepWithAbort(delayMs, options?.externalSignal);
         continue;
       }
       throw err;
@@ -154,56 +135,6 @@ export interface ChatMessage {
   content: string | Array<{ type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }>;
 }
 
-/**
- * Heuristic check for whether the currently configured model supports multimodal image vision input.
- */
-export function supportsVisionModel(modelName?: string): boolean {
-  const m = (modelName || getAISettings().modelName || '').toLowerCase();
-  if (m.trim() === 'deepseek-flash') return true;
-  return /gpt-4o|gpt-4\.1|gpt-4-vision|gpt-5|claude-3|claude-4|gemini|qwen.*vl|qwen2\.5-vl|glm-4v|internvl|llava|pixtral|doubao.*vision|moonshot.*vision|vision/i.test(
-    m
-  );
-}
-
-function normalizeEndpoint(baseUrl: string): string {
-  const trimmed = baseUrl.trim().replace(/\/+$/, '');
-  if (trimmed.endsWith('/chat/completions')) return trimmed;
-  return `${trimmed}/chat/completions`;
-}
-
-export function assertAIConfigured(custom?: Partial<AISettings>): AISettings {
-  const base = getAISettings();
-  const cfg: AISettings = {
-    apiBaseUrl: (custom?.apiBaseUrl ?? base.apiBaseUrl).trim(),
-    apiKey: (custom?.apiKey ?? base.apiKey).trim(),
-    modelName: (custom?.modelName ?? base.modelName).trim(),
-    verifierModelName: (custom?.verifierModelName ?? base.verifierModelName).trim(),
-    externalTikuUrl: (custom?.externalTikuUrl ?? base.externalTikuUrl).trim(),
-    externalTikuToken: (custom?.externalTikuToken ?? base.externalTikuToken).trim(),
-    mineruToken: (custom?.mineruToken ?? base.mineruToken).trim(),
-    mineruModelVersion: custom?.mineruModelVersion ?? base.mineruModelVersion,
-    temperature: custom?.temperature ?? base.temperature,
-    maxTokens: custom?.maxTokens ?? base.maxTokens,
-  };
-
-  if (!cfg.apiBaseUrl) {
-    throw new Error('尚未配置 AI 接口地址 (Base URL)，请先点击右上角「AI 设置」进行配置。');
-  }
-  if (!cfg.modelName) {
-    throw new Error('尚未配置模型名称 (Model)，请先在「AI 设置」中填写。');
-  }
-  // Allow empty key only for local Ollama/vLLM endpoints
-  const isLocal = /localhost|127\.0\.0\.1|0\.0\.0\.0/.test(cfg.apiBaseUrl);
-  if (!cfg.apiKey && !isLocal) {
-    throw new Error('尚未配置 API Key，请先点击右上角「AI 设置」填入你的 OpenAI 兼容 API Key（如 DeepSeek / 通义千问 / 硅基流动等）。');
-  }
-  return cfg;
-}
-
-export function isReasoningModel(modelName: string): boolean {
-  return /reasoner|deepseek-flash|\br1\b|qwq|thinking|^o[134]/i.test(modelName);
-}
-
 function buildCombinedSignal(timeoutMs: number, externalSignal?: AbortSignal): AbortSignal {
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   if (!externalSignal) return timeoutSignal;
@@ -215,6 +146,7 @@ export interface ChatCompletionOptions {
   maxTokens?: number;
   jsonMode?: boolean;
   timeoutMs?: number;
+  signal?: AbortSignal;
   overrideSettings?: Partial<AISettings>;
   cacheKey?: string;
   cachePurpose?: string;
@@ -235,6 +167,12 @@ export async function chatCompletion(
     }
   }
 
+  if (options?.signal?.aborted) {
+    const abortErr = new Error('任务已取消');
+    abortErr.name = 'AbortError';
+    throw abortErr;
+  }
+
   const cfg = assertAIConfigured(options?.overrideSettings);
   const ctx = resolveEffectiveUsageContext(options?.usageContext);
   const pricing = findModelPricing(cfg.modelName);
@@ -250,7 +188,12 @@ export async function chatCompletion(
         estimatedReserveTokens: options?.maxTokens ?? cfg.maxTokens,
       });
 
-  await acquireAiSlot();
+  try {
+    await acquireAiSlot(options?.signal);
+  } catch (err) {
+    reservation.release();
+    throw err;
+  }
   try {
     return await chatCompletionInner(messages, cfg, ctx, options);
   } finally {
@@ -271,7 +214,7 @@ async function chatCompletionInner(
   const baseMaxTokens = options?.maxTokens ?? cfg.maxTokens;
   const effectiveMaxTokens = isReasoningModel(cfg.modelName) ? Math.max(baseMaxTokens, 16384) : baseMaxTokens;
   console.log(
-    `[AI] POST ${endpoint} model=${cfg.modelName} feature=${ctx.feature} user=${ctx.userId || 'system'} max_tokens=${effectiveMaxTokens} active=${activeAiCalls}/${MAX_CONCURRENT_AI}`
+    `[AI] POST ${endpoint} model=${cfg.modelName} feature=${ctx.feature} user=${ctx.userId || 'system'} max_tokens=${effectiveMaxTokens} active=${getAiQueueStats().active}/${MAX_CONCURRENT_AI}`
   );
 
   const body: Record<string, unknown> = {
@@ -316,13 +259,14 @@ async function chatCompletionInner(
           ...(cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {}),
         },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: buildCombinedSignal(timeoutMs, options?.signal),
       }),
-      { onFailedAttempt: logFailedRetry }
+      { externalSignal: options?.signal, onFailedAttempt: logFailedRetry }
     );
   } catch (err) {
     const e = err as Error;
-    const isTimeout = e.name === 'TimeoutError' || /timeout|aborted/i.test(e.message);
+    const isAborted = Boolean(options?.signal?.aborted) || e.name === 'AbortError';
+    const isTimeout = !isAborted && (e.name === 'TimeoutError' || /timeout/i.test(e.message));
     recordAiUsageLog({
       requestId: uid(),
       userId: ctx.userId,
@@ -334,10 +278,15 @@ async function chatCompletionInner(
       jobId: ctx.jobId,
       isStream: false,
       attemptNo: 1,
-      status: isTimeout ? 'timeout' : 'error',
+      status: isAborted ? 'aborted' : isTimeout ? 'timeout' : 'error',
       errorMessage: e.message,
       durationMs: Date.now() - started,
     });
+    if (isAborted) {
+      const abortErr = new Error('任务已取消');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
     console.error(`[AI] Fetch failed after ${Date.now() - started}ms:`, e.message);
     if (isTimeout) {
       throw new Error(`请求上游 AI 接口超时（超过 ${Math.round(timeoutMs / 1000)} 秒无响应），可能是当前模型排队拥堵或接口地址不可达，请稍后重试或检查模型名/Base URL。`);
@@ -366,22 +315,49 @@ async function chatCompletionInner(
         durationMs: Date.now() - attemptStarted,
       });
       delete body.response_format;
-      const retryRes = await fetchWithRetry(
-        endpoint,
-        () => ({
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {}),
-          },
-          body: JSON.stringify(body),
-          signal: AbortSignal.timeout(timeoutMs),
-        }),
-        { onFailedAttempt: logFailedRetry }
-      );
-      response = retryRes.response;
-      attemptNo = attemptNo + retryRes.attemptNo;
-      attemptStarted = retryRes.attemptStarted;
+      try {
+        const retryRes = await fetchWithRetry(
+          endpoint,
+          () => ({
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {}),
+            },
+            body: JSON.stringify(body),
+            signal: buildCombinedSignal(timeoutMs, options?.signal),
+          }),
+          { externalSignal: options?.signal, onFailedAttempt: logFailedRetry }
+        );
+        response = retryRes.response;
+        attemptNo = attemptNo + retryRes.attemptNo;
+        attemptStarted = retryRes.attemptStarted;
+      } catch (retryErr) {
+        const e = retryErr as Error;
+        const isAborted = Boolean(options?.signal?.aborted) || e.name === 'AbortError';
+        const isTimeout = !isAborted && (e.name === 'TimeoutError' || /timeout/i.test(e.message));
+        recordAiUsageLog({
+          requestId: uid(),
+          userId: ctx.userId,
+          provider,
+          model: cfg.modelName,
+          feature: ctx.feature,
+          courseId: ctx.courseId,
+          questionId: ctx.questionId,
+          jobId: ctx.jobId,
+          isStream: false,
+          attemptNo: attemptNo + 1,
+          status: isAborted ? 'aborted' : isTimeout ? 'timeout' : 'error',
+          errorMessage: e.message,
+          durationMs: Date.now() - attemptStarted,
+        });
+        if (isAborted) {
+          const abortErr = new Error('任务已取消');
+          abortErr.name = 'AbortError';
+          throw abortErr;
+        }
+        throw retryErr;
+      }
     } else {
       recordAiUsageLog({
         requestId: uid(),
@@ -428,7 +404,8 @@ async function chatCompletionInner(
     rawBody = await response.text();
   } catch (err) {
     const e = err as Error;
-    const isTimeout = e.name === 'TimeoutError' || /timeout|aborted/i.test(e.message);
+    const isAborted = Boolean(options?.signal?.aborted) || e.name === 'AbortError';
+    const isTimeout = !isAborted && (e.name === 'TimeoutError' || /timeout/i.test(e.message));
     recordAiUsageLog({
       requestId: uid(),
       userId: ctx.userId,
@@ -440,10 +417,15 @@ async function chatCompletionInner(
       jobId: ctx.jobId,
       isStream: false,
       attemptNo,
-      status: isTimeout ? 'timeout' : 'error',
+      status: isAborted ? 'aborted' : isTimeout ? 'timeout' : 'error',
       errorMessage: e.message,
       durationMs: Date.now() - attemptStarted,
     });
+    if (isAborted) {
+      const abortErr = new Error('任务已取消');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
     if (isTimeout) {
       throw new Error(`上游 AI 服务器已接收请求，但等待模型生成超时（>${Math.round(timeoutMs / 1000)}s），请稍后重试。`);
     }
@@ -533,6 +515,12 @@ export async function streamChatCompletion(
   onDelta: (chunk: string) => void,
   options?: StreamChatOptions
 ): Promise<string> {
+  if (options?.signal?.aborted) {
+    const abortErr = new Error('任务已取消');
+    abortErr.name = 'AbortError';
+    throw abortErr;
+  }
+
   const cfg = assertAIConfigured(options?.overrideSettings);
   const ctx = resolveEffectiveUsageContext(options?.usageContext);
   const pricing = findModelPricing(cfg.modelName);
@@ -548,7 +536,12 @@ export async function streamChatCompletion(
         estimatedReserveTokens: options?.maxTokens ?? Math.max(cfg.maxTokens, 4096),
       });
 
-  await acquireAiSlot();
+  try {
+    await acquireAiSlot(options?.signal);
+  } catch (err) {
+    reservation.release();
+    throw err;
+  }
   try {
     return await streamChatCompletionInner(messages, onDelta, cfg, ctx, options);
   } finally {
@@ -571,7 +564,7 @@ async function streamChatCompletionInner(
   const requestedMax = options?.maxTokens ?? Math.max(cfg.maxTokens, 4096);
   const effectiveMaxTokens = isReasoningModel(cfg.modelName) ? Math.max(requestedMax, 16384) : requestedMax;
   console.log(
-    `[AI-Stream] POST ${endpoint} model=${cfg.modelName} feature=${ctx.feature} user=${ctx.userId || 'system'} max_tokens=${effectiveMaxTokens} active=${activeAiCalls}/${MAX_CONCURRENT_AI}`
+    `[AI-Stream] POST ${endpoint} model=${cfg.modelName} feature=${ctx.feature} user=${ctx.userId || 'system'} max_tokens=${effectiveMaxTokens} active=${getAiQueueStats().active}/${MAX_CONCURRENT_AI}`
   );
 
   const logFailedRetry = (info: { attemptNo: number; durationMs: number; status: 'error' | 'timeout' | 'aborted'; errorMessage: string }) => {
@@ -894,6 +887,8 @@ export async function chatJSON<T>(
   options?: {
     temperature?: number;
     maxTokens?: number;
+    timeoutMs?: number;
+    signal?: AbortSignal;
     overrideSettings?: Partial<AISettings>;
     cacheKey?: string;
     cachePurpose?: string;
@@ -905,6 +900,8 @@ export async function chatJSON<T>(
     temperature: options?.temperature ?? 0.3,
     maxTokens: options?.maxTokens ?? 4096,
     jsonMode: true,
+    timeoutMs: options?.timeoutMs,
+    signal: options?.signal,
     overrideSettings: options?.overrideSettings,
     cacheKey: options?.cacheKey,
     cachePurpose: options?.cachePurpose,

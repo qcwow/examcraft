@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { getAISettings, setSetting, withDbRetry } from '../db.ts';
 import { streamChatCompletion } from '../services/llm.ts';
-import { requireAdmin } from './auth.ts';
+import { requireAdmin } from '../shared/authContext.ts';
 
 const router = Router();
 

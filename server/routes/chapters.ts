@@ -3,7 +3,7 @@ import { db, uid, nowIso, withDbRetry } from '../db.ts';
 import { buildCourseContext } from '../services/courseContext.ts';
 import { streamChatCompletion, STEM_SYSTEM_PROMPT, type ChatMessage } from '../services/llm.ts';
 import { truncateText } from '../services/retrieval.ts';
-import { getReqUserId, requireAdmin } from './auth.ts';
+import { getReqUserId, requireAdmin } from '../shared/authContext.ts';
 
 const router = Router();
 

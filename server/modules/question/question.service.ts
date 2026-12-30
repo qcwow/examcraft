@@ -1,0 +1,519 @@
+import type { AuthUser } from '../../../shared/contracts/index.ts';
+import { getAISettings, nowIso, uid } from '../../db.ts';
+import { computeStemHash } from '../../services/bankHealth.ts';
+import { buildCourseContext } from '../../services/courseContext.ts';
+import { autoLinkQuestion } from '../../services/kpMatcher.ts';
+import { chatCompletion, chatJSON, makeAiCacheKey, QUESTION_TYPE_LABELS, STEM_SYSTEM_PROMPT } from '../../services/llm.ts';
+import { assertQuestionManageable, assertQuestionVisible, HttpError } from '../../services/permissions.ts';
+import { buildScopePromptInstruction } from '../../services/scopeEngine.ts';
+import { normalizeObjectiveAnswer } from './grading.service.ts';
+import {
+  deleteQuestionById,
+  findCourseNameById,
+  findQuestionRowById,
+  insertQuestionRecord,
+  listVisibleQuestions,
+  serializeQuestion,
+  updateCrossCheckStatus,
+  updateHumanVerification,
+  updateQuestionFields,
+} from './question.repository.ts';
+import type { GenerateQuestionsInput, QuestionListFilter, SerializedQuestion, SubQuestionDef } from './question.types.ts';
+
+export function listQuestionsForUser(filter: QuestionListFilter): SerializedQuestion[] {
+  return listVisibleQuestions(filter);
+}
+
+export async function generateTargetedQuestions(
+  user: AuthUser,
+  input: GenerateQuestionsInput
+): Promise<SerializedQuestion[]> {
+  const {
+    courseId,
+    type = 'single_choice',
+    count = 5,
+    difficulty = 'mixed',
+    chapterIds = [],
+    focusKeyPointsOnly = false,
+    customTopic = '',
+    specialtyTag = '',
+    signal,
+  } = input;
+
+  const safeCount = Math.max(1, Math.min(12, Number(count) || 5));
+  const typeLabel = QUESTION_TYPE_LABELS[type] || '单选题';
+  const ctx = buildCourseContext(courseId, {
+    chapterIds: Array.isArray(chapterIds) ? chapterIds : [],
+    query: [customTopic, typeLabel, focusKeyPointsOnly ? '重点 必考' : ''].filter(Boolean).join(' '),
+    maxTextbookChars: 9000,
+  });
+  const scopePrompt = buildScopePromptInstruction(courseId, type);
+
+  const formatHint =
+    type === 'single_choice'
+      ? '每道题必须有 4 个选项（["A. ...", "B. ...", "C. ...", "D. ..."]），answer 只写单个大写字母如 "B"。'
+      : type === 'multiple_choice'
+        ? '每道题必须有 4~5 个选项（["A. ...", ...]），正确答案包含 2~4 个选项，answer 写字母组合如 "ACD"。'
+        : type === 'true_false'
+          ? 'options 固定为 ["正确", "错误"]，answer 只能是 "正确" 或 "错误"。'
+          : type === 'fill_blank'
+            ? '题干用 ______ 标出空位，options 为 []，answer 给出准确填空结果（多个空用分号隔开）。'
+            : type === 'modeling'
+              ? 'options 为 []，题干给出具体业务场景要求绘制指定UML图（仅限用例图/类图/状态图/活动图/顺序图，严禁组件/部署/包图），referenceDiagramCode 必须提供可渲染的 Mermaid 图源码，rubric 按对象、关系、方向、多重性列采分点。'
+              : type === 'material_analysis'
+                ? 'options 为 []，stem 为完整背景材料（严禁编造教材原文/政策出处），subQuestions 必须包含 2 个子问（每问含 id, prompt, score: 15, answer, rubric, keywords），answer 为两问综合标准答案。'
+                : type === 'code_reading'
+                  ? 'options 为 []，stem 包含完整规范的 C++ 代码（无未定义行为、符合 C++11/17 标准，含头文件与 main 函数）并要求写出运行输出结果，answer 写精确输出，explanation 必须含逐行变量/容器状态追踪。'
+                  : type === 'code_fill'
+                    ? 'options 为 []，stem 包含完整 C++ 代码框架并用 /* ___(1)___ */ 标出 2~4 处填空位，answer 给出每空标准答案，explanation 讲清原理。'
+                    : 'options 为 []，answer 给出完整严谨的标准解答（推导过程/代码/分点论述），rubric 给出 3~5 条清晰的采分点。';
+
+  const generated = await chatJSON<{
+    questions: Array<{
+      difficulty: string;
+      stem: string;
+      options?: string[];
+      answer: string;
+      conciseAnswer?: string;
+      keywords?: string[];
+      memoryTip?: string;
+      rubric?: string[];
+      explanation: string;
+      knowledgePoints?: string[];
+      sourceBasis?: string;
+      commonMistake?: string;
+      referenceDiagramCode?: string;
+      subQuestions?: SubQuestionDef[];
+    }>;
+  }>(
+    [
+      { role: 'system', content: STEM_SYSTEM_PROMPT },
+      {
+        role: 'user',
+        content: `请为课程《${ctx.courseName}》精准命制 **${safeCount} 道【${typeLabel}】**（type="${type}"）。
+难度要求：${difficulty === 'mixed' ? '基础/中等/拔高合理搭配' : difficulty}。
+${focusKeyPointsOnly ? '务必优先围绕「老师划的重点」命题！' : ''}
+${customTopic ? `额外指定考点/主题：${customTopic}` : ''}
+
+【严格考试范围约束（必须遵守，超纲题一律作废）】
+${scopePrompt || '紧扣已上传课本与老师重点'}
+
+格式约束：
+- ${formatHint}
+- 所有数学公式使用 $...$ 或 $$...$$，代码使用代码块。
+- 每道题必须填写 sourceBasis（依据哪章哪节/老师重点）、commonMistake（易错原因）和 knowledgePoints（优先复用：${ctx.knowledgePointNames.slice(0, 25).join('、') || '自动提炼'}）。
+
+【老师划的重点】
+${ctx.keyPointsText || '（无）'}
+
+【往年试题风格参考】
+${ctx.pastExamStyleText || '（无）'}
+
+【课本/讲义内容】
+${ctx.textbookExcerpt}
+
+严格返回 JSON：
+{
+  "questions": [
+    {
+      "difficulty": "easy | medium | hard",
+      "stem": "题干内容",
+      "options": [],
+      "answer": "标准答案",
+      "conciseAnswer": "考场精简背诵版（简答/概念题填写，其他可留空）",
+      "keywords": ["核心关键词1", "核心关键词2"],
+      "memoryTip": "记忆口诀或要点",
+      "rubric": ["采分点1", "采分点2"],
+      "explanation": "详细解析（含推导过程/逐行追踪/错项排除）",
+      "knowledgePoints": ["知识点名称"],
+      "sourceBasis": "对应章节或老师重点依据",
+      "commonMistake": "常见丢分与易错原因",
+      "referenceDiagramCode": "",
+      "subQuestions": []
+    }
+  ]
+}`,
+      },
+    ],
+    { maxTokens: 6000, temperature: 0.4, signal, usageContext: { userId: user.id, feature: 'question_generate', courseId } }
+  );
+
+  if (signal?.aborted) {
+    const abortErr = new Error('任务已取消');
+    abortErr.name = 'AbortError';
+    throw abortErr;
+  }
+
+  const ownerUserId = user.role === 'admin' ? null : user.id;
+  const targetChapterId = Array.isArray(chapterIds) && chapterIds.length === 1 ? chapterIds[0] : null;
+  const now = nowIso();
+  const saved: SerializedQuestion[] = [];
+  const codeVerStatus = ['code_reading', 'code_fill', 'programming'].includes(type) ? 'pending_verify' : 'not_applicable';
+
+  for (const q of generated.questions || []) {
+    if (!q.stem || !q.answer) continue;
+    const id = uid();
+    const diff = q.difficulty === 'easy' || q.difficulty === 'hard' ? q.difficulty : 'medium';
+    const opts = Array.isArray(q.options) ? q.options : type === 'true_false' ? ['正确', '错误'] : [];
+    const rubric = Array.isArray(q.rubric) ? q.rubric : [];
+    const kps = Array.isArray(q.knowledgePoints) ? q.knowledgePoints : [];
+    const tags = ['AI生成', typeLabel, ...(customTopic ? [customTopic] : [])];
+
+    insertQuestionRecord({
+      id,
+      courseId,
+      chapterId: targetChapterId,
+      source: 'generated',
+      type,
+      difficulty: diff,
+      stem: q.stem,
+      options: opts,
+      answer: String(q.answer),
+      rubric,
+      explanation: q.explanation || '',
+      knowledgePoints: kps,
+      tags,
+      verifiedStatus: 'unverified',
+      verifyNote: 'AI生成题目，待人工核验',
+      scopeStatus: 'in_scope',
+      isAiGenerated: true,
+      sourceBasis: q.sourceBasis || 'AI依据课程资料命题',
+      commonMistake: q.commonMistake || '',
+      subQuestions: Array.isArray(q.subQuestions) ? q.subQuestions : [],
+      referenceDiagramCode: q.referenceDiagramCode || '',
+      codeVerificationStatus: codeVerStatus,
+      specialtyTag: specialtyTag || '',
+      conciseAnswer: q.conciseAnswer || '',
+      keywords: Array.isArray(q.keywords) ? q.keywords : [],
+      memoryTip: q.memoryTip || '',
+      textbookRef: q.sourceBasis || '',
+      stemHash: computeStemHash(q.stem),
+      ownerUserId,
+      createdAt: now,
+    });
+
+    autoLinkQuestion(courseId, id);
+    const row = findQuestionRowById(id);
+    if (row) saved.push(serializeQuestion(row));
+  }
+
+  return saved;
+}
+
+export async function generateQuestionDiagram(user: AuthUser, questionId: string): Promise<string> {
+  const row = assertQuestionVisible(questionId, user);
+  const q = serializeQuestion(row);
+  const diagram = await chatCompletion(
+    [
+      { role: 'system', content: STEM_SYSTEM_PROMPT },
+      {
+        role: 'user',
+        content: `按题意和参考答案画一张参考图，只返回 Mermaid 代码。节点 ID 用英文，中文标签用双引号。用例图中的参与者和用例使用无向实线关联，包含从基础用例指向被包含用例，扩展从扩展用例指向基础用例。不得输出样式、链接、初始化指令或 HTML。\n题目：${q.stem}\n答案：${q.answer}\n解析：${q.explanation}`,
+      },
+    ],
+    { temperature: 0.2, maxTokens: 3000, usageContext: { feature: 'question_diagram', courseId: q.courseId, questionId: q.id } }
+  );
+  const code = diagram.match(/\x60{3}(?:mermaid)?\s*([\s\S]*?)\x60{3}/i)?.[1]?.trim() || diagram.trim();
+  if (!/^(flowchart|graph|sequenceDiagram|classDiagram|stateDiagram(-v2)?|erDiagram)\b/.test(code) || /\x60{3}|%%\{|^\s*click\s/im.test(code)) {
+    throw new HttpError(502, '未生成有效的图表，请重试', 'INVALID_DIAGRAM');
+  }
+  return code;
+}
+
+export async function generateVariantQuestion(
+  user: AuthUser,
+  questionId: string,
+  signal?: AbortSignal
+): Promise<SerializedQuestion> {
+  const row = assertQuestionVisible(questionId, user);
+  if (signal?.aborted) {
+    const abortErr = new Error('任务已取消');
+    abortErr.name = 'AbortError';
+    throw abortErr;
+  }
+
+  const ownerUserId = user.role === 'admin' ? null : user.id;
+  const orig = serializeQuestion(row);
+  const courseName = findCourseNameById(orig.courseId);
+
+  const variant = await chatJSON<{
+    stem: string;
+    options?: string[];
+    answer: string;
+    rubric?: string[];
+    explanation: string;
+    knowledgePoints?: string[];
+    commonMistake?: string;
+  }>(
+    [
+      { role: 'system', content: STEM_SYSTEM_PROMPT },
+      {
+        role: 'user',
+        content: `请基于下面这道《${courseName}》的原题，命制 **1 道考察同一核心知识点但改变数值、条件或角度的同类变式巩固题**。
+保持题型为 "${orig.type}"（${QUESTION_TYPE_LABELS[orig.type] || orig.type}），难度为 "${orig.difficulty}"。
+
+【原题题干】
+${orig.stem}
+
+【原题选项】
+${orig.options.join('\n') || '无'}
+
+【原题答案与知识点】
+答案：${orig.answer}
+知识点：${orig.knowledgePoints.join('、')}
+
+严格返回 JSON：
+{
+  "stem": "新变式题题干（公式用 $...$）",
+  "options": [],
+  "answer": "标准答案",
+  "rubric": ["采分点1", "采分点2"],
+  "explanation": "完整解析，并指出与原题的联系与区别",
+  "knowledgePoints": ${JSON.stringify(orig.knowledgePoints)},
+  "commonMistake": "本题易错点"
+}`,
+      },
+    ],
+    { signal, usageContext: { userId: user.id, feature: 'mistake_variant', courseId: orig.courseId, questionId: orig.id } }
+  );
+
+  const id = uid();
+  insertQuestionRecord({
+    id,
+    courseId: orig.courseId,
+    chapterId: orig.chapterId,
+    source: 'variant',
+    type: orig.type,
+    difficulty: orig.difficulty,
+    stem: variant.stem,
+    options: Array.isArray(variant.options) ? variant.options : orig.type === 'true_false' ? ['正确', '错误'] : [],
+    answer: String(variant.answer),
+    rubric: Array.isArray(variant.rubric) ? variant.rubric : [],
+    explanation: variant.explanation || '',
+    knowledgePoints: Array.isArray(variant.knowledgePoints) ? variant.knowledgePoints : orig.knowledgePoints,
+    tags: ['AI变式题', '错题变式巩固'],
+    verifiedStatus: 'unverified',
+    verifyNote: 'AI变式题，待人工核验',
+    scopeStatus: orig.scopeStatus || 'in_scope',
+    isAiGenerated: true,
+    sourceBasis: '基于原题变式生成',
+    commonMistake: variant.commonMistake || orig.commonMistake || '',
+    specialtyTag: orig.specialtyTag || '',
+    stemHash: computeStemHash(variant.stem),
+    ownerUserId,
+    createdAt: nowIso(),
+  });
+
+  autoLinkQuestion(orig.courseId, id);
+  const saved = findQuestionRowById(id);
+  if (!saved) throw new HttpError(500, '变式题保存失败', 'INTERNAL_ERROR');
+  return serializeQuestion(saved);
+}
+
+export function updateQuestionByAdmin(questionId: string, fields: Record<string, unknown>): SerializedQuestion {
+  const existing = findQuestionRowById(questionId);
+  if (!existing) throw new HttpError(404, '题目不存在', 'NOT_FOUND');
+  const updated = updateQuestionFields(questionId, fields);
+  if (!updated) throw new HttpError(404, '题目不存在', 'NOT_FOUND');
+  return serializeQuestion(updated);
+}
+
+export async function verifyQuestionByAdmin(
+  questionId: string,
+  params: { answer?: string; explanation?: string; verifyNote?: string; regenerateExplanation?: boolean }
+): Promise<SerializedQuestion> {
+  const row = findQuestionRowById(questionId);
+  if (!row) throw new HttpError(404, '题目不存在', 'NOT_FOUND');
+  const q = serializeQuestion(row);
+
+  const nextAnswer = params.answer !== undefined && params.answer.trim() ? params.answer.trim() : q.answer;
+  let nextExplanation = params.explanation !== undefined ? params.explanation : q.explanation;
+
+  if (params.regenerateExplanation) {
+    const courseName = findCourseNameById(q.courseId);
+    nextExplanation = await chatCompletion(
+      [
+        { role: 'system', content: STEM_SYSTEM_PROMPT },
+        {
+          role: 'user',
+          content: `下面这道《${courseName}》题目的标准答案已经过人工/权威题库核验，确定为：**${nextAnswer}**。
+请你严格基于这个**已核验的标准答案**，重新编写清晰、严谨、步骤完整的推导与解析。
+
+【题干】
+${q.stem}
+
+【选项】
+${q.options.join('\n') || '无'}
+
+【已核验标准答案】
+${nextAnswer}`,
+        },
+      ],
+      { temperature: 0.25, maxTokens: 2048, usageContext: { feature: 'question_verify', courseId: q.courseId, questionId: q.id } }
+    );
+  }
+
+  const updated = updateHumanVerification(
+    q.id,
+    nextAnswer,
+    nextExplanation,
+    (params.verifyNote || '已人工/搜题软件核验').trim() || '已人工/搜题软件核验'
+  );
+  if (!updated) throw new HttpError(404, '题目不存在', 'NOT_FOUND');
+  return serializeQuestion(updated);
+}
+
+export async function crossCheckQuestion(user: AuthUser, questionId: string) {
+  const row = assertQuestionVisible(questionId, user);
+  const q = serializeQuestion(row);
+  const settings = getAISettings();
+  const verifierModel = settings.verifierModelName || settings.modelName;
+
+  const blindSolve = await chatJSON<{
+    independentAnswer: string;
+    derivationMarkdown: string;
+    confidence: 'high' | 'medium' | 'low';
+  }>(
+    [
+      { role: 'system', content: STEM_SYSTEM_PROMPT },
+      {
+        role: 'user',
+        content: `请作为独立审题专家，从零开始严谨求解下面这道【${QUESTION_TYPE_LABELS[q.type] || q.type}】。
+若是单选题，independentAnswer 只写单个字母（如 "B"）；多选题写字母组合（如 "ABC"）；判断题写 "正确" 或 "错误"。
+
+【题干】
+${q.stem}
+
+【选项】
+${q.options.join('\n') || '无'}
+
+严格返回 JSON：
+{
+  "independentAnswer": "你的独立计算最终答案",
+  "derivationMarkdown": "你的完整验算步骤（Markdown + LaTeX）",
+  "confidence": "high | medium | low"
+}`,
+      },
+    ],
+    {
+      temperature: 0.1,
+      maxTokens: 3000,
+      overrideSettings: { modelName: verifierModel },
+      cacheKey: makeAiCacheKey('cross_check', { qId: q.id, model: verifierModel, stem: q.stem }),
+      cachePurpose: 'question_cross_check',
+      usageContext: { feature: 'question_verify', courseId: q.courseId, questionId: q.id },
+    }
+  );
+
+  let consistent = false;
+  let comparisonSummary = '';
+
+  if (['single_choice', 'multiple_choice', 'true_false'].includes(q.type)) {
+    const a1 = normalizeObjectiveAnswer(q.type, q.answer);
+    const a2 = normalizeObjectiveAnswer(q.type, blindSolve.independentAnswer);
+    consistent = a1 === a2;
+    comparisonSummary = consistent
+      ? `独立复核模型（${verifierModel}）盲测结果为 **${a2}**，与原答案 **${a1}** 完全一致。`
+      : `⚠️ 存在分歧！原答案为 **${a1}**，独立复核模型（${verifierModel}）盲测结果为 **${a2}**，建议人工核实！`;
+  } else {
+    const judge = await chatJSON<{ isEquivalent: boolean; summary: string }>(
+      [
+        { role: 'system', content: STEM_SYSTEM_PROMPT },
+        {
+          role: 'user',
+          content: `请比对同一道题的【原答案】与【独立复核答案】在数学/逻辑上是否本质等价一致。
+【原答案】
+${q.answer}
+
+【独立复核答案】
+${blindSolve.independentAnswer}
+
+严格返回 JSON：{ "isEquivalent": true, "summary": "简明对比结论" }`,
+        },
+      ],
+      { temperature: 0.1, maxTokens: 800, usageContext: { feature: 'question_verify', courseId: q.courseId, questionId: q.id } }
+    );
+    consistent = Boolean(judge.isEquivalent);
+    comparisonSummary = consistent
+      ? `✅ 独立复核（${verifierModel}）结论一致：${judge.summary}`
+      : `⚠️ 独立复核（${verifierModel}）发现分歧：${judge.summary}`;
+  }
+
+  const nextStatus = consistent ? 'ai_consistent' : 'ai_conflict';
+  const note = `${comparisonSummary}\n\n**独立验算过程**：\n${blindSolve.derivationMarkdown}`;
+
+  const canPersistToBank = user.role === 'admin' || (row.owner_user_id && String(row.owner_user_id) === user.id);
+  let resultQuestion: SerializedQuestion = {
+    ...q,
+    verifiedStatus: nextStatus as SerializedQuestion['verifiedStatus'],
+    verifyNote: note,
+  };
+  if (canPersistToBank) {
+    const updated = updateCrossCheckStatus(q.id, nextStatus, note);
+    if (updated) resultQuestion = serializeQuestion(updated);
+  }
+
+  return {
+    question: resultQuestion,
+    persistedToSharedBank: Boolean(canPersistToBank),
+    consistent,
+    independentAnswer: blindSolve.independentAnswer,
+    verifierModel,
+    comparisonSummary,
+    derivationMarkdown: blindSolve.derivationMarkdown,
+  };
+}
+
+export async function lookupExternalTiku(user: AuthUser, questionId: string) {
+  const row = assertQuestionVisible(questionId, user);
+  const q = serializeQuestion(row);
+  const settings = getAISettings();
+  if (!settings.externalTikuUrl) {
+    throw new HttpError(400, '尚未配置外部题库查题接口（可在左下角「AI 设置 -> 进阶」中配置）。', 'BAD_REQUEST');
+  }
+
+  const typeCodeMap: Record<string, number> = {
+    single_choice: 0,
+    multiple_choice: 1,
+    fill_blank: 2,
+    true_false: 3,
+    short_answer: 4,
+    analysis: 4,
+    calculation: 4,
+    programming: 4,
+    modeling: 4,
+    material_analysis: 4,
+    code_reading: 4,
+    code_fill: 2,
+  };
+
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (settings.externalTikuToken) headers.Authorization = `Bearer ${settings.externalTikuToken}`;
+
+  const resp = await fetch(settings.externalTikuUrl, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      question: q.stem.replace(/\$+/g, ''),
+      options: q.options,
+      type: typeCodeMap[q.type] ?? 0,
+    }),
+  });
+
+  const text = await resp.text();
+  let parsed: unknown = text;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    // keep raw
+  }
+  if (!resp.ok) {
+    throw new HttpError(502, `外部题库接口返回异常 (${resp.status}): ${text.slice(0, 200)}`, 'UPSTREAM_ERROR');
+  }
+  return { ok: true, result: parsed };
+}
+
+export function deleteQuestionForUser(user: AuthUser, questionId: string): void {
+  assertQuestionManageable(questionId, user);
+  deleteQuestionById(questionId);
+}

@@ -17,9 +17,21 @@ import {
   Save,
   Eye,
   MessageSquareText,
+  AlertTriangle,
 } from 'lucide-react';
-import { api, ApiHttpError } from '../lib/api';
-import { getUserStorageItem, removeUserStorageItem, setUserStorageItem } from '../lib/userStorage';
+import {
+  examApi,
+  examDraftStorage,
+  ExamAutoSaveCoordinator,
+  mergeExamSnapshotsThreeWay,
+  submitExamSafely,
+  type AutoSaveStatus,
+  type ConflictResolutionChoice,
+  type ExamDraftConflict,
+  type ExamSnapshotData,
+  type LatestServerDraft,
+  type MockPreflightResult,
+} from '../features/exam';
 import {
   QUESTION_TYPE_META,
   type Course,
@@ -42,14 +54,6 @@ interface MockExamViewProps {
   onGoMaterials: () => void;
 }
 
-interface LocalExamDraft {
-  examId: string;
-  updatedAt: string;
-  answers: Record<string, string>;
-  photos: Record<string, string>;
-  flags: Record<string, boolean>;
-}
-
 export const MockExamView: React.FC<MockExamViewProps> = ({
   course,
   userId,
@@ -67,21 +71,18 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
   const [sourceMode, setSourceMode] = useState<'ai_fresh' | 'hybrid' | 'bank_only'>('hybrid');
   const [timingMode, setTimingMode] = useState<'timed' | 'untimed'>('timed');
   const [preferUnpracticed, setPreferUnpracticed] = useState(true);
-  const [preflight, setPreflight] = useState<{
-    canBuildCompleteFromBank: boolean;
-    blueprintTotalScore: number;
-    totalRequired: number;
-    totalGap: number;
-    sections: Array<{ label: string; requiredCount: number; availableInScope: number; gap: number }>;
-  } | null>(null);
+  const [preflight, setPreflight] = useState<MockPreflightResult | null>(null);
   const [generating, setGenerating] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [regrading, setRegrading] = useState(false);
   const [savingDraft, setSavingDraft] = useState(false);
-  const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const [saveStatus, setSaveStatus] = useState<AutoSaveStatus>('idle');
   const [lastSavedText, setLastSavedText] = useState('');
   const [recoveredLocalDraft, setRecoveredLocalDraft] = useState(false);
-  const [draftVersion, setDraftVersion] = useState(0);
+  const [saveNotice, setSaveNotice] = useState('');
+  const [draftConflicts, setDraftConflicts] = useState<ExamDraftConflict[]>([]);
+  const [conflictChoices, setConflictChoices] = useState<Record<string, ConflictResolutionChoice>>({});
+  const [resolvingConflicts, setResolvingConflicts] = useState(false);
   const [manualScoreDraft, setManualScoreDraft] = useState<Record<string, number>>({});
   const [manualNoteDraft, setManualNoteDraft] = useState<Record<string, string>>({});
   const [error, setError] = useState('');
@@ -98,78 +99,203 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
   const [secondsLeft, setSecondsLeft] = useState<number | null>(null);
   const [timerPaused, setTimerPaused] = useState(false);
   const [expiresAtMs, setExpiresAtMs] = useState<number | null>(null);
-  const hydratedExamRef = useRef<string | null>(null);
-  const dirtyRef = useRef(false);
-  const draftVersionRef = useRef(0);
-  draftVersionRef.current = draftVersion;
 
-  const draftStorageKey = (examId: string) => `exam_draft_${examId}`;
+  // Race-safe auto-save coordinator & latest snapshot refs
+  const coordinatorRef = useRef<ExamAutoSaveCoordinator | null>(null);
+  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const latestAnswersRef = useRef<Record<string, string>>({});
+  const latestPhotosRef = useRef<Record<string, string>>({});
+  const latestFlagsRef = useRef<Record<string, boolean>>({});
+  latestAnswersRef.current = localAnswers;
+  latestPhotosRef.current = photos;
+  latestFlagsRef.current = localFlags;
+
+  const disposeCoordinator = () => {
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    coordinatorRef.current?.dispose();
+    coordinatorRef.current = null;
+  };
+
+  useEffect(() => () => disposeCoordinator(), []);
 
   const loadExams = () => {
-    api.get<ExamListItem[]>(`/api/exams/course/${course.id}`).then(setExams).catch(() => {});
+    examApi.listByCourse(course.id).then(setExams).catch(() => {});
   };
 
   useEffect(() => {
+    disposeCoordinator();
     setActiveExam(null);
-    hydratedExamRef.current = null;
-    dirtyRef.current = false;
     loadExams();
-    api
-      .post<typeof preflight>(`/api/exams/course/${course.id}/preflight`, {})
+    examApi
+      .preflight(course.id)
       .then(setPreflight)
       .catch(() => setPreflight(null));
   }, [course.id]);
 
+  const extractServerSnapshot = (detail: ExamDetail): ExamSnapshotData => {
+    const answers: Record<string, string> = {};
+    const photosMap: Record<string, string> = {};
+    const flags: Record<string, boolean> = {};
+    detail.items.forEach((it) => {
+      answers[it.id] = it.userAnswer || '';
+      photosMap[it.id] = it.userImageData || '';
+      flags[it.id] = it.flagged;
+    });
+    return { answers, photos: photosMap, flags };
+  };
+
+  const snapshotsEqual = (itemIds: string[], a: ExamSnapshotData, b: ExamSnapshotData): boolean =>
+    itemIds.every(
+      (id) =>
+        (a.answers[id] || '') === (b.answers[id] || '') &&
+        (a.photos[id] || '') === (b.photos[id] || '') &&
+        Boolean(a.flags[id]) === Boolean(b.flags[id])
+    );
+
   const openExam = async (examId: string) => {
-    const detail = await api.get<ExamDetail>(`/api/exams/${examId}`);
+    disposeCoordinator();
+    setDraftConflicts([]);
+    setConflictChoices({});
+    setSaveNotice('');
+
+    const detail = await examApi.getDetail(examId);
     setActiveExam(detail);
 
-    const serverAnsMap: Record<string, string> = {};
-    const serverPhotoMap: Record<string, string> = {};
-    const serverFlagMap: Record<string, boolean> = {};
-    detail.items.forEach((it) => {
-      serverAnsMap[it.id] = it.userAnswer || '';
-      serverPhotoMap[it.id] = it.userImageData || '';
-      serverFlagMap[it.id] = it.flagged;
-    });
+    const itemIds = detail.items.map((it) => it.id);
+    const serverSnap = extractServerSnapshot(detail);
 
-    // Offline draft recovery: only if exam is still in_progress and per-user local draft is newer than server draft
-    let nextAns = serverAnsMap;
-    let nextPhotos = serverPhotoMap;
-    let nextFlags = serverFlagMap;
+    // Clock-skew-safe offline draft recovery supporting both `mock_draft_` and legacy `exam_draft_` keys
+    let nextSnap: ExamSnapshotData = serverSnap;
     let recovered = false;
+    let initialConflicts: ExamDraftConflict[] = [];
+    let initialNotice = '';
 
     if (detail.status === 'in_progress' && userId) {
-      const rawLocal = getUserStorageItem(userId, draftStorageKey(examId));
-      if (rawLocal) {
-        try {
-          const parsed = JSON.parse(rawLocal) as LocalExamDraft;
-          if (
-            parsed.examId === examId &&
-            parsed.updatedAt &&
-            (!detail.draftUpdatedAt || parsed.updatedAt > detail.draftUpdatedAt)
-          ) {
-            nextAns = { ...serverAnsMap, ...parsed.answers };
-            nextPhotos = { ...serverPhotoMap, ...parsed.photos };
-            nextFlags = { ...serverFlagMap, ...parsed.flags };
-            recovered = true;
+      const localDraft = examDraftStorage.load(userId, examId);
+      if (localDraft) {
+        const localSnap: ExamSnapshotData = {
+          answers: { ...serverSnap.answers, ...localDraft.answers },
+          photos: { ...serverSnap.photos, ...localDraft.photos },
+          flags: { ...serverSnap.flags, ...localDraft.flags },
+        };
+
+        if (snapshotsEqual(itemIds, localSnap, serverSnap)) {
+          examDraftStorage.clear(userId, examId);
+        } else {
+          const baseSnap: ExamSnapshotData = localDraft.baseSnapshot
+            ? localDraft.baseSnapshot
+            : (localDraft.baseDraftVersion ?? localDraft.draftVersion) === (detail.draftVersion ?? 0)
+              ? serverSnap
+              : { answers: {}, photos: {}, flags: {} };
+
+          const mergeRes = mergeExamSnapshotsThreeWay(itemIds, baseSnap, localSnap, serverSnap);
+          nextSnap = mergeRes.merged;
+          initialConflicts = mergeRes.conflicts;
+          recovered = true;
+          if (mergeRes.conflicts.length > 0) {
+            const initChoices: Record<string, ConflictResolutionChoice> = {};
+            mergeRes.conflicts.forEach((c) => {
+              initChoices[c.itemId] = 'local';
+            });
+            setDraftConflicts(mergeRes.conflicts);
+            setConflictChoices(initChoices);
+          } else if (mergeRes.autoMergedItemIds.length > 0 && (localDraft.baseDraftVersion ?? localDraft.draftVersion ?? 0) < (detail.draftVersion ?? 0)) {
+            initialNotice = '已自动合并本地离线草稿与服务端最新进度';
           }
-        } catch {
-          // ignore malformed local draft
         }
       }
     } else if (userId && detail.status !== 'in_progress') {
-      removeUserStorageItem(userId, draftStorageKey(examId));
+      examDraftStorage.clear(userId, examId);
     }
 
-    setLocalAnswers(nextAns);
-    setPhotos(nextPhotos);
-    setLocalFlags(nextFlags);
+    setLocalAnswers(nextSnap.answers);
+    setPhotos(nextSnap.photos);
+    setLocalFlags(nextSnap.flags);
+    latestAnswersRef.current = nextSnap.answers;
+    latestPhotosRef.current = nextSnap.photos;
+    latestFlagsRef.current = nextSnap.flags;
     setRecoveredLocalDraft(recovered);
-    setDraftVersion(detail.draftVersion ?? 0);
-    draftVersionRef.current = detail.draftVersion ?? 0;
-    setSaveStatus(recovered ? 'error' : 'idle');
+    setSaveNotice(initialNotice);
+    setSaveStatus(initialConflicts.length > 0 ? 'conflict' : recovered ? 'error' : 'idle');
     setLastSavedText(detail.draftUpdatedAt ? new Date(detail.draftUpdatedAt).toLocaleTimeString('zh-CN') : '');
+
+    if (detail.status === 'in_progress') {
+      const coord = new ExamAutoSaveCoordinator({
+        examId: detail.id,
+        userId,
+        itemIds,
+        initialDraftVersion: detail.draftVersion ?? 0,
+        initialDirty: recovered,
+        storage: examDraftStorage,
+        saveToServer: (id, payload) => examApi.saveProgress(id, payload),
+        fetchLatestServerDraft: async (id): Promise<LatestServerDraft> => {
+          const latest = await examApi.getDetail(id);
+          return {
+            status: latest.status,
+            draftVersion: latest.draftVersion ?? 0,
+            draftUpdatedAt: latest.draftUpdatedAt || '',
+            snapshot: extractServerSnapshot(latest),
+          };
+        },
+        onStatusChange: (status, meta) => {
+          setSaveStatus(status);
+          if (status === 'saved') {
+            setRecoveredLocalDraft(false);
+            if (meta?.lastSavedIso) {
+              setLastSavedText(new Date(meta.lastSavedIso).toLocaleTimeString('zh-CN'));
+            }
+          } else if (meta?.message && status === 'error') {
+            setError(meta.message);
+          }
+        },
+        onMergedSnapshot: (snapshot, _ver, autoMergedIds) => {
+          setLocalAnswers(snapshot.answers);
+          setPhotos(snapshot.photos);
+          setLocalFlags(snapshot.flags);
+          latestAnswersRef.current = snapshot.answers;
+          latestPhotosRef.current = snapshot.photos;
+          latestFlagsRef.current = snapshot.flags;
+          if (autoMergedIds.length > 0) {
+            setSaveNotice(`已自动合并另一页面/设备对 ${autoMergedIds.length} 道题的修改`);
+          }
+        },
+        onConflictsDetected: (conflicts, nonConflictingMerged) => {
+          setLocalAnswers(nonConflictingMerged.answers);
+          setPhotos(nonConflictingMerged.photos);
+          setLocalFlags(nonConflictingMerged.flags);
+          latestAnswersRef.current = nonConflictingMerged.answers;
+          latestPhotosRef.current = nonConflictingMerged.photos;
+          latestFlagsRef.current = nonConflictingMerged.flags;
+          setDraftConflicts(conflicts);
+          setConflictChoices((prev) => {
+            const next = { ...prev };
+            for (const c of conflicts) {
+              if (!next[c.itemId]) next[c.itemId] = 'local';
+            }
+            return next;
+          });
+        },
+        onAlreadySubmitted: () => {
+          void openExam(detail.id).then(() => {
+            setSaveNotice('检测到试卷已在另一页面或设备完成交卷，已同步最新状态。');
+          });
+        },
+      });
+      coord.hydrate(nextSnap, detail.draftVersion ?? 0, {
+        markDirty: recovered,
+        baseSnapshot: serverSnap,
+        initialConflicts,
+      });
+      coordinatorRef.current = coord;
+      if (recovered && initialConflicts.length === 0) {
+        debounceTimerRef.current = setTimeout(() => {
+          void coord.flush();
+        }, 1200);
+      }
+    }
 
     // Authoritative persistent timer from server (never resets to full 120 minutes!)
     setTimerPaused(Boolean(detail.isPaused));
@@ -181,8 +307,6 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
       setExpiresAtMs(detail.expiresAt ? new Date(detail.expiresAt).getTime() : Date.now() + detail.remainingSeconds * 1000);
     }
 
-    hydratedExamRef.current = examId;
-    dirtyRef.current = recovered;
     setError('');
   };
 
@@ -204,87 +328,28 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
     return () => clearInterval(timer);
   }, [activeExam?.id, activeExam?.status, timerPaused, expiresAtMs]);
 
-  const persistLocalDraftSnapshot = (
-    examId: string,
-    ans: Record<string, string>,
-    ph: Record<string, string>,
-    fl: Record<string, boolean>
-  ) => {
-    if (!userId) return;
-    const payload: LocalExamDraft = {
-      examId,
-      updatedAt: new Date().toISOString(),
-      answers: ans,
-      photos: ph,
-      flags: fl,
-    };
-    setUserStorageItem(userId, draftStorageKey(examId), JSON.stringify(payload));
-  };
-
   const buildPayloadItems = () =>
     (activeExam?.items || []).map((it) => ({
       id: it.id,
-      userAnswer: localAnswers[it.id] || '',
-      userImageData: photos[it.id] || '',
-      flagged: Boolean(localFlags[it.id]),
+      userAnswer: latestAnswersRef.current[it.id] || '',
+      userImageData: latestPhotosRef.current[it.id] || '',
+      flagged: Boolean(latestFlagsRef.current[it.id]),
     }));
 
-  const syncDraftToServer = async (quiet = false) => {
-    if (!activeExam || activeExam.status !== 'in_progress' || submitting) return;
-    if (!quiet) setSavingDraft(true);
-    setSaveStatus('saving');
-    const clientUpdatedAt = new Date().toISOString();
-    persistLocalDraftSnapshot(activeExam.id, localAnswers, photos, localFlags);
-    try {
-      const res = await api.put<{
-        ok: boolean;
-        draftVersion: number;
-        draftUpdatedAt: string;
-        remainingSeconds?: number | null;
-        expiresAt?: string | null;
-      }>(`/api/exams/${activeExam.id}/progress`, {
-        items: buildPayloadItems(),
-        draftVersion: draftVersionRef.current,
-        clientUpdatedAt,
-      });
-      setDraftVersion(res.draftVersion);
-      draftVersionRef.current = res.draftVersion;
-      dirtyRef.current = false;
-      setRecoveredLocalDraft(false);
-      setSaveStatus('saved');
-      setLastSavedText(new Date(res.draftUpdatedAt).toLocaleTimeString('zh-CN'));
-      if (userId) removeUserStorageItem(userId, draftStorageKey(activeExam.id));
-    } catch (err) {
-      if (err instanceof ApiHttpError && err.code === 'EXAM_ALREADY_SUBMITTED') {
-        dirtyRef.current = false;
-        if (userId) removeUserStorageItem(userId, draftStorageKey(activeExam.id));
-        await openExam(activeExam.id);
-        return;
-      }
-      setSaveStatus('error');
-    } finally {
-      if (!quiet) setSavingDraft(false);
-    }
-  };
-
-  // Debounced auto-save (1.2s after any answer/photo/flag change while in_progress)
-  useEffect(() => {
-    if (!activeExam || activeExam.status !== 'in_progress') return;
-    if (hydratedExamRef.current !== activeExam.id) return;
-    if (!dirtyRef.current) return;
-
-    persistLocalDraftSnapshot(activeExam.id, localAnswers, photos, localFlags);
-    const timer = setTimeout(() => {
-      void syncDraftToServer(true);
+  const scheduleAutoSave = (nextAnswers: Record<string, string>, nextPhotos: Record<string, string>, nextFlags: Record<string, boolean>) => {
+    const coord = coordinatorRef.current;
+    if (!coord || !activeExam || activeExam.status !== 'in_progress' || submitting) return;
+    coord.recordEdit({ answers: nextAnswers, photos: nextPhotos, flags: nextFlags });
+    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+    debounceTimerRef.current = setTimeout(() => {
+      void coord.flush();
     }, 1200);
-    return () => clearTimeout(timer);
-  }, [localAnswers, photos, localFlags, activeExam?.id, activeExam?.status]);
+  };
 
   const handleTogglePause = async () => {
     if (!activeExam || activeExam.status !== 'in_progress') return;
     try {
-      const endpoint = timerPaused ? `/api/exams/${activeExam.id}/resume` : `/api/exams/${activeExam.id}/pause`;
-      const res = await api.post<{ isPaused: boolean; remainingSeconds: number | null; expiresAt: string | null }>(endpoint, {});
+      const res = timerPaused ? await examApi.resume(activeExam.id) : await examApi.pause(activeExam.id);
       setTimerPaused(res.isPaused);
       setSecondsLeft(res.remainingSeconds);
       setExpiresAtMs(res.expiresAt ? new Date(res.expiresAt).getTime() : null);
@@ -297,7 +362,7 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
     setGenerating(true);
     setError('');
     try {
-      const res = await api.post<{ id: string }>(`/api/exams/course/${course.id}/generate-mock`, {
+      const res = await examApi.generateMock(course.id, {
         title: customTitle.trim() || undefined,
         sourceMode,
         timingMode,
@@ -319,7 +384,7 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
     setRegrading(true);
     setError('');
     try {
-      await api.post(`/api/exams/${activeExam.id}/regrade`, itemId ? { itemId } : {});
+      await examApi.regrade(activeExam.id, itemId);
       await openExam(activeExam.id);
       loadExams();
       onRefreshCourse();
@@ -335,10 +400,7 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
     const score = manualScoreDraft[itemId] ?? Math.round(maxScore * 0.8 * 2) / 2;
     const comment = manualNoteDraft[itemId] || '';
     try {
-      await api.put(`/api/exams/${activeExam.id}/items/${itemId}/manual-grade`, {
-        earnedScore: score,
-        comment,
-      });
+      await examApi.manualGradeItem(activeExam.id, itemId, score, comment);
       await openExam(activeExam.id);
       loadExams();
       onRefreshCourse();
@@ -347,12 +409,57 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
     }
   };
 
+  const handleResolveConflicts = async () => {
+    const coord = coordinatorRef.current;
+    if (!coord || draftConflicts.length === 0) return;
+    setResolvingConflicts(true);
+    setError('');
+    try {
+      const { resolvedSnapshot, synced } = await coord.resolveConflicts(conflictChoices);
+      setLocalAnswers(resolvedSnapshot.answers);
+      setPhotos(resolvedSnapshot.photos);
+      setLocalFlags(resolvedSnapshot.flags);
+      latestAnswersRef.current = resolvedSnapshot.answers;
+      latestPhotosRef.current = resolvedSnapshot.photos;
+      latestFlagsRef.current = resolvedSnapshot.flags;
+      setDraftConflicts([]);
+      setConflictChoices({});
+      if (synced) {
+        setSaveNotice('草稿冲突已解决并同步至服务端');
+      }
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setResolvingConflicts(false);
+    }
+  };
+
   const handleSaveDraft = async () => {
-    await syncDraftToServer(false);
+    const coord = coordinatorRef.current;
+    if (!coord || !activeExam || activeExam.status !== 'in_progress' || submitting) return;
+    if (draftConflicts.length > 0) {
+      setError('请先在下方选择冲突题目的保留版本，再保存草稿。');
+      return;
+    }
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    setSavingDraft(true);
+    setError('');
+    try {
+      await coord.flush();
+    } finally {
+      setSavingDraft(false);
+    }
   };
 
   const handleSubmitExam = async () => {
     if (!activeExam || submitting) return;
+    if (draftConflicts.length > 0) {
+      setError('检测到未处理的跨设备/多页面草稿冲突，请先选择保留版本后再交卷。');
+      return;
+    }
     const unanswered = activeExam.items.filter(it => !photos[it.id] && !localAnswers[it.id]?.trim()).length;
     const tip =
       unanswered > 0
@@ -360,17 +467,40 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
         : '确定交卷并启动 AI 全卷评分与考情诊断吗？';
     if (!confirm(tip)) return;
 
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+
     setSubmitting(true);
     setError('');
+    setSaveNotice('');
     try {
-      await api.post(`/api/exams/${activeExam.id}/submit`, { items: buildPayloadItems() });
-      dirtyRef.current = false;
-      if (userId) removeUserStorageItem(userId, draftStorageKey(activeExam.id));
-      await openExam(activeExam.id);
-      loadExams();
-      onRefreshCourse();
-    } catch (err) {
-      setError((err as Error).message);
+      const result = await submitExamSafely({
+        examId: activeExam.id,
+        userId,
+        items: buildPayloadItems(),
+        coordinator: coordinatorRef.current,
+        storage: examDraftStorage,
+        submitToServer: (id, items) => examApi.submit(id, items),
+        fetchExamDetail: (id) => examApi.getDetail(id),
+      });
+
+      if (result.outcome === 'submitted') {
+        coordinatorRef.current = null;
+        await openExam(activeExam.id);
+        loadExams();
+        onRefreshCourse();
+      } else if (result.outcome === 'already_submitted_on_server') {
+        coordinatorRef.current = null;
+        await openExam(activeExam.id);
+        setSaveNotice('检测到试卷已在服务端完成交卷，已同步最新阅卷结果（未重复提交）。');
+        loadExams();
+        onRefreshCourse();
+      } else {
+        setSaveStatus('error');
+        setError(`交卷失败：${result.errorMessage}。你的作答已安全保留，网络恢复后可继续作答、自动保存或重新交卷。`);
+      }
     } finally {
       setSubmitting(false);
     }
@@ -378,8 +508,8 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
 
   const handleDeleteExam = async (id: string) => {
     if (!confirm('确定删除这套模拟试卷记录？（该试卷的答题记录与统计也将同步清理）')) return;
-    await api.delete(`/api/exams/${id}`);
-    if (userId) removeUserStorageItem(userId, draftStorageKey(id));
+    await examApi.deleteExam(id);
+    examDraftStorage.clear(userId, id);
     loadExams();
     onRefreshCourse();
   };
@@ -392,18 +522,24 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
   };
 
   const updateAnswer = (itemId: string, value: string) => {
-    dirtyRef.current = true;
-    setLocalAnswers((p) => ({ ...p, [itemId]: value }));
+    const nextAnswers = { ...latestAnswersRef.current, [itemId]: value };
+    latestAnswersRef.current = nextAnswers;
+    setLocalAnswers(nextAnswers);
+    scheduleAutoSave(nextAnswers, latestPhotosRef.current, latestFlagsRef.current);
   };
 
   const updateFlag = (itemId: string) => {
-    dirtyRef.current = true;
-    setLocalFlags((p) => ({ ...p, [itemId]: !p[itemId] }));
+    const nextFlags = { ...latestFlagsRef.current, [itemId]: !latestFlagsRef.current[itemId] };
+    latestFlagsRef.current = nextFlags;
+    setLocalFlags(nextFlags);
+    scheduleAutoSave(latestAnswersRef.current, latestPhotosRef.current, nextFlags);
   };
 
   const updatePhoto = (itemId: string, data: string) => {
-    dirtyRef.current = true;
-    setPhotos((prev) => ({ ...prev, [itemId]: data }));
+    const nextPhotos = { ...latestPhotosRef.current, [itemId]: data };
+    latestPhotosRef.current = nextPhotos;
+    setPhotos(nextPhotos);
+    scheduleAutoSave(latestAnswersRef.current, nextPhotos, latestFlagsRef.current);
   };
 
   const toggleMulti = (itemId: string, letter: string) => {
@@ -469,22 +605,24 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
                     ? '自动保存中...'
                     : saveStatus === 'saved'
                       ? `✓ 已保存 ${lastSavedText}`
-                      : saveStatus === 'error'
-                        ? '⚠ 保存失败（已本地暂存）'
-                        : recoveredLocalDraft
-                          ? '已恢复离线草稿'
-                          : ''}
+                      : saveStatus === 'conflict'
+                        ? `⚠ 存在 ${draftConflicts.length} 题冲突待选择`
+                        : saveStatus === 'error'
+                          ? '⚠ 保存失败（已本地暂存）'
+                          : recoveredLocalDraft
+                            ? '已恢复离线草稿'
+                            : ''}
                 </span>
                 <button
                   onClick={handleSaveDraft}
-                  disabled={savingDraft || processingPhoto || submitting}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                  disabled={savingDraft || processingPhoto || submitting || draftConflicts.length > 0}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                 >
                   <Save className="h-3.5 w-3.5" /> {savingDraft ? '保存中...' : '立即保存'}
                 </button>
                 <button
                   onClick={handleSubmitExam}
-                  disabled={submitting || processingPhoto || savingDraft}
+                  disabled={submitting || processingPhoto || savingDraft || draftConflicts.length > 0}
                   className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
                 >
                   {submitting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
@@ -511,8 +649,117 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
           </div>
         </div>
 
+        {saveNotice && (
+          <div className="no-print rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-2.5 text-xs text-indigo-800 flex items-center justify-between gap-2">
+            <span>{saveNotice}</span>
+            <button onClick={() => setSaveNotice('')} className="text-indigo-500 hover:text-indigo-800 font-semibold">
+              关闭
+            </button>
+          </div>
+        )}
+
         {error && (
           <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700">{error}</div>
+        )}
+
+        {/* Multi-Tab / Multi-Device Same-Question Conflict Resolution Panel */}
+        {!isGraded && draftConflicts.length > 0 && (
+          <div className="no-print rounded-2xl border-2 border-amber-300 bg-amber-50/90 p-5 space-y-4 shadow-xs">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-amber-900">
+                <AlertTriangle className="h-5 w-5 text-amber-600 shrink-0" />
+                <div>
+                  <h3 className="text-sm font-bold">
+                    检测到 {draftConflicts.length} 道题在另一页面或设备同时被修改
+                  </h3>
+                  <p className="text-xs text-amber-800/90 mt-0.5">
+                    其他不冲突的题目已自动保留并合并。以下冲突题目请逐题选择要保留的版本（不会自动覆盖）。
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleResolveConflicts()}
+                disabled={resolvingConflicts}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-amber-600 px-4 py-2 text-xs font-bold text-white hover:bg-amber-700 disabled:opacity-50"
+              >
+                {resolvingConflicts && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                应用选择并同步草稿
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              {draftConflicts.map((c) => {
+                const qIndex = activeExam.items.findIndex((it) => it.id === c.itemId);
+                const selectedChoice = conflictChoices[c.itemId] || 'local';
+                const fieldLabels = c.fields.map((f) =>
+                  f === 'answer' ? '文字答案' : f === 'photo' ? '手写照片' : '存疑标记'
+                );
+                return (
+                  <div key={c.itemId} className="rounded-xl border border-amber-200 bg-white p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="text-xs font-bold text-slate-900">
+                        第 {qIndex >= 0 ? qIndex + 1 : '?'} 题 · 冲突字段：{fieldLabels.join('、')}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {(
+                          [
+                            ['local', '保留本机版本'],
+                            ['server', '采用另一设备版本'],
+                            ...(c.fields.includes('answer') ? ([['merge_text', '合并双方文字']] as const) : []),
+                          ] as ReadonlyArray<readonly [ConflictResolutionChoice, string]>
+                        ).map(([choiceKey, label]) => (
+                          <button
+                            key={choiceKey}
+                            type="button"
+                            onClick={() => setConflictChoices((prev) => ({ ...prev, [c.itemId]: choiceKey }))}
+                            className={`rounded-lg border px-2.5 py-1 text-xs font-semibold transition ${
+                              selectedChoice === choiceKey
+                                ? 'border-indigo-600 bg-indigo-600 text-white'
+                                : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                      <div className="rounded-lg border border-indigo-200 bg-indigo-50/40 p-3 space-y-1.5">
+                        <div className="font-bold text-indigo-800">本机当前版本</div>
+                        {c.fields.includes('answer') && (
+                          <div className="whitespace-pre-wrap break-words text-slate-700 bg-white/80 rounded-md p-2 border border-indigo-100 max-h-28 overflow-auto">
+                            {c.local.answer || '（空）'}
+                          </div>
+                        )}
+                        {c.fields.includes('photo') && (
+                          <div className="text-slate-600">照片：{c.local.photo ? '已上传本机照片' : '无照片'}</div>
+                        )}
+                        {c.fields.includes('flag') && (
+                          <div className="text-slate-600">存疑标记：{c.local.flag ? '已标记存疑' : '未标记'}</div>
+                        )}
+                      </div>
+                      <div className="rounded-lg border border-emerald-200 bg-emerald-50/40 p-3 space-y-1.5">
+                        <div className="font-bold text-emerald-800">另一页面 / 设备服务端版本</div>
+                        {c.fields.includes('answer') && (
+                          <div className="whitespace-pre-wrap break-words text-slate-700 bg-white/80 rounded-md p-2 border border-emerald-100 max-h-28 overflow-auto">
+                            {c.server.answer || '（空）'}
+                          </div>
+                        )}
+                        {c.fields.includes('photo') && (
+                          <div className="text-slate-600">照片：{c.server.photo ? '已上传服务端照片' : '无照片'}</div>
+                        )}
+                        {c.fields.includes('flag') && (
+                          <div className="text-slate-600">存疑标记：{c.server.flag ? '已标记存疑' : '未标记'}</div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
         )}
 
         {/* Graded Summary Banner */}

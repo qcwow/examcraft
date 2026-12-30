@@ -14,7 +14,7 @@ import {
   ChevronLeft,
   Zap,
 } from 'lucide-react';
-import { api } from '../lib/api';
+import { memorizeApi } from '../features/memorize';
 import type { Course } from '../types';
 import { RichContent } from './RichContent';
 
@@ -69,7 +69,7 @@ export const MemorizeView: React.FC<MemorizeViewProps> = ({ course, initialMode 
   const [banner, setBanner] = useState('');
 
   const loadCards = async () => {
-    const list = await api.get<Flashcard[]>(`/api/hub/memorize/course/${course.id}/cards?filter=${filter}`);
+    const list = await memorizeApi.listCards<Flashcard>(course.id, filter);
     setCards(list);
     setIdx(0);
     setRevealed(false);
@@ -118,7 +118,7 @@ export const MemorizeView: React.FC<MemorizeViewProps> = ({ course, initialMode 
     setSyncing(true);
     setBanner('');
     try {
-      const res = await api.post<{ inserted: number; total: number }>(`/api/hub/memorize/course/${course.id}/sync`);
+      const res = await memorizeApi.sync(course.id);
       setBanner(`已自动从本课程简答题与考点同步记忆卡片：新增 ${res.inserted} 张，当前共 ${res.total} 张！`);
       await loadCards();
     } finally {
@@ -144,12 +144,7 @@ export const MemorizeView: React.FC<MemorizeViewProps> = ({ course, initialMode 
     if (!current || !dictationInput.trim()) return;
     setAiChecking(true);
     try {
-      const res = await api.post<{
-        scorePercent: number;
-        matchedKeywords: string[];
-        missingKeywords: string[];
-        feedback: string;
-      }>(`/api/hub/memorize/cards/${current.id}/ai-check`, { userInput: dictationInput });
+      const res = await memorizeApi.aiCheck(current.id, dictationInput);
       setCheckResult(res);
       setRevealed(true);
     } catch (err) {
@@ -161,7 +156,7 @@ export const MemorizeView: React.FC<MemorizeViewProps> = ({ course, initialMode 
 
   const handleRate = async (rating: 1 | 2 | 3 | 4) => {
     if (!current) return;
-    const res = await api.post<{ masteryState: string; nextReviewAt: string }>(`/api/hub/memorize/cards/${current.id}/review`, {
+    const res = await memorizeApi.reviewCard(current.id, {
       rating,
       mode: studyMode,
       userInput: dictationInput,
@@ -183,14 +178,14 @@ export const MemorizeView: React.FC<MemorizeViewProps> = ({ course, initialMode 
   const handleToggleFav = async () => {
     if (!current) return;
     const next = !current.isFavorite;
-    await api.patch(`/api/hub/memorize/cards/${current.id}/favorite`, { isFavorite: next });
+    await memorizeApi.toggleFavorite(current.id, next);
     setCards((prev) => prev.map((c) => (c.id === current.id ? { ...c, isFavorite: next } : c)));
   };
 
   const handleAddCard = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newFront.trim() || !newBack.trim()) return;
-    await api.post(`/api/hub/memorize/course/${course.id}/cards`, {
+    await memorizeApi.createCard(course.id, {
       front: newFront,
       backFull: newBack,
       keywords: newKeywords

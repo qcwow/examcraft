@@ -11,7 +11,9 @@ import {
   Clock,
   MessageSquareText,
 } from 'lucide-react';
-import { api } from '../lib/api';
+import { drillApi } from '../features/drill';
+import { examApi } from '../features/exam';
+import { mistakesApi } from '../features/mistakes';
 import {
   ERROR_CATEGORY_LABELS,
   QUESTION_TYPE_META,
@@ -58,13 +60,8 @@ export const MistakesView: React.FC<MistakesViewProps> = ({
   const listContainerRef = useRef<HTMLDivElement | null>(null);
 
   const loadMistakes = () => {
-    const qs = new URLSearchParams({
-      status: statusFilter,
-      category: categoryFilter,
-      dueOnly: dueOnly ? '1' : '0',
-    });
-    api
-      .get<EnhancedMistakeRecord[]>(`/api/hub/mistakes/course/${course.id}?${qs.toString()}`)
+    mistakesApi
+      .listByCourse(course.id, { status: statusFilter, category: categoryFilter, dueOnly })
       .then((list) => {
         setRecords(list);
         const rMap: Record<string, string> = {};
@@ -87,7 +84,7 @@ export const MistakesView: React.FC<MistakesViewProps> = ({
     id: string,
     patch: { errorCategory?: ErrorCategory; errorReason?: string; textbookRef?: string; nextRetestAt?: string | null; status?: 'active' | 'reviewing' | 'graduated' }
   ) => {
-    await api.patch(`/api/hub/mistakes/${id}`, patch);
+    await mistakesApi.update(id, patch);
     setMsg('已更新错题归因与复测安排');
     loadMistakes();
   };
@@ -103,7 +100,7 @@ export const MistakesView: React.FC<MistakesViewProps> = ({
       setMsg(onlyDue ? '当前没有到期需复测的错题' : '当前没有活跃错题');
       return;
     }
-    const res = await api.post<{ id: string }>(`/api/exams/course/${course.id}/weakness-exam`, {
+    const res = await examApi.createWeaknessExam(course.id, {
       questionIds: uniqueIds.slice(0, 20),
       mode: 'retest_drill',
       title: `《${course.name}》${onlyDue ? '到期错题间隔复测卷' : '错题攻坚重刷卷'}`,
@@ -115,7 +112,7 @@ export const MistakesView: React.FC<MistakesViewProps> = ({
     setVariantLoadingId(questionId);
     setMsg('');
     try {
-      const q = await api.post<Question>(`/api/questions/${questionId}/variant`);
+      const q = await drillApi.generateVariant(questionId);
       setVariantModalQ(q);
       setShowVariantAns(false);
       onRefreshCourse();

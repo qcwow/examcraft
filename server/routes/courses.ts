@@ -3,7 +3,7 @@ import { db, uid, nowIso, safeJsonParse, DEFAULT_BLUEPRINT, type ExamBlueprint }
 import { createDemoCourse } from '../services/demoCourse.ts';
 import { buildCourseContext } from '../services/courseContext.ts';
 import { chatJSON, STEM_SYSTEM_PROMPT } from '../services/llm.ts';
-import { getReqUserId, requireAdmin } from './auth.ts';
+import { getReqUserId, requireAdmin } from '../shared/authContext.ts';
 
 const router = Router();
 

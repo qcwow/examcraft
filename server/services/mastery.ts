@@ -694,3 +694,28 @@ export function getMasteryDetailFromRow(row: Record<string, unknown> | undefined
     nextReviewAt: row.next_review_at ? String(row.next_review_at) : null,
   };
 }
+
+/**
+ * Public domain query returning a user's per-knowledge-point mastery list for a course.
+ */
+export function listPersonalMasteryForCourse(userId: string, courseId: string, limit = 50) {
+  if (!userId) {
+    throw new Error('listPersonalMasteryForCourse 必须提供有效的 userId');
+  }
+  const safeLimit = Math.max(1, Math.min(200, Math.round(limit)));
+  return db
+    .prepare(`
+      SELECT kp.id, kp.name, kp.importance, kp.scope_status,
+             COALESCE(ukm.mastery_level, 0) AS mastery_level,
+             COALESCE(ukm.mastery_status, 'unlearned') AS mastery_status,
+             COALESCE(ukm.coverage_rate, 0) AS coverage_rate,
+             COALESCE(ukm.accuracy_rate, 0) AS accuracy_rate,
+             COALESCE(ukm.practiced_count, 0) AS practiced_count
+      FROM knowledge_points kp
+      LEFT JOIN user_kp_mastery ukm ON kp.id = ukm.kp_id AND ukm.user_id = ?
+      WHERE kp.course_id = ? AND kp.scope_status != 'excluded'
+      ORDER BY COALESCE(ukm.mastery_level, 0) ASC
+      LIMIT ?
+    `)
+    .all(userId, courseId, safeLimit);
+}

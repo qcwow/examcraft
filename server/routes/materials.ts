@@ -10,7 +10,7 @@ import { chatJSON, STEM_SYSTEM_PROMPT } from '../services/llm.ts';
 import { truncateText } from '../services/retrieval.ts';
 import { autoLinkQuestion } from '../services/kpMatcher.ts';
 import { computeStemHash } from '../services/bankHealth.ts';
-import { requireAdmin } from './auth.ts';
+import { requireAdmin } from '../shared/authContext.ts';
 import { getShanghaiDate } from '../services/time.ts';
 
 const router = Router();

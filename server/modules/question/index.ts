@@ -1,0 +1,33 @@
+export { default as questionRoutes } from './question.routes.ts';
+export {
+  serializeQuestion,
+  getQuestionLinkedKPs,
+  findQuestionRowById,
+  listVisibleQuestions,
+} from './question.repository.ts';
+export {
+  normalizeObjectiveAnswer,
+  gradeSingleAnswer,
+  gradeDrillQuestion,
+  manualGradeQuestion,
+  updateKnowledgePointStats,
+} from './grading.service.ts';
+export {
+  listQuestionsForUser,
+  generateTargetedQuestions,
+  generateQuestionDiagram,
+  generateVariantQuestion,
+  updateQuestionByAdmin,
+  verifyQuestionByAdmin,
+  crossCheckQuestion,
+  lookupExternalTiku,
+  deleteQuestionForUser,
+} from './question.service.ts';
+export type {
+  GradeOutcome,
+  SubQuestionDef,
+  SerializedQuestion,
+  QuestionListFilter,
+  GenerateQuestionsInput,
+  GradeDrillInput,
+} from './question.types.ts';

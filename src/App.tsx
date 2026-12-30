@@ -1,23 +1,12 @@
 import React, { Suspense, lazy, useEffect, useState } from 'react';
 import {
-  LayoutDashboard,
-  FolderUp,
-  BookOpen,
-  Target,
-  ClipboardList,
-  AlertTriangle,
   Settings,
   Plus,
   Sparkles,
   GraduationCap,
   Trash2,
   Loader2,
-  Lock,
   LogOut,
-  Layers,
-  Brain,
-  Flame,
-  Compass,
   Sun,
   Moon,
   Eye,
@@ -30,74 +19,33 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
 } from 'lucide-react';
-import { api, resetAuthSessionEpoch, setAuthExpiredListener, StaleSessionError } from './lib/api';
+import { resetAuthSessionEpoch, setAuthExpiredListener, StaleSessionError } from './shared/api/client';
 import {
   broadcastAuthUser,
   clearLegacyUnscopedKeys,
   getBroadcastAuthUserKey,
   getUserStorageItem,
   setUserStorageItem,
-} from './lib/userStorage';
-import type { AISettings, AuthUser, Course } from './types';
-import { SettingsModal } from './components/SettingsModal';
-import { CourseModal } from './components/CourseModal';
-import { AdminUsersModal } from './components/AdminUsersModal';
-import { CommandCenterView } from './components/CommandCenterView';
+} from './shared/storage/userStorage';
+import type { AISettings, AuthUser, Course } from './shared/types';
+import { COURSE_DOT_COLORS, NAV_GROUPS, NAV_ITEMS, type NavTab } from './app/navigation';
+import { useTheme } from './app/hooks/useTheme';
+import { useStudyHeartbeat } from './app/hooks/useStudyHeartbeat';
+import { authApi, ChangePasswordModal, LoginView } from './features/auth';
+import { courseApi, CourseModal } from './features/course';
+import { adminApi, AdminUsersModal, SettingsModal } from './features/admin';
+import { CommandCenterView, studyPlanApi } from './features/study-plan';
 
-const MaterialsView = lazy(() => import('./components/MaterialsView').then((m) => ({ default: m.MaterialsView })));
-const TextbookView = lazy(() => import('./components/TextbookView').then((m) => ({ default: m.TextbookView })));
-const DrillView = lazy(() => import('./components/DrillView').then((m) => ({ default: m.DrillView })));
-const MockExamView = lazy(() => import('./components/MockExamView').then((m) => ({ default: m.MockExamView })));
-const MistakesView = lazy(() => import('./components/MistakesView').then((m) => ({ default: m.MistakesView })));
-const KnowledgeMapView = lazy(() => import('./components/KnowledgeMapView').then((m) => ({ default: m.KnowledgeMapView })));
-const SpecialtyView = lazy(() => import('./components/SpecialtyView').then((m) => ({ default: m.SpecialtyView })));
-const MemorizeView = lazy(() => import('./components/MemorizeView').then((m) => ({ default: m.MemorizeView })));
-const SprintView = lazy(() => import('./components/SprintView').then((m) => ({ default: m.SprintView })));
-const AiUsageView = lazy(() => import('./components/AiUsageView').then((m) => ({ default: m.AiUsageView })));
-
-type NavTab =
-  | 'command'
-  | 'specialty'
-  | 'kpmap'
-  | 'drill'
-  | 'mock'
-  | 'memorize'
-  | 'mistakes'
-  | 'sprint'
-  | 'textbook'
-  | 'materials'
-  | 'ai_usage';
-
-type ThemeMode = 'light' | 'eyecare' | 'dark';
-
-type NavGroup = 'learn' | 'practice' | 'sprint' | 'manage';
-
-const NAV_GROUPS: Array<{ id: NavGroup; label: string }> = [
-  { id: 'learn', label: '学习' },
-  { id: 'practice', label: '练习' },
-  { id: 'sprint', label: '冲刺' },
-  { id: 'manage', label: '管理' },
-];
-
-const NAV_ITEMS: Array<{
-  id: NavTab;
-  label: string;
-  group: NavGroup;
-  icon: React.FC<{ className?: string }>;
-  requiresCourse?: boolean;
-}> = [
-  { id: 'command', label: '期末作战中心', group: 'learn', icon: LayoutDashboard, requiresCourse: false },
-  { id: 'textbook', label: '课本全面精讲', group: 'learn', icon: BookOpen, requiresCourse: true },
-  { id: 'kpmap', label: '考点地图与体检', group: 'learn', icon: Layers, requiresCourse: true },
-  { id: 'drill', label: '专项题型刷题', group: 'practice', icon: Target, requiresCourse: true },
-  { id: 'specialty', label: '四科提分专项', group: 'practice', icon: Compass, requiresCourse: true },
-  { id: 'mock', label: '整套模拟考试', group: 'practice', icon: ClipboardList, requiresCourse: true },
-  { id: 'memorize', label: '背诵与记忆中心', group: 'sprint', icon: Brain, requiresCourse: true },
-  { id: 'mistakes', label: '错题与间隔复测', group: 'sprint', icon: AlertTriangle, requiresCourse: true },
-  { id: 'sprint', label: '考前冲刺中心', group: 'sprint', icon: Flame, requiresCourse: true },
-  { id: 'materials', label: '资料与题型蓝图', group: 'manage', icon: FolderUp, requiresCourse: true },
-  { id: 'ai_usage', label: 'AI 用量与费用', group: 'manage', icon: Coins, requiresCourse: false },
-];
+const MaterialsView = lazy(() => import('./features/materials').then((m) => ({ default: m.MaterialsView })));
+const TextbookView = lazy(() => import('./features/textbook').then((m) => ({ default: m.TextbookView })));
+const DrillView = lazy(() => import('./features/drill').then((m) => ({ default: m.DrillView })));
+const MockExamView = lazy(() => import('./features/exam').then((m) => ({ default: m.MockExamView })));
+const MistakesView = lazy(() => import('./features/mistakes').then((m) => ({ default: m.MistakesView })));
+const KnowledgeMapView = lazy(() => import('./features/mastery').then((m) => ({ default: m.KnowledgeMapView })));
+const SpecialtyView = lazy(() => import('./features/drill').then((m) => ({ default: m.SpecialtyView })));
+const MemorizeView = lazy(() => import('./features/memorize').then((m) => ({ default: m.MemorizeView })));
+const SprintView = lazy(() => import('./features/study-plan').then((m) => ({ default: m.SprintView })));
+const AiUsageView = lazy(() => import('./features/admin').then((m) => ({ default: m.AiUsageView })));
 
 interface SidebarLiveMeta {
   todayTokens: number;
@@ -105,19 +53,11 @@ interface SidebarLiveMeta {
   courseBadges: Record<string, { daysLeft: number | null; dueRetestMistakes: number; activeMistakes: number; profileKey: string }>;
 }
 
-const COURSE_DOT_COLORS: Record<string, string> = {
-  xi_thought: 'bg-rose-500',
-  xishixiang: 'bg-rose-500',
-  network: 'bg-sky-500',
-  uml: 'bg-violet-500',
-  stl: 'bg-emerald-500',
-};
-
 export default function App() {
   const [courses, setCourses] = useState<Course[]>([]);
   const [activeCourseId, setActiveCourseId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<NavTab>('command');
-  const [theme, setTheme] = useState<ThemeMode>(() => (localStorage.getItem('ec_theme') as ThemeMode) || 'light');
+  const { theme, cycleTheme } = useTheme();
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => localStorage.getItem('ec_sidebar_collapsed') === '1');
   const [sidebarMeta, setSidebarMeta] = useState<SidebarLiveMeta>({ todayTokens: 0, todayCost: 0, courseBadges: {} });
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -128,19 +68,12 @@ export default function App() {
   const [authChecked, setAuthChecked] = useState(false);
   const [authenticated, setAuthenticated] = useState(false);
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
-  const [usernameInput, setUsernameInput] = useState('');
-  const [pwdInput, setPwdInput] = useState('');
-  const [pwdError, setPwdError] = useState('');
-  const [loggingIn, setLoggingIn] = useState(false);
 
   // Modals
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [courseModalOpen, setCourseModalOpen] = useState(false);
   const [usersModalOpen, setUsersModalOpen] = useState(false);
   const [changePwdOpen, setChangePwdOpen] = useState(false);
-  const [oldPwd, setOldPwd] = useState('');
-  const [newPwd, setNewPwd] = useState('');
-  const [changePwdMsg, setChangePwdMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [loadingDemo, setLoadingDemo] = useState(false);
 
   // Cross-view deep links
@@ -173,11 +106,6 @@ export default function App() {
   };
 
   useEffect(() => {
-    document.documentElement.setAttribute('data-theme', theme);
-    localStorage.setItem('ec_theme', theme);
-  }, [theme]);
-
-  useEffect(() => {
     if (currentUser?.id) {
       setUserStorageItem(currentUser.id, 'tab', activeTab);
     }
@@ -194,11 +122,11 @@ export default function App() {
   }, [sidebarCollapsed]);
 
   const loadSidebarMeta = () => {
-    api
-      .get<{
+    studyPlanApi
+      .getCommandCenter<{
         studySummary?: { todayTokens?: number; todayCost?: number };
         courses?: Array<{ courseId: string; daysLeft: number | null; dueRetestMistakes: number; activeMistakes: number; profileKey: string }>;
-      }>('/api/hub/command-center')
+      }>()
       .then((res) => {
         const courseBadges: SidebarLiveMeta['courseBadges'] = {};
         for (const c of res.courses || []) {
@@ -219,7 +147,7 @@ export default function App() {
   };
 
   const loadCourses = async (selectId?: string, forUserId?: string) => {
-    const list = await api.get<Course[]>('/api/courses');
+    const list = await courseApi.list();
     setCourses(list);
     loadSidebarMeta();
     const uidKey = forUserId || currentUser?.id;
@@ -241,7 +169,7 @@ export default function App() {
     setActiveTab(savedTab && NAV_ITEMS.some((n) => n.id === savedTab) ? savedTab : 'command');
     try {
       const [settingsRes] = await Promise.all([
-        api.get<AISettings>('/api/settings').catch(() => null),
+        adminApi.getSettings().catch(() => null),
         loadCourses(undefined, user.id),
       ]);
       if (settingsRes) setAiSettings(settingsRes);
@@ -256,7 +184,7 @@ export default function App() {
 
   const syncAuthStatus = async () => {
     try {
-      const res = await api.get<{ authEnabled: boolean; authenticated: boolean; user: AuthUser | null }>('/api/auth/status');
+      const res = await authApi.getStatus();
       clearLegacyUnscopedKeys();
       if (res.authenticated && res.user) {
         setAuthenticated(true);
@@ -308,47 +236,25 @@ export default function App() {
     };
   }, [currentUser?.id]);
 
-  // Per-user active study time heartbeat every 60 seconds when tab is visible
-  useEffect(() => {
-    if (!authenticated || !currentUser?.id || !activeCourseId) return;
-    const timer = setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        api.post('/api/hub/study-time/ping', { courseId: activeCourseId, seconds: 60 }).catch(() => {});
-      }
-    }, 60000);
-    return () => clearInterval(timer);
-  }, [authenticated, currentUser?.id, activeCourseId]);
+  useStudyHeartbeat({ authenticated, userId: currentUser?.id, courseId: activeCourseId });
 
-  const handleLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setLoggingIn(true);
-    setPwdError('');
-    try {
-      // Abort any leftover requests and clear all previous user state BEFORE switching user
-      resetAuthSessionEpoch();
-      clearPersonalUiState();
-      clearLegacyUnscopedKeys();
+  const handleBeforeLogin = () => {
+    resetAuthSessionEpoch();
+    clearPersonalUiState();
+    clearLegacyUnscopedKeys();
+  };
 
-      const res = await api.post<{ ok: boolean; user: AuthUser }>('/api/auth/login', {
-        username: usernameInput.trim(),
-        password: pwdInput,
-      });
-      setCurrentUser(res.user);
-      setAuthenticated(true);
-      setPwdInput('');
-      broadcastAuthUser(res.user.id);
-      await bootstrapData(res.user);
-    } catch (err) {
-      setPwdError((err as Error).message);
-    } finally {
-      setLoggingIn(false);
-    }
+  const handleLoginSuccess = async (user: AuthUser) => {
+    setCurrentUser(user);
+    setAuthenticated(true);
+    broadcastAuthUser(user.id);
+    await bootstrapData(user);
   };
 
   const handleLogout = async () => {
     resetAuthSessionEpoch();
     try {
-      await api.post('/api/auth/logout');
+      await authApi.logout();
     } catch {
       // ignore network error on logout
     }
@@ -357,21 +263,6 @@ export default function App() {
     broadcastAuthUser(null);
     setAuthenticated(false);
     setCurrentUser(null);
-    setUsernameInput('');
-    setPwdInput('');
-  };
-
-  const handleChangePassword = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setChangePwdMsg(null);
-    try {
-      await api.post('/api/auth/change-password', { oldPassword: oldPwd, newPassword: newPwd });
-      setChangePwdMsg({ type: 'ok', text: '密码修改成功！' });
-      setOldPwd('');
-      setNewPwd('');
-    } catch (err) {
-      setChangePwdMsg({ type: 'err', text: (err as Error).message });
-    }
   };
 
   const activeCourse = courses.find((c) => c.id === activeCourseId) || null;
@@ -398,7 +289,7 @@ export default function App() {
   const handleLoadDemo = async () => {
     setLoadingDemo(true);
     try {
-      const demo = await api.post<Course>('/api/courses/demo');
+      const demo = await courseApi.createDemo();
       await loadCourses(demo.id);
       setActiveTab('command');
     } finally {
@@ -408,12 +299,8 @@ export default function App() {
 
   const handleDeleteCourse = async (id: string) => {
     if (!confirm('确定删除该科目及其所有资料、题库、精讲与模拟卷记录吗？')) return;
-    await api.delete(`/api/courses/${id}`);
+    await courseApi.delete(id);
     await loadCourses();
-  };
-
-  const cycleTheme = () => {
-    setTheme((prev) => (prev === 'light' ? 'eyecare' : prev === 'eyecare' ? 'dark' : 'light'));
   };
 
   const isAiReady = Boolean(
@@ -431,58 +318,7 @@ export default function App() {
   }
 
   if (!authenticated || !currentUser) {
-    return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50 p-4">
-        <div className="w-full max-w-sm rounded-3xl border border-slate-200 bg-white p-8 shadow-lg space-y-6">
-          <div className="text-center space-y-2">
-            <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-indigo-600 text-white shadow-md">
-              <Lock className="h-7 w-7" />
-            </div>
-            <h1 className="text-xl font-extrabold text-slate-900">期末突击舱 · 多人独立学习</h1>
-            <p className="text-xs text-slate-500 leading-relaxed">
-              共享课程资料、精讲与公共题库；你的刷题、错题、掌握率、模拟卷与背诵进度完全独立并支持跨设备同步。
-            </p>
-          </div>
-          <form onSubmit={handleLogin} className="space-y-3.5">
-            <div>
-              <label className="block text-xs font-semibold text-slate-600 mb-1">用户名</label>
-              <input
-                type="text"
-                required
-                autoFocus
-                value={usernameInput}
-                onChange={(e) => setUsernameInput(e.target.value)}
-                placeholder="请输入个人用户名（如 admin）"
-                className="w-full rounded-xl border border-slate-300 px-4 py-2.5 text-sm focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-100"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-600 mb-1">密码</label>
-              <input
-                type="password"
-                required
-                value={pwdInput}
-                onChange={(e) => setPwdInput(e.target.value)}
-                placeholder="请输入登录密码"
-                className="w-full rounded-xl border border-slate-300 px-4 py-2.5 text-sm focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-100"
-              />
-            </div>
-            {pwdError && <div className="rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-600">{pwdError}</div>}
-            <button
-              type="submit"
-              disabled={loggingIn}
-              className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 py-3 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
-            >
-              {loggingIn && <Loader2 className="h-4 w-4 animate-spin" />}
-              登录进入个人复习舱
-            </button>
-          </form>
-          <div className="text-center text-[11px] text-slate-400">
-            本系统不开放公开注册，如需账号或忘记密码请联系管理员创建/重置。
-          </div>
-        </div>
-      </div>
-    );
+    return <LoginView onBeforeLogin={handleBeforeLogin} onLoginSuccess={handleLoginSuccess} />;
   }
 
   const activeCourseBadge = activeCourseId ? sidebarMeta.courseBadges[activeCourseId] : undefined;
@@ -562,7 +398,6 @@ export default function App() {
               </div>
               <button
                 onClick={() => {
-                  setChangePwdMsg(null);
                   setChangePwdOpen(true);
                 }}
                 className="rounded-lg p-1.5 text-slate-400 hover:bg-white hover:text-indigo-600"
@@ -1066,47 +901,7 @@ export default function App() {
         </>
       )}
 
-      {/* Personal Change Password Modal */}
-      {changePwdOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
-          <div className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl space-y-4">
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-extrabold text-slate-900">修改个人登录密码</h3>
-              <button onClick={() => setChangePwdOpen(false)} className="text-slate-400 hover:text-slate-700">
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <form onSubmit={handleChangePassword} className="space-y-3 text-xs">
-              <input
-                type="password"
-                required
-                value={oldPwd}
-                onChange={(e) => setOldPwd(e.target.value)}
-                placeholder="原密码"
-                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
-              />
-              <input
-                type="password"
-                required
-                minLength={6}
-                value={newPwd}
-                onChange={(e) => setNewPwd(e.target.value)}
-                placeholder="新密码（至少 6 位）"
-                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
-              />
-              {changePwdMsg && (
-                <div className={changePwdMsg.type === 'ok' ? 'text-emerald-700' : 'text-rose-600'}>{changePwdMsg.text}</div>
-              )}
-              <button
-                type="submit"
-                className="w-full rounded-xl bg-indigo-600 py-2.5 text-xs font-bold text-white hover:bg-indigo-700"
-              >
-                保存新密码
-              </button>
-            </form>
-          </div>
-        </div>
-      )}
+      <ChangePasswordModal open={changePwdOpen} onClose={() => setChangePwdOpen(false)} />
     </div>
   );
 }

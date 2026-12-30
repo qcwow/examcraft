@@ -27,7 +27,8 @@ import {
   History,
   Compass,
 } from 'lucide-react';
-import { api } from '../lib/api';
+import { masteryApi } from '../features/mastery';
+import { studyPlanApi } from '../features/study-plan';
 
 interface CourseSummary {
   courseId: string;
@@ -270,7 +271,7 @@ export const CommandCenterView: React.FC<CommandCenterViewProps> = ({
   const load = async () => {
     setLoading(true);
     try {
-      const res = await api.get<CommandCenterData>('/api/hub/command-center');
+      const res = await studyPlanApi.getCommandCenter<CommandCenterData>();
       setData(res);
       const scores: Record<string, number> = {};
       for (const c of res.courses) scores[c.courseId] = c.targetScore || 88;
@@ -294,7 +295,7 @@ export const CommandCenterView: React.FC<CommandCenterViewProps> = ({
     setGeneratingPlan(true);
     setBanner(null);
     try {
-      const plan = await api.post<StudyPlan>('/api/hub/daily-plan/generate', {
+      const plan = await studyPlanApi.generateDailyPlan<StudyPlan>({
         availableHours,
         priorityCourseId,
         targetScores,
@@ -317,7 +318,7 @@ export const CommandCenterView: React.FC<CommandCenterViewProps> = ({
 
   const handleToggleTask = async (task: PlanTask) => {
     const nextStatus = task.status === 'completed' ? 'pending' : 'completed';
-    await api.patch(`/api/hub/daily-plan/tasks/${task.id}`, { status: nextStatus });
+    await studyPlanApi.updateTaskStatus(task.id, nextStatus);
     setData((prev) =>
       prev && prev.todayPlan
         ? {
@@ -336,7 +337,7 @@ export const CommandCenterView: React.FC<CommandCenterViewProps> = ({
   };
 
   const handleRescheduleTask = async (task: PlanTask) => {
-    await api.patch(`/api/hub/daily-plan/tasks/${task.id}`, { status: 'rescheduled' });
+    await studyPlanApi.updateTaskStatus(task.id, 'rescheduled');
     setData((prev) =>
       prev && prev.todayPlan
         ? {
@@ -354,9 +355,7 @@ export const CommandCenterView: React.FC<CommandCenterViewProps> = ({
     setRepairingId(courseId);
     setBanner(null);
     try {
-      const res = await api.post<{ report: { associationRate: number }; tax: { totalKPs: number }; outOfScope: number }>(
-        `/api/kp-engine/course/${courseId}/repair-all`
-      );
+      const res = await masteryApi.repairAll<{ report: { associationRate: number }; tax: { totalKPs: number }; outOfScope: number }>(courseId);
       setBanner({
         type: 'ok',
         text: `《${courseName}》一键检查修复完成：知识点 ${res.tax.totalKPs} 个，有效题关联率 ${res.report.associationRate}%，已过滤超纲题 ${res.outOfScope} 道。`,
@@ -372,7 +371,7 @@ export const CommandCenterView: React.FC<CommandCenterViewProps> = ({
 
   const handleBackup = async () => {
     try {
-      const res = await api.post<{ backupPath: string }>('/api/kp-engine/system/backup');
+      const res = await masteryApi.createSystemBackup();
       setBanner({ type: 'ok', text: `数据库一致性备份已创建：${res.backupPath}` });
     } catch (err) {
       setBanner({ type: 'err', text: (err as Error).message });

@@ -20,7 +20,7 @@ import {
   Zap,
   BookOpen,
 } from 'lucide-react';
-import { api } from '../lib/api';
+import { aiAgentApi } from '../features/ai-agent';
 import { RichContent } from './RichContent';
 
 export type TutorMode = 'hint' | 'detailed' | 'exam_fast';
@@ -310,14 +310,12 @@ export const QuestionAiDrawer: React.FC<QuestionAiDrawerProps> = ({
     setLoadingState(true);
     setErrorMsg('');
     try {
-      const qs = new URLSearchParams({ answerRevealed: String(answerRevealed) });
-      if (convId) qs.set('conversationId', convId);
-      const res = await api.get<{
+      const res = await aiAgentApi.getQuestionTutorState<{
         quickPrompts: QuickPromptItem[];
         conversations: QuestionAiConversation[];
         activeConversationId: string | null;
         messages: QuestionAiMessage[];
-      }>(`/api/question-ai/question/${encodeURIComponent(qId)}/state?${qs.toString()}`);
+      }>(qId, { answerRevealed, conversationId: convId });
 
       if (activeQuestionRef.current !== qId) return;
       setQuickPrompts(res.quickPrompts || []);
@@ -475,10 +473,10 @@ export const QuestionAiDrawer: React.FC<QuestionAiDrawerProps> = ({
   const handleNewConversation = async () => {
     if (!questionId || streaming) return;
     try {
-      const created = await api.post<QuestionAiConversation>(
-        `/api/question-ai/question/${encodeURIComponent(questionId)}/conversations`,
-        { title: '新对话', mode: !answerRevealed ? 'hint' : mode }
-      );
+      const created = await aiAgentApi.createQuestionConversation<QuestionAiConversation>(questionId, {
+        title: '新对话',
+        mode: !answerRevealed ? 'hint' : mode,
+      });
       setConversations((prev) => [created, ...prev]);
       setActiveConvId(created.id);
       setMessages([]);
@@ -493,7 +491,7 @@ export const QuestionAiDrawer: React.FC<QuestionAiDrawerProps> = ({
     if (!questionId || streaming) return;
     if (!window.confirm('确定清空你在本题下的所有个人 AI 追问记录吗？（不影响其他用户）')) return;
     try {
-      await api.delete(`/api/question-ai/question/${encodeURIComponent(questionId)}/conversations`);
+      await aiAgentApi.clearQuestionConversations(questionId);
       setConversations([]);
       setActiveConvId(null);
       setMessages([]);
@@ -504,7 +502,7 @@ export const QuestionAiDrawer: React.FC<QuestionAiDrawerProps> = ({
 
   const handleToggleBookmark = async (msgId: string) => {
     try {
-      const res = await api.patch<{ isBookmarked: boolean }>(`/api/question-ai/messages/${msgId}/bookmark`);
+      const res = await aiAgentApi.toggleMessageBookmark(msgId);
       setMessages((prev) => prev.map((m) => (m.id === msgId ? { ...m, isBookmarked: res.isBookmarked } : m)));
     } catch {
       // ignore
@@ -514,9 +512,7 @@ export const QuestionAiDrawer: React.FC<QuestionAiDrawerProps> = ({
   const handleAddToNote = async (msgId: string) => {
     if (!questionId) return;
     try {
-      const res = await api.post<{ addedToNote: boolean; noteMarkdown: string }>(
-        `/api/question-ai/messages/${msgId}/add-to-note`
-      );
+      const res = await aiAgentApi.addMessageToNote(msgId);
       setMessages((prev) => prev.map((m) => (m.id === msgId ? { ...m, addedToNote: true } : m)));
       onNoteAdded?.(questionId, res.noteMarkdown);
       setNoteToast('已加入本题个人复习笔记！');

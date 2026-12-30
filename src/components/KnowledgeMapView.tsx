@@ -18,7 +18,7 @@ import {
   Plus,
   Trash2,
 } from 'lucide-react';
-import { api } from '../lib/api';
+import { masteryApi } from '../features/mastery';
 import {
   MASTERY_STATUS_META,
   QUESTION_TYPE_META,
@@ -175,10 +175,10 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
 
   const loadAll = async () => {
     const [mRes, rRes, hRes, jRes] = await Promise.all([
-      api.get<{ items: MatrixItem[]; matchReport: MatchReport }>(`/api/kp-engine/course/${course.id}/matrix`),
-      api.get<ScopeRule[]>(`/api/kp-engine/course/${course.id}/scope-rules`),
-      api.get<BankHealth>(`/api/kp-engine/course/${course.id}/bank-health`),
-      isAdmin ? api.get<BatchJob[]>(`/api/kp-engine/course/${course.id}/batch-jobs`).catch(() => []) : Promise.resolve([]),
+      masteryApi.getMatrix<{ items: MatrixItem[]; matchReport: MatchReport }>(course.id),
+      masteryApi.getScopeRules<ScopeRule>(course.id),
+      masteryApi.getBankHealth<BankHealth>(course.id),
+      isAdmin ? masteryApi.getBatchJobs<BatchJob>(course.id).catch(() => []) : Promise.resolve([]),
     ]);
     setMatrix(mRes.items);
     setMatchReport(mRes.matchReport);
@@ -196,7 +196,7 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
   useEffect(() => {
     if (!hasRunningJob) return;
     const t = setInterval(() => {
-      api.get<BatchJob[]>(`/api/kp-engine/course/${course.id}/batch-jobs`).then(setJobs).catch(() => {});
+      masteryApi.getBatchJobs<BatchJob>(course.id).then(setJobs).catch(() => {});
     }, 3000);
     return () => clearInterval(t);
   }, [hasRunningJob, course.id]);
@@ -205,9 +205,7 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
     setBusy('repair');
     setMsg(null);
     try {
-      const res = await api.post<{ report: MatchReport; tax: { totalKPs: number }; outOfScope: number }>(
-        `/api/kp-engine/course/${course.id}/repair-all`
-      );
+      const res = await masteryApi.repairAll<{ report: MatchReport; tax: { totalKPs: number }; outOfScope: number }>(course.id);
       setMsg({
         type: 'ok',
         text: `一键检查与修复完成！当前共 ${res.tax.totalKPs} 个考点，有效题目知识点关联率 ${res.report.associationRate}%，已过滤超纲题 ${res.outOfScope} 道并重算掌握度。`,
@@ -225,8 +223,8 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
     setBusy('curated');
     setMsg(null);
     try {
-      const res = await api.post<{ imported: { inserted: number; skipped: number }; matched: { associationRate: number } }>(
-        `/api/specialties/course/${course.id}/import-curated`
+      const res = await masteryApi.importCurated<{ imported: { inserted: number; skipped: number }; matched: { associationRate: number } }>(
+        course.id
       );
       setMsg({
         type: 'ok',
@@ -242,7 +240,7 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
   };
 
   const handleLinkAction = async (questionId: string, kpId: string, status: 'confirmed' | 'rejected') => {
-    await api.patch('/api/kp-engine/links', { questionId, kpId, status, courseId: course.id });
+    await masteryApi.updateLinkStatus({ questionId, kpId, status, courseId: course.id });
     await loadAll();
   };
 
@@ -250,9 +248,7 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
     setBusy('ai-match');
     setMsg(null);
     try {
-      const res = await api.post<{ processed: number; matched: number }>(`/api/kp-engine/course/${course.id}/ai-match-unlinked`, {
-        limit: 15,
-      });
+      const res = await masteryApi.aiMatchUnlinked(course.id, 15);
       setMsg({ type: 'ok', text: `AI 辅助匹配完成：检查 ${res.processed} 题，新增 ${res.matched} 条关联（低置信度自动入待确认）。` });
       await loadAll();
     } catch (err) {
@@ -263,7 +259,7 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
   };
 
   const handleUpdateRule = async (rule: ScopeRule, nextScope: ScopeStatus) => {
-    await api.put(`/api/kp-engine/scope-rules/${rule.id}`, {
+    await masteryApi.updateScopeRule(rule.id, {
       scopeStatus: nextScope,
       confirmedByUser: true,
     });
@@ -274,7 +270,7 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
   const handleAddScopeRule = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newRuleLabel.trim()) return;
-    await api.post(`/api/kp-engine/course/${course.id}/scope-rules`, {
+    await masteryApi.createScopeRule(course.id, {
       targetType: 'chapter',
       targetLabel: newRuleLabel.trim(),
       scopeStatus: newRuleScope,
@@ -288,7 +284,7 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
   const handleDedupe = async () => {
     setBusy('dedupe');
     try {
-      const res = await api.post<{ removedCount: number }>(`/api/kp-engine/course/${course.id}/dedupe`);
+      const res = await masteryApi.dedupeQuestions(course.id);
       setMsg({ type: 'ok', text: `批量去重完成：安全移除 ${res.removedCount} 道重复题（保留已核验、真题及历史做过的记录）。` });
       await loadAll();
       onRefreshCourse();
@@ -300,7 +296,7 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
   const handleFixMisclassified = async () => {
     setBusy('reclass');
     try {
-      const res = await api.post<{ fixed: number }>(`/api/kp-engine/course/${course.id}/fix-misclassified`);
+      const res = await masteryApi.fixMisclassified(course.id);
       setMsg({ type: 'ok', text: `已自动修正 ${res.fixed} 道疑似分类错误题目的题型！` });
       await loadAll();
     } finally {
@@ -314,7 +310,7 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
     if (!confirm(`将启动可暂停/断点续传的 AI 补题任务：生成 ${safeCount} 道【${QUESTION_TYPE_META[type as QuestionType]?.label || type}】（预估费用约 ¥${estCost}），生成题目将标记为“AI生成·待人工核验”。确认开始？`)) {
       return;
     }
-    await api.post(`/api/kp-engine/course/${course.id}/batch-jobs/start`, {
+    await masteryApi.startBatchJob(course.id, {
       items: [{ type, count: safeCount, kpName }],
       batchSize: 4,
     });
@@ -703,7 +699,7 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
               {isAdmin && (
                 <button
                   onClick={async () => {
-                    await api.post(`/api/kp-engine/course/${course.id}/scope-rules/sync-defaults`);
+                    await masteryApi.syncDefaultScopeRules(course.id);
                     await loadAll();
                     setMsg({ type: 'ok', text: '已同步默认老师考纲范围规则并重新筛选题库范围。' });
                   }}
@@ -789,7 +785,7 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
                     </select>
                     <button
                       onClick={async () => {
-                        await api.delete(`/api/kp-engine/scope-rules/${rule.id}`);
+                        await masteryApi.deleteScopeRule(rule.id);
                         await loadAll();
                       }}
                       className="p-1.5 text-slate-400 hover:text-rose-600"
@@ -964,7 +960,7 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
                         {j.status === 'running' && (
                           <button
                             onClick={async () => {
-                              await api.post(`/api/kp-engine/batch-jobs/${j.id}/pause`);
+                              await masteryApi.pauseBatchJob(j.id);
                               await loadAll();
                             }}
                             className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1 font-semibold text-amber-800"
@@ -975,7 +971,7 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
                         {(j.status === 'paused' || j.status === 'failed') && (
                           <button
                             onClick={async () => {
-                              await api.post(`/api/kp-engine/batch-jobs/${j.id}/resume`);
+                              await masteryApi.resumeBatchJob(j.id);
                               await loadAll();
                             }}
                             className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 font-semibold text-white"
