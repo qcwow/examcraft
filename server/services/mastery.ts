@@ -1,4 +1,5 @@
 import { db, uid, nowIso, safeJsonParse, runInTransaction } from '../db.ts';
+import { getEffectiveExamDateForUser } from './coursePermissions.ts';
 import { getConfirmedKpIdsForQuestion } from './kpMatcher.ts';
 import { getShanghaiDate } from './time.ts';
 
@@ -226,8 +227,8 @@ export function syncMistakeRecordForQuestion(
     }
   }
 
-  const courseRow = db.prepare('SELECT exam_date FROM courses WHERE id = ?').get(courseId) as { exam_date?: string } | undefined;
-  const examTs = courseRow?.exam_date ? new Date(`${courseRow.exam_date.slice(0, 10)}T09:00:00+08:00`).getTime() : null;
+  const effectiveExamDate = getEffectiveExamDateForUser(userId, courseId);
+  const examTs = effectiveExamDate ? new Date(`${effectiveExamDate.slice(0, 10)}T09:00:00+08:00`).getTime() : null;
 
   const status: 'active' | 'reviewing' | 'graduated' =
     consecutiveCorrect >= 2 && (spacedPassCount >= 2 || consecutiveCorrect >= 3)

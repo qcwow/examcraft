@@ -5,10 +5,42 @@ export interface AuthUser {
   username: string;
   displayName: string;
   role: UserRole;
+  school?: string;
+  major?: string;
+  totpEnabled?: boolean;
 }
 
 export interface UserContext {
   userId: string;
   role: UserRole;
   user?: AuthUser;
+}
+
+export interface ActiveSessionInfo {
+  sessionId: string;
+  userId: string;
+  username?: string;
+  displayName?: string;
+  role?: UserRole;
+  deviceInfo: string;
+  ipAddress: string;
+  createdAt: string;
+  lastSeenAt: string;
+  expiresAt: string;
+  idleExpiresAt: string;
+  isCurrent: boolean;
+}
+
+export interface SecurityAuditLogItem {
+  id: string;
+  eventType: string;
+  actorUserId: string | null;
+  actorUsername: string;
+  targetUserId: string | null;
+  targetUsername?: string;
+  ipAddress: string;
+  userAgent: string;
+  status: 'success' | 'failure' | 'denied';
+  detail: Record<string, unknown>;
+  createdAt: string;
 }

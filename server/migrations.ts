@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DEFAULT_ADMIN_ID, getInitialAdminPassword, hashPassword } from './services/password.ts';
@@ -1328,6 +1329,405 @@ const MIGRATIONS: MigrationDef[] = [
       db.exec(`
         CREATE INDEX IF NOT EXISTS idx_exams_submitted_recovery
         ON exams(status, grading_heartbeat_at);
+      `);
+    },
+  },
+  {
+    version: '20261230_013_multi_school_library_shelf_and_bank',
+    description:
+      'Add multi-school course metadata, visibility & publish workflow, personal user_courses shelf, course_members authorization, material privacy, question bank visibility/sharing metadata, and custom course_specialty_modules',
+    up: (db) => {
+      const now = new Date().toISOString();
+
+      // 1. User school & major metadata
+      ensureColumn(db, 'users', 'school', "TEXT NOT NULL DEFAULT ''");
+      ensureColumn(db, 'users', 'major', "TEXT NOT NULL DEFAULT ''");
+
+      // 2. Course library metadata, visibility & publish workflow
+      ensureColumn(db, 'courses', 'school', "TEXT NOT NULL DEFAULT ''");
+      ensureColumn(db, 'courses', 'major', "TEXT NOT NULL DEFAULT ''");
+      ensureColumn(db, 'courses', 'semester', "TEXT NOT NULL DEFAULT ''");
+      ensureColumn(db, 'courses', 'textbook_name', "TEXT NOT NULL DEFAULT ''");
+      ensureColumn(db, 'courses', 'textbook_edition', "TEXT NOT NULL DEFAULT ''");
+      ensureColumn(db, 'courses', 'instructor', "TEXT NOT NULL DEFAULT ''");
+      ensureColumn(db, 'courses', 'category', "TEXT NOT NULL DEFAULT '专业核心'");
+      ensureColumn(db, 'courses', 'visibility', "TEXT NOT NULL DEFAULT 'public'");
+      ensureColumn(db, 'courses', 'creator_user_id', 'TEXT DEFAULT NULL');
+      ensureColumn(db, 'courses', 'invite_code', 'TEXT DEFAULT NULL');
+      ensureColumn(db, 'courses', 'publish_status', "TEXT NOT NULL DEFAULT 'published'");
+      ensureColumn(db, 'courses', 'publish_review_note', "TEXT NOT NULL DEFAULT ''");
+      ensureColumn(db, 'courses', 'forked_from_course_id', 'TEXT DEFAULT NULL');
+
+      const existingAdmin = db.prepare("SELECT id FROM users WHERE role = 'admin' ORDER BY created_at ASC LIMIT 1").get() as
+        | { id: string }
+        | undefined;
+      const adminId = existingAdmin?.id || DEFAULT_ADMIN_ID;
+
+      db.prepare("UPDATE courses SET creator_user_id = ? WHERE creator_user_id IS NULL").run(adminId);
+
+      // 3. Personal study shelf (decoupled from course access permissions)
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS user_courses (
+          user_id TEXT NOT NULL,
+          course_id TEXT NOT NULL,
+          shelf_status TEXT NOT NULL DEFAULT 'active' CHECK(shelf_status IN ('active', 'archived', 'removed')),
+          is_pinned INTEGER NOT NULL DEFAULT 0,
+          sort_order INTEGER NOT NULL DEFAULT 0,
+          custom_exam_date TEXT NOT NULL DEFAULT '',
+          target_score INTEGER DEFAULT NULL,
+          priority INTEGER NOT NULL DEFAULT 3,
+          custom_scope_summary TEXT NOT NULL DEFAULT '',
+          custom_blueprint_json TEXT NOT NULL DEFAULT '',
+          joined_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (user_id, course_id),
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS course_members (
+          course_id TEXT NOT NULL,
+          user_id TEXT NOT NULL,
+          member_role TEXT NOT NULL DEFAULT 'member' CHECK(member_role IN ('owner', 'editor', 'member')),
+          joined_via TEXT NOT NULL DEFAULT 'direct',
+          created_at TEXT NOT NULL,
+          PRIMARY KEY (course_id, user_id),
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE,
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS course_specialty_modules (
+          id TEXT PRIMARY KEY,
+          course_id TEXT NOT NULL,
+          group_name TEXT NOT NULL DEFAULT '自定义专项',
+          title TEXT NOT NULL,
+          badge TEXT NOT NULL DEFAULT '专项训练',
+          scope_status TEXT NOT NULL DEFAULT 'must_exam',
+          allowed_types_json TEXT NOT NULL DEFAULT '[]',
+          kp_ids_json TEXT NOT NULL DEFAULT '[]',
+          match_keywords_json TEXT NOT NULL DEFAULT '[]',
+          core_formulas TEXT NOT NULL DEFAULT '',
+          solving_steps_json TEXT NOT NULL DEFAULT '[]',
+          common_mistakes_json TEXT NOT NULL DEFAULT '[]',
+          sort_order INTEGER NOT NULL DEFAULT 0,
+          created_by TEXT DEFAULT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE
+        );
+      `);
+
+      // Backfill existing users into existing public courses so migration preserves their visible shelf
+      const existingUsers = db.prepare('SELECT id FROM users').all() as Array<{ id: string }>;
+      const existingPublicCourses = db
+        .prepare("SELECT id, creator_user_id FROM courses WHERE visibility = 'public' ORDER BY CASE WHEN exam_date = '' THEN 1 ELSE 0 END, exam_date ASC, created_at ASC")
+        .all() as Array<{ id: string; creator_user_id: string | null }>;
+
+      const insShelf = db.prepare(`
+        INSERT OR IGNORE INTO user_courses
+          (user_id, course_id, shelf_status, is_pinned, sort_order, custom_exam_date, target_score, priority, joined_at, updated_at)
+        VALUES (?, ?, 'active', 0, ?, '', ?, 3, ?, ?)
+      `);
+      for (const u of existingUsers) {
+        existingPublicCourses.forEach((c, idx) => {
+          const goal = db
+            .prepare('SELECT target_score FROM user_course_goals WHERE user_id = ? AND course_id = ?')
+            .get(u.id, c.id) as { target_score: number } | undefined;
+          insShelf.run(u.id, c.id, idx, goal ? Number(goal.target_score) : null, now, now);
+        });
+      }
+
+      // Backfill course owners in course_members
+      const allCourses = db.prepare('SELECT id, creator_user_id FROM courses').all() as Array<{
+        id: string;
+        creator_user_id: string | null;
+      }>;
+      const insMember = db.prepare(`
+        INSERT OR IGNORE INTO course_members (course_id, user_id, member_role, joined_via, created_at)
+        VALUES (?, ?, 'owner', 'owner', ?)
+      `);
+      for (const c of allCourses) {
+        const ownerId = c.creator_user_id || adminId;
+        const userExists = db.prepare('SELECT id FROM users WHERE id = ?').get(ownerId);
+        if (userExists) {
+          insMember.run(c.id, ownerId, now);
+        }
+      }
+
+      // 4. Material privacy (personal uploads default private; course creator/admin shared materials remain course_shared)
+      ensureColumn(db, 'materials', 'owner_user_id', 'TEXT DEFAULT NULL');
+      ensureColumn(db, 'materials', 'visibility', "TEXT NOT NULL DEFAULT 'course_shared'");
+      ensureColumn(db, 'materials', 'uploaded_by_user_id', 'TEXT DEFAULT NULL');
+      db.prepare("UPDATE materials SET uploaded_by_user_id = ? WHERE uploaded_by_user_id IS NULL").run(adminId);
+
+      // 5. Question bank visibility, provenance & sharing workflow (100% compatible with owner_user_id)
+      ensureColumn(db, 'questions', 'visibility', "TEXT NOT NULL DEFAULT 'public'");
+      ensureColumn(db, 'questions', 'creator_user_id', 'TEXT DEFAULT NULL');
+      ensureColumn(db, 'questions', 'generation_model', "TEXT NOT NULL DEFAULT ''");
+      ensureColumn(db, 'questions', 'origin_exam_id', 'TEXT DEFAULT NULL');
+      ensureColumn(db, 'questions', 'origin_question_id', 'TEXT DEFAULT NULL');
+      ensureColumn(db, 'questions', 'share_status', "TEXT NOT NULL DEFAULT 'none'");
+      ensureColumn(db, 'questions', 'share_submitted_at', 'TEXT DEFAULT NULL');
+      ensureColumn(db, 'questions', 'share_reviewed_by', 'TEXT DEFAULT NULL');
+      ensureColumn(db, 'questions', 'share_review_note', "TEXT NOT NULL DEFAULT ''");
+      ensureColumn(db, 'questions', 'shared_from_question_id', 'TEXT DEFAULT NULL');
+      ensureColumn(db, 'questions', 'usage_count', 'INTEGER NOT NULL DEFAULT 0');
+
+      db.prepare("UPDATE questions SET visibility = 'private', creator_user_id = COALESCE(creator_user_id, owner_user_id) WHERE owner_user_id IS NOT NULL").run();
+      db.prepare("UPDATE questions SET visibility = 'public', creator_user_id = COALESCE(creator_user_id, ?) WHERE owner_user_id IS NULL").run(adminId);
+
+      // Backfill question usage_count from historical attempts (idempotent)
+      db.exec(`
+        UPDATE questions
+        SET usage_count = COALESCE((
+          SELECT COUNT(*) FROM question_attempts qa WHERE qa.question_id = questions.id
+        ), 0)
+        WHERE usage_count = 0;
+      `);
+
+      // 6. Indexes for library filtering, personal shelf, members, and question bank
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_courses_visibility_school ON courses(visibility, publish_status, school, major, semester);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_courses_invite_code ON courses(invite_code) WHERE invite_code IS NOT NULL AND invite_code != '';
+        CREATE INDEX IF NOT EXISTS idx_user_courses_user_status ON user_courses(user_id, shelf_status, is_pinned DESC, sort_order ASC);
+        CREATE INDEX IF NOT EXISTS idx_course_members_user ON course_members(user_id, course_id);
+        CREATE INDEX IF NOT EXISTS idx_materials_course_vis ON materials(course_id, visibility, owner_user_id);
+        CREATE INDEX IF NOT EXISTS idx_questions_visibility_share ON questions(course_id, visibility, share_status, owner_user_id);
+        CREATE INDEX IF NOT EXISTS idx_questions_creator ON questions(creator_user_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_course_specialty_course ON course_specialty_modules(course_id, sort_order ASC);
+      `);
+    },
+  },
+  {
+    version: '20261230_014_security_hardening',
+    description:
+      'Add security_audit_logs table, hashed session token storage, idle/reauth session metadata, and admin TOTP 2FA columns',
+    up: (db) => {
+      // 1. Dedicated security audit log table (strictly redacted payloads)
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS security_audit_logs (
+          id TEXT PRIMARY KEY,
+          event_type TEXT NOT NULL,
+          actor_user_id TEXT DEFAULT NULL,
+          actor_username TEXT NOT NULL DEFAULT '',
+          target_user_id TEXT DEFAULT NULL,
+          ip_address TEXT NOT NULL DEFAULT '',
+          user_agent TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'success' CHECK(status IN ('success', 'failure', 'denied')),
+          detail_json TEXT NOT NULL DEFAULT '{}',
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_security_audit_created ON security_audit_logs(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_security_audit_event ON security_audit_logs(event_type, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_security_audit_actor ON security_audit_logs(actor_user_id, created_at DESC);
+      `);
+
+      // 2. Admin TOTP 2FA & password metadata on users
+      ensureColumn(db, 'users', 'totp_secret_enc', "TEXT NOT NULL DEFAULT ''");
+      ensureColumn(db, 'users', 'totp_enabled', 'INTEGER NOT NULL DEFAULT 0');
+      ensureColumn(db, 'users', 'totp_recovery_hashes_json', "TEXT NOT NULL DEFAULT '[]'");
+      ensureColumn(db, 'users', 'password_changed_at', "TEXT NOT NULL DEFAULT ''");
+
+      // 3. Session hardening columns on user_sessions (hashed token storage + opaque session_id + idle/reauth tracking)
+      ensureColumn(db, 'user_sessions', 'session_id', "TEXT NOT NULL DEFAULT ''");
+      ensureColumn(db, 'user_sessions', 'token_hash', "TEXT NOT NULL DEFAULT ''");
+      ensureColumn(db, 'user_sessions', 'ip_address', "TEXT NOT NULL DEFAULT ''");
+      ensureColumn(db, 'user_sessions', 'idle_expires_at', "TEXT NOT NULL DEFAULT ''");
+      ensureColumn(db, 'user_sessions', 'reauthenticated_at', "TEXT NOT NULL DEFAULT ''");
+      ensureColumn(db, 'user_sessions', 'revoked_at', 'TEXT DEFAULT NULL');
+
+      // Migrate any legacy plaintext tokens in user_sessions -> SHA-256 hash so ZERO plaintext tokens remain at rest
+      const existingSessions = db
+        .prepare('SELECT token, user_id, created_at, last_seen_at, session_id, token_hash FROM user_sessions')
+        .all() as Array<{
+        token: string;
+        user_id: string;
+        created_at: string;
+        last_seen_at: string;
+        session_id: string;
+        token_hash: string;
+      }>;
+
+      const updateSessionStmt = db.prepare(`
+        UPDATE user_sessions
+        SET token = ?, session_id = ?, token_hash = ?, reauthenticated_at = COALESCE(NULLIF(reauthenticated_at, ''), ?)
+        WHERE token = ?
+      `);
+
+      for (const s of existingSessions) {
+        const alreadyHashed = s.token.startsWith('h:') && s.token_hash.length === 64;
+        const nextHash = s.token_hash.length === 64
+          ? s.token_hash
+          : crypto.createHash('sha256').update(s.token).digest('hex');
+        const nextTokenKey = alreadyHashed ? s.token : `h:${nextHash}`;
+        const nextSessionId = s.session_id || crypto.randomBytes(10).toString('hex');
+        if (!alreadyHashed || !s.session_id || !s.token_hash) {
+          updateSessionStmt.run(nextTokenKey, nextSessionId, nextHash, s.created_at || new Date().toISOString(), s.token);
+        }
+      }
+
+      db.exec(`
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_user_sessions_token_hash ON user_sessions(token_hash) WHERE token_hash != '';
+        CREATE INDEX IF NOT EXISTS idx_user_sessions_session_id ON user_sessions(session_id);
+      `);
+    },
+  },
+  {
+    version: '20261230_015_multi_currency_quotas',
+    description: 'Add independent USD daily/monthly cost limits to ai_user_quotas for strict multi-currency quota isolation',
+    up: (db) => {
+      ensureColumn(db, 'ai_user_quotas', 'daily_cost_limit_usd', 'REAL DEFAULT NULL');
+      ensureColumn(db, 'ai_user_quotas', 'monthly_cost_limit_usd', 'REAL DEFAULT NULL');
+    },
+  },
+  {
+    version: '20261230_016_add_proof_question_type',
+    description: 'Expand questions.type CHECK constraint to support mathematical proof questions (proof) while preserving all columns and indexes',
+    up: (db) => {
+      const qSchemaRow = db
+        .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'questions'")
+        .get() as { sql?: string } | undefined;
+
+      if (qSchemaRow?.sql && !qSchemaRow.sql.includes("'proof'")) {
+        const savedIndexes = (
+          db
+            .prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'questions' AND sql IS NOT NULL")
+            .all() as Array<{ sql: string }>
+        ).map((r) => r.sql);
+
+        const existingCols = Array.from(getColumnNames(db, 'questions'));
+        const colCsv = existingCols.map((c) => `"${c}"`).join(', ');
+
+        let createV2Sql = qSchemaRow.sql.replace(
+          /^CREATE\s+TABLE\s+(?:"?questions"?)/i,
+          'CREATE TABLE "questions_proof_v2"'
+        );
+        if (createV2Sql.includes("'code_fill'")) {
+          createV2Sql = createV2Sql.replace("'code_fill'", "'code_fill', 'proof'");
+        } else {
+          createV2Sql = createV2Sql.replace("'analysis'", "'analysis', 'modeling', 'material_analysis', 'code_reading', 'code_fill', 'proof'");
+        }
+
+        db.exec('PRAGMA foreign_keys = OFF;');
+        db.exec('BEGIN TRANSACTION;');
+        try {
+          db.exec(createV2Sql);
+          db.exec(`INSERT INTO "questions_proof_v2" (${colCsv}) SELECT ${colCsv} FROM "questions";`);
+          db.exec('DROP TABLE "questions";');
+          db.exec('ALTER TABLE "questions_proof_v2" RENAME TO "questions";');
+          for (const idxSql of savedIndexes) {
+            db.exec(idxSql);
+          }
+          db.exec('CREATE INDEX IF NOT EXISTS idx_questions_course ON questions(course_id, type);');
+          db.exec('COMMIT;');
+        } catch (err) {
+          try {
+            db.exec('ROLLBACK;');
+          } catch {
+            // ignore
+          }
+          throw err;
+        } finally {
+          db.exec('PRAGMA foreign_keys = ON;');
+        }
+      }
+    },
+  },
+  {
+    version: '20261230_017_shared_ai_bank_and_paper_library',
+    description:
+      'Add 6-state question quality_status, stem+options fingerprint, shared candidate metadata, question_feedbacks moderation table, shared exam_templates paper library, and mock exam reuse/token telemetry',
+    up: (db) => {
+      // 1. Additive quality & sharing columns on questions (NEVER auto-publishes existing private questions!)
+      ensureColumn(db, 'questions', 'quality_status', "TEXT NOT NULL DEFAULT 'unverified'");
+      ensureColumn(db, 'questions', 'normalized_fingerprint', "TEXT NOT NULL DEFAULT ''");
+      ensureColumn(db, 'questions', 'generation_scope', "TEXT NOT NULL DEFAULT 'course_shared'");
+      ensureColumn(db, 'questions', 'is_shared_candidate', 'INTEGER NOT NULL DEFAULT 0');
+      ensureColumn(db, 'questions', 'feedback_count', 'INTEGER NOT NULL DEFAULT 0');
+
+      // Backfill quality_status idempotently from verified_status
+      db.exec(`
+        UPDATE questions
+        SET quality_status = CASE verified_status
+          WHEN 'human_verified' THEN 'human_verified'
+          WHEN 'ai_consistent' THEN 'ai_reviewed'
+          WHEN 'ai_conflict' THEN 'disputed'
+          ELSE 'unverified'
+        END
+        WHERE quality_status = 'unverified' AND verified_status != 'unverified';
+      `);
+
+      // Keep existing private questions strictly private & marked private_custom; existing public AI questions marked as shared candidates
+      db.exec(`
+        UPDATE questions
+        SET generation_scope = 'private_custom', is_shared_candidate = 0
+        WHERE owner_user_id IS NOT NULL;
+
+        UPDATE questions
+        SET is_shared_candidate = 1
+        WHERE owner_user_id IS NULL AND COALESCE(visibility, 'public') = 'public' AND COALESCE(is_ai_generated, 0) = 1;
+      `);
+
+      // 2. User question error feedback & admin review table
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS question_feedbacks (
+          id TEXT PRIMARY KEY,
+          question_id TEXT NOT NULL,
+          course_id TEXT NOT NULL,
+          user_id TEXT NOT NULL,
+          issue_type TEXT NOT NULL DEFAULT 'wrong_answer',
+          description TEXT NOT NULL,
+          suggested_answer TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'resolved', 'dismissed')),
+          admin_note TEXT NOT NULL DEFAULT '',
+          reviewed_by TEXT DEFAULT NULL,
+          created_at TEXT NOT NULL,
+          resolved_at TEXT DEFAULT NULL,
+          FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE,
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE,
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+      `);
+
+      // 3. Shared Mock Exam Paper Library (templates decoupled from personal exam attempts!)
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS exam_templates (
+          id TEXT PRIMARY KEY,
+          course_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          description TEXT NOT NULL DEFAULT '',
+          question_items_json TEXT NOT NULL,
+          blueprint_json TEXT NOT NULL DEFAULT '{}',
+          duration_minutes INTEGER NOT NULL DEFAULT 120,
+          total_score REAL NOT NULL DEFAULT 100,
+          difficulty_label TEXT NOT NULL DEFAULT 'medium',
+          scope_coverage_json TEXT NOT NULL DEFAULT '{}',
+          source_mode TEXT NOT NULL DEFAULT 'hybrid',
+          verified_status TEXT NOT NULL DEFAULT 'unverified' CHECK(verified_status IN ('unverified', 'ai_reviewed', 'human_verified', 'disputed', 'disabled')),
+          creator_user_id TEXT NOT NULL,
+          origin_exam_id TEXT DEFAULT NULL,
+          usage_count INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE,
+          FOREIGN KEY (creator_user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+      `);
+
+      // 4. Mock exam assembly telemetry & template reference columns on personal exams
+      ensureColumn(db, 'exams', 'template_id', 'TEXT DEFAULT NULL');
+      ensureColumn(db, 'exams', 'reused_question_count', 'INTEGER NOT NULL DEFAULT 0');
+      ensureColumn(db, 'exams', 'generated_question_count', 'INTEGER NOT NULL DEFAULT 0');
+      ensureColumn(db, 'exams', 'generation_tokens', 'INTEGER NOT NULL DEFAULT 0');
+      ensureColumn(db, 'exams', 'generation_cost', 'REAL DEFAULT NULL');
+      ensureColumn(db, 'exams', 'generation_currency', "TEXT NOT NULL DEFAULT 'CNY'");
+
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_questions_quality_fp ON questions(course_id, quality_status, normalized_fingerprint);
+        CREATE INDEX IF NOT EXISTS idx_q_feedback_course_status ON question_feedbacks(course_id, status, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_q_feedback_question ON question_feedbacks(question_id, status);
+        CREATE INDEX IF NOT EXISTS idx_exam_templates_course ON exam_templates(course_id, verified_status, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_exams_template ON exams(template_id, user_id);
       `);
     },
   },

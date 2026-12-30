@@ -1,4 +1,4 @@
-export { examApi, type MockPreflightResult } from './api';
+export { examApi, type MockPreflightResult, type ExamPublishPreflightResult } from './api';
 export {
   createExamDraftStorage,
   examDraftStorage,

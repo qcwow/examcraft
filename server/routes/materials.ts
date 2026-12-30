@@ -10,8 +10,17 @@ import { chatJSON, STEM_SYSTEM_PROMPT } from '../services/llm.ts';
 import { truncateText } from '../services/retrieval.ts';
 import { autoLinkQuestion } from '../services/kpMatcher.ts';
 import { computeStemHash } from '../services/bankHealth.ts';
-import { requireAdmin } from '../shared/authContext.ts';
+import { getReqUser } from '../shared/authContext.ts';
 import { getShanghaiDate } from '../services/time.ts';
+import { HttpError } from '../services/permissions.ts';
+import { getClientIp, getClientUserAgent, logSecurityAudit } from '../services/securityAudit.ts';
+import {
+  assertCourseAccess,
+  assertMaterialAccessible,
+  assertMaterialManageable,
+  canManageCourse,
+  materialVisibilitySql,
+} from '../services/coursePermissions.ts';
 
 const router = Router();
 
@@ -23,9 +32,34 @@ const storage = multer.diskStorage({
   },
 });
 
+const ALLOWED_UPLOAD_EXTS = new Set([
+  '.pdf',
+  '.txt',
+  '.md',
+  '.markdown',
+  '.doc',
+  '.docx',
+  '.ppt',
+  '.pptx',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.csv',
+  '.json',
+]);
+
 const upload = multer({
   storage,
   limits: { fileSize: 150 * 1024 * 1024 }, // 150MB for full scanned textbooks
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    if (!ALLOWED_UPLOAD_EXTS.has(ext)) {
+      cb(new HttpError(400, `不支持的文件类型 (${ext || '未知'})，仅允许 PDF/Word/PPT/Markdown/TXT/图片`, 'INVALID_FILE_TYPE'));
+      return;
+    }
+    cb(null, true);
+  },
 });
 
 function fixFileNameEncoding(name: string): string {
@@ -40,65 +74,186 @@ function fixFileNameEncoding(name: string): string {
   }
 }
 
-router.get('/course/:courseId', (req, res) => {
-  const rows = db
-    .prepare(
-      `SELECT id, course_id, title, category, file_name, file_type, file_path,
-              char_count, chapter_count, ocr_status, ocr_progress, ocr_total_pages, ocr_error,
-              created_at, substr(raw_text, 1, 300) AS preview
-       FROM materials
-       WHERE course_id = ?
-       ORDER BY created_at DESC`
-    )
-    .all(String(req.params.courseId));
-  res.json(rows);
+router.get('/course/:courseId', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    const courseId = String(req.params.courseId);
+    assertCourseAccess(user, courseId);
+    const vis = materialVisibilitySql('', user.id);
+    const manageable = canManageCourse(user, courseId);
+    const rows = db
+      .prepare(
+        `SELECT id, course_id, title, category, file_name, file_type, file_path,
+                char_count, chapter_count, ocr_status, ocr_progress, ocr_total_pages, ocr_error,
+                COALESCE(visibility, 'course_shared') AS visibility, owner_user_id, uploaded_by_user_id,
+                created_at, substr(raw_text, 1, 300) AS preview
+         FROM materials
+         WHERE course_id = ? AND ${vis.clause}
+         ORDER BY created_at DESC`
+      )
+      .all(courseId, ...vis.params) as Array<Record<string, unknown>>;
+    res.json(
+      rows.map((r) => ({
+        ...r,
+        canManage:
+          r.visibility === 'private'
+            ? String(r.owner_user_id || '') === user.id || user.role === 'admin'
+            : manageable,
+      }))
+    );
+  } catch (err) {
+    next(err);
+  }
 });
 
-router.get('/:id', (req, res) => {
-  const row = db.prepare('SELECT * FROM materials WHERE id = ?').get(String(req.params.id));
-  if (!row) {
-    res.status(404).json({ error: '资料不存在' });
-    return;
+router.get('/course/:courseId/resources-summary', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    const courseId = String(req.params.courseId);
+    assertCourseAccess(user, courseId);
+    const vis = materialVisibilitySql('', user.id);
+
+    const matCounts = db
+      .prepare(`
+        SELECT
+          SUM(CASE WHEN category = 'textbook' AND (owner_user_id IS NULL OR visibility = 'course_shared') THEN 1 ELSE 0 END) AS sharedTextbooks,
+          SUM(CASE WHEN category = 'textbook' AND owner_user_id = ? AND visibility = 'private' THEN 1 ELSE 0 END) AS privateTextbooks,
+          SUM(CASE WHEN category = 'key_points' THEN 1 ELSE 0 END) AS keyPointsDocs,
+          SUM(CASE WHEN category = 'question_types' THEN 1 ELSE 0 END) AS blueprintDocs,
+          SUM(CASE WHEN category = 'past_exam' THEN 1 ELSE 0 END) AS pastExamDocs,
+          SUM(CASE WHEN visibility = 'private' AND owner_user_id = ? THEN 1 ELSE 0 END) AS myPrivateMaterials
+        FROM materials
+        WHERE course_id = ? AND ${vis.clause}
+      `)
+      .get(user.id, user.id, courseId, ...vis.params) as Record<string, number>;
+
+    const qCounts = db
+      .prepare(`
+        SELECT
+          SUM(CASE WHEN owner_user_id IS NULL AND COALESCE(visibility, 'public') = 'public' THEN 1 ELSE 0 END) AS publicQuestions,
+          SUM(CASE WHEN owner_user_id = ? THEN 1 ELSE 0 END) AS privateQuestions,
+          SUM(CASE WHEN (COALESCE(is_ai_generated, 0) = 1 OR source IN ('generated', 'variant')) AND ((owner_user_id IS NULL AND COALESCE(visibility, 'public') = 'public') OR owner_user_id = ?) THEN 1 ELSE 0 END) AS aiQuestions,
+          SUM(CASE WHEN source = 'extracted_past_exam' AND ((owner_user_id IS NULL AND COALESCE(visibility, 'public') = 'public') OR owner_user_id = ?) THEN 1 ELSE 0 END) AS pastExamQuestions
+        FROM questions
+        WHERE course_id = ?
+      `)
+      .get(user.id, user.id, user.id, courseId) as Record<string, number>;
+
+    const chCounts = db
+      .prepare(`
+        SELECT
+          COUNT(*) AS totalChapters,
+          SUM(CASE WHEN length(guide_markdown) > 20 THEN 1 ELSE 0 END) AS aiGuideChapters
+        FROM chapters
+        WHERE course_id = ?
+      `)
+      .get(courseId) as Record<string, number>;
+
+    const kpCounts = db
+      .prepare(`
+        SELECT
+          COUNT(*) AS totalKps,
+          SUM(CASE WHEN scope_status = 'must_exam' OR importance = 'high' THEN 1 ELSE 0 END) AS highImportanceKps
+        FROM knowledge_points
+        WHERE course_id = ?
+      `)
+      .get(courseId) as Record<string, number>;
+
+    res.json({
+      courseId,
+      canManageCourse: canManageCourse(user, courseId),
+      materials: {
+        sharedTextbooks: Number(matCounts?.sharedTextbooks || 0),
+        privateTextbooks: Number(matCounts?.privateTextbooks || 0),
+        keyPointsDocs: Number(matCounts?.keyPointsDocs || 0),
+        blueprintDocs: Number(matCounts?.blueprintDocs || 0),
+        pastExamDocs: Number(matCounts?.pastExamDocs || 0),
+        myPrivateMaterials: Number(matCounts?.myPrivateMaterials || 0),
+      },
+      questions: {
+        publicQuestions: Number(qCounts?.publicQuestions || 0),
+        privateQuestions: Number(qCounts?.privateQuestions || 0),
+        aiQuestions: Number(qCounts?.aiQuestions || 0),
+        pastExamQuestions: Number(qCounts?.pastExamQuestions || 0),
+      },
+      chapters: {
+        totalChapters: Number(chCounts?.totalChapters || 0),
+        aiGuideChapters: Number(chCounts?.aiGuideChapters || 0),
+      },
+      knowledgePoints: {
+        totalKps: Number(kpCounts?.totalKps || 0),
+        highImportanceKps: Number(kpCounts?.highImportanceKps || 0),
+      },
+    });
+  } catch (err) {
+    next(err);
   }
-  res.json(row);
+});
+
+router.get('/:id', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    const row = assertMaterialAccessible(String(req.params.id), user);
+    res.json(row);
+  } catch (err) {
+    next(err);
+  }
 });
 
 /**
  * Stream the original uploaded PDF file inline so users can read original book pages in browser.
  */
-router.get('/:id/file', (req, res) => {
-  const row = db.prepare('SELECT title, file_path, file_type FROM materials WHERE id = ?').get(String(req.params.id)) as
-    | { title: string; file_path: string; file_type: string }
-    | undefined;
+router.get('/:id/file', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    const row = assertMaterialAccessible(String(req.params.id), user) as {
+      title: string;
+      file_path: string;
+      file_type: string;
+      visibility?: string;
+    };
 
-  if (!row || !row.file_path) {
-    res.status(404).json({ error: '该资料没有保存原文件' });
-    return;
-  }
+    if (!row || !row.file_path) {
+      res.status(404).json({ error: '该资料没有保存原文件' });
+      return;
+    }
 
-  const absPath = path.join(UPLOADS_DIR, path.basename(row.file_path));
-  if (!existsSync(absPath)) {
-    res.status(404).json({ error: '原文件已不存在' });
-    return;
-  }
+    const absPath = path.join(UPLOADS_DIR, path.basename(row.file_path));
+    if (!existsSync(absPath)) {
+      res.status(404).json({ error: '原文件已不存在' });
+      return;
+    }
 
-  if (row.file_type === 'pdf') {
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', 'inline');
-    res.setHeader('Cache-Control', 'private, max-age=86400');
+    if (row.file_type === 'pdf') {
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', 'inline');
+      res.setHeader('Cache-Control', row.visibility === 'private' ? 'no-store, private' : 'private, no-cache');
+    } else {
+      res.setHeader('Cache-Control', 'no-store, private');
+    }
+    res.sendFile(absPath);
+  } catch (err) {
+    next(err);
   }
-  // res.sendFile automatically supports HTTP Range requests for instant PDF page jumping!
-  res.sendFile(absPath);
 });
 
 /**
- * Upload file(s): supports Text PDF, Scanned Image PDF (auto background OCR + keeps original PDF),
- * PPTX, DOCX, Markdown, TXT, and Images (PNG/JPG/WEBP via local OCR).
+ * Upload file(s):
+ * - Course creators/admins can upload shared course materials (default 'course_shared') or private personal materials.
+ * - Ordinary course members can upload personal private materials (strictly visibility='private', owner_user_id=user.id).
  */
-router.post('/course/:courseId/upload', requireAdmin, upload.single('file'), async (req, res) => {
+router.post('/course/:courseId/upload', upload.single('file'), async (req, res, next) => {
   const file = req.file;
   try {
+    const user = getReqUser(req);
     const courseId = String(req.params.courseId);
+    assertCourseAccess(user, courseId);
+    const manageable = canManageCourse(user, courseId);
+    const requestedVis = String(req.body.visibility || '').trim();
+    const visibility: 'course_shared' | 'private' =
+      manageable && requestedVis !== 'private' ? 'course_shared' : 'private';
+    const ownerUserId = visibility === 'private' ? user.id : null;
+
     const category = String(req.body.category || 'textbook');
     if (!['textbook', 'past_exam', 'key_points', 'question_types'].includes(category)) {
       if (file) await fs.unlink(file.path).catch(() => {});
@@ -117,12 +272,10 @@ router.post('/course/:courseId/upload', requireAdmin, upload.single('file'), asy
     const isPdf = parsed.fileType === 'pdf';
     const savedFileName = isPdf ? path.basename(file.path) : '';
 
-    // Keep original PDF for inline viewing & OCR; remove temporary non-PDF files after extraction
     if (!isPdf) {
       await fs.unlink(file.path).catch(() => {});
     }
 
-    // Scanned / Image PDF -> save immediately, keep PDF viewable, and start background OCR queue!
     if (parsed.needsOcr && isPdf) {
       const totalPages = parsed.pageOrSlideCount || (await getPdfPageCount(file.path)) || 1;
       const placeholderText = `（检测到扫描版 PDF，共 ${totalPages} 页，正在后台自动进行中文 OCR 文字识别；你现在就可以点「查看原版 PDF」直接看书，识别进度会实时写入章节）`;
@@ -137,7 +290,10 @@ router.post('/course/:courseId/upload', requireAdmin, upload.single('file'), asy
         rawText: placeholderText,
         ocrStatus: 'queued',
         ocrTotalPages: totalPages,
-        createPlaceholderChapter: category === 'textbook',
+        createPlaceholderChapter: category === 'textbook' && visibility === 'course_shared',
+        visibility,
+        ownerUserId,
+        uploadedByUserId: user.id,
       });
 
       enqueuePdfOcr({
@@ -172,78 +328,110 @@ router.post('/course/:courseId/upload', requireAdmin, upload.single('file'), asy
       ocrStatus: 'none',
       ocrTotalPages: parsed.pageOrSlideCount || 0,
       pagesText: parsed.pagesText,
+      visibility,
+      ownerUserId,
+      uploadedByUserId: user.id,
     });
 
     res.status(201).json(result);
   } catch (err) {
     if (file) await fs.unlink(file.path).catch(() => {});
-    res.status(500).json({ error: `文件解析失败: ${(err as Error).message}` });
+    next(err);
   }
 });
 
 /**
  * Trigger / restart OCR on an uploaded PDF (optionally for a specific page range).
  */
-router.post('/:id/re-ocr', requireAdmin, async (req, res) => {
-  const mat = db.prepare('SELECT id, file_path, ocr_total_pages FROM materials WHERE id = ?').get(String(req.params.id)) as
-    | { id: string; file_path: string; ocr_total_pages: number }
-    | undefined;
+router.post('/:id/re-ocr', async (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    const mat = assertMaterialManageable(String(req.params.id), user) as {
+      id: string;
+      file_path: string;
+      ocr_total_pages: number;
+    };
 
-  if (!mat || !mat.file_path) {
-    res.status(404).json({ error: '该资料没有保存原 PDF 文件，无法重新 OCR' });
-    return;
+    if (!mat || !mat.file_path) {
+      res.status(404).json({ error: '该资料没有保存原 PDF 文件，无法重新 OCR' });
+      return;
+    }
+
+    const { startPage, endPage, replaceExisting = false } = (req.body || {}) as {
+      startPage?: number;
+      endPage?: number;
+      replaceExisting?: boolean;
+    };
+    enqueuePdfOcr({
+      materialId: mat.id,
+      startPage: startPage ? Number(startPage) : 1,
+      endPage: endPage ? Number(endPage) : mat.ocr_total_pages || undefined,
+      replaceExisting: Boolean(replaceExisting),
+    });
+
+    res.json({ ok: true, ocrStatus: 'queued' });
+  } catch (err) {
+    next(err);
   }
-
-  const { startPage, endPage, replaceExisting = false } = (req.body || {}) as {
-    startPage?: number;
-    endPage?: number;
-    replaceExisting?: boolean;
-  };
-  enqueuePdfOcr({
-    materialId: mat.id,
-    startPage: startPage ? Number(startPage) : 1,
-    endPage: endPage ? Number(endPage) : mat.ocr_total_pages || undefined,
-    replaceExisting: Boolean(replaceExisting),
-  });
-
-  res.json({ ok: true, ocrStatus: 'queued' });
 });
 
-router.post('/:id/stop-ocr', requireAdmin, (req, res) => {
-  cancelPdfOcr(String(req.params.id));
-  res.json({ ok: true });
+router.post('/:id/stop-ocr', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    assertMaterialManageable(String(req.params.id), user);
+    cancelPdfOcr(String(req.params.id));
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
 });
 
-router.post('/course/:courseId/paste', requireAdmin, async (req, res) => {
-  const courseId = String(req.params.courseId);
-  const { title, category = 'key_points', rawText } = req.body as {
-    title?: string;
-    category?: string;
-    rawText?: string;
-  };
+router.post('/course/:courseId/paste', async (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    const courseId = String(req.params.courseId);
+    assertCourseAccess(user, courseId);
+    const manageable = canManageCourse(user, courseId);
 
-  if (!['textbook', 'past_exam', 'key_points', 'question_types'].includes(category)) {
-    res.status(400).json({ error: '无效的资料分类' });
-    return;
-  }
-  if (!rawText || !rawText.trim()) {
-    res.status(400).json({ error: '请粘贴资料内容' });
-    return;
-  }
+    const { title, category = 'key_points', rawText, visibility: reqVis } = req.body as {
+      title?: string;
+      category?: string;
+      rawText?: string;
+      visibility?: string;
+    };
 
-  const cleanTitle = title?.trim() || `粘贴资料-${getShanghaiDate()}`;
-  const result = await saveMaterialAndChapters({
-    courseId,
-    title: cleanTitle,
-    category,
-    fileName: '',
-    fileType: 'text',
-    filePath: '',
-    rawText: rawText.trim(),
-    ocrStatus: 'none',
-    ocrTotalPages: 0,
-  });
-  res.status(201).json(result);
+    if (!['textbook', 'past_exam', 'key_points', 'question_types'].includes(category)) {
+      res.status(400).json({ error: '无效的资料分类' });
+      return;
+    }
+    if (!rawText || !rawText.trim()) {
+      res.status(400).json({ error: '请粘贴资料内容' });
+      return;
+    }
+
+    const visibility: 'course_shared' | 'private' =
+      manageable && reqVis !== 'private' ? 'course_shared' : 'private';
+    const ownerUserId = visibility === 'private' ? user.id : null;
+
+    const cleanTitle = title?.trim() || `粘贴资料-${getShanghaiDate()}`;
+    const result = await saveMaterialAndChapters({
+      courseId,
+      title: cleanTitle,
+      category,
+      fileName: '',
+      fileType: 'text',
+      filePath: '',
+      rawText: rawText.trim(),
+      ocrStatus: 'none',
+      ocrTotalPages: 0,
+      visibility,
+      ownerUserId,
+      uploadedByUserId: user.id,
+    });
+    res.status(201).json(result);
+  } catch (err) {
+    next(err);
+  }
 });
 
 async function saveMaterialAndChapters(params: {
@@ -258,14 +446,20 @@ async function saveMaterialAndChapters(params: {
   ocrTotalPages: number;
   createPlaceholderChapter?: boolean;
   pagesText?: string[];
+  visibility?: 'course_shared' | 'private';
+  ownerUserId?: string | null;
+  uploadedByUserId?: string | null;
 }) {
   const materialId = uid();
   const now = nowIso();
   const baseTitle = params.title.replace(/\.[^.]+$/, '');
+  const visibility = params.visibility || 'course_shared';
 
+  // Only shared course textbooks (including a creator's own private course textbooks!) split into course chapters.
+  // Private materials attached to a shared public course stay strictly private without polluting shared chapters.
   const chapters = params.createPlaceholderChapter
     ? [{ title: `${baseTitle}（正在 OCR 识别中）`, content: params.rawText }]
-    : params.category === 'textbook'
+    : params.category === 'textbook' && visibility === 'course_shared'
       ? splitIntoChapters(params.rawText, baseTitle, params.fileType)
       : [];
 
@@ -278,8 +472,8 @@ async function saveMaterialAndChapters(params: {
       : chapters.map(() => 1);
 
   db.prepare(`
-    INSERT INTO materials (id, course_id, title, category, file_name, file_type, file_path, raw_text, char_count, chapter_count, ocr_status, ocr_progress, ocr_total_pages, ocr_error, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '', ?)
+    INSERT INTO materials (id, course_id, title, category, file_name, file_type, file_path, raw_text, char_count, chapter_count, ocr_status, ocr_progress, ocr_total_pages, ocr_error, owner_user_id, visibility, uploaded_by_user_id, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '', ?, ?, ?, ?)
   `).run(
     materialId,
     params.courseId,
@@ -293,6 +487,9 @@ async function saveMaterialAndChapters(params: {
     chapters.length,
     params.ocrStatus,
     params.ocrTotalPages,
+    params.ownerUserId || null,
+    visibility,
+    params.uploadedByUserId || null,
     now
   );
 
@@ -317,21 +514,23 @@ async function saveMaterialAndChapters(params: {
     id: materialId,
     title: params.title,
     category: params.category,
+    visibility,
     charCount: params.createPlaceholderChapter ? 0 : params.rawText.length,
     chapterCount: chapters.length,
   };
 }
 
-router.post('/:id/extract-questions', requireAdmin, async (req, res) => {
+router.post('/:id/extract-questions', async (req, res, next) => {
   try {
-    const mat = db.prepare('SELECT * FROM materials WHERE id = ?').get(String(req.params.id)) as
-      | { id: string; course_id: string; title: string; raw_text: string; ocr_status: string }
-      | undefined;
-
-    if (!mat) {
-      res.status(404).json({ error: '资料不存在' });
-      return;
-    }
+    const user = getReqUser(req);
+    const mat = assertMaterialManageable(String(req.params.id), user) as {
+      id: string;
+      course_id: string;
+      title: string;
+      raw_text: string;
+      ocr_status: string;
+      visibility?: string;
+    };
     if (mat.ocr_status === 'queued' || mat.ocr_status === 'running') {
       res.status(400).json({ error: '该文档正在后台 OCR 识别文字中，请稍等几秒识别完成后再抽取试题。' });
       return;
@@ -389,9 +588,13 @@ ${excerpt}
       'programming',
     ]);
 
+    const isPrivateMat = mat.visibility === 'private';
+    const qOwnerId = isPrivateMat || user.role !== 'admin' ? user.id : null;
+    const qVisibility = qOwnerId ? 'private' : 'public';
+
     const insertQ = db.prepare(`
-      INSERT INTO questions (id, course_id, chapter_id, source, type, difficulty, stem, options_json, answer, rubric_json, explanation, knowledge_points_json, tags_json, source_basis, stem_hash, created_at)
-      VALUES (?, ?, NULL, 'extracted_past_exam', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO questions (id, course_id, chapter_id, source, type, difficulty, stem, options_json, answer, rubric_json, explanation, knowledge_points_json, tags_json, source_basis, stem_hash, owner_user_id, visibility, creator_user_id, created_at)
+      VALUES (?, ?, NULL, 'extracted_past_exam', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     const now = nowIso();
@@ -415,6 +618,9 @@ ${excerpt}
         JSON.stringify(['往年真题', mat.title]),
         `提取自往年真题：${mat.title}`,
         computeStemHash(q.stem),
+        qOwnerId,
+        qVisibility,
+        user.id,
         now
       );
       autoLinkQuestion(mat.course_id, qId);
@@ -423,7 +629,7 @@ ${excerpt}
 
     res.json({ ok: true, extractedCount: count });
   } catch (err) {
-    res.status(500).json({ error: (err as Error).message });
+    next(err);
   }
 });
 
@@ -431,15 +637,18 @@ ${excerpt}
  * Re-split a textbook material into chapters with the latest heading/header-filtering rules,
  * preserving any already-generated AI guides by matching chapter titles.
  */
-router.post('/:id/resplit', requireAdmin, async (req, res) => {
-  const mat = db.prepare('SELECT * FROM materials WHERE id = ?').get(String(req.params.id)) as
-    | { id: string; course_id: string; title: string; category: string; file_type: string; file_path: string; raw_text: string }
-    | undefined;
-
-  if (!mat) {
-    res.status(404).json({ error: '资料不存在' });
-    return;
-  }
+router.post('/:id/resplit', async (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    const mat = assertMaterialManageable(String(req.params.id), user) as {
+      id: string;
+      course_id: string;
+      title: string;
+      category: string;
+      file_type: string;
+      file_path: string;
+      raw_text: string;
+    };
 
   const oldChapters = db
     .prepare('SELECT id, idx, title, summary, guide_markdown, mastery_score FROM chapters WHERE material_id = ? ORDER BY idx ASC')
@@ -524,17 +733,32 @@ router.post('/:id/resplit', requireAdmin, async (req, res) => {
     chapterCount: newChapters.length,
     chapters: newChapters.map((c, i) => ({ title: c.title, chars: c.content.length, startPage: startPages[i] || 1 })),
   });
+  } catch (err) {
+    next(err);
+  }
 });
 
-router.delete('/:id', requireAdmin, async (req, res) => {
-  const mat = db.prepare('SELECT file_path FROM materials WHERE id = ?').get(String(req.params.id)) as
-    | { file_path?: string }
-    | undefined;
-  db.prepare('DELETE FROM materials WHERE id = ?').run(String(req.params.id));
-  if (mat?.file_path) {
-    await fs.unlink(path.join(UPLOADS_DIR, path.basename(mat.file_path))).catch(() => {});
+router.delete('/:id', async (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    const mat = assertMaterialManageable(String(req.params.id), user) as { file_path?: string; course_id?: string; title?: string };
+    db.prepare('DELETE FROM materials WHERE id = ?').run(String(req.params.id));
+    if (mat?.file_path) {
+      await fs.unlink(path.join(UPLOADS_DIR, path.basename(mat.file_path))).catch(() => {});
+    }
+    logSecurityAudit({
+      eventType: 'data.delete',
+      actorUserId: user.id,
+      actorUsername: user.username,
+      ipAddress: getClientIp(req),
+      userAgent: getClientUserAgent(req),
+      status: 'success',
+      detail: { resource: 'material', materialId: String(req.params.id), courseId: mat?.course_id || '' },
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
   }
-  res.json({ ok: true });
 });
 
 export default router;

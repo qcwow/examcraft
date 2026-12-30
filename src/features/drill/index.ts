@@ -19,3 +19,4 @@ export {
 export { useDrillPersistence, type HydratedDrillPayload } from './useDrillPersistence';
 export { DrillView } from '../../components/DrillView';
 export { SpecialtyView } from '../../components/SpecialtyView';
+export { QuestionBankView } from './components/QuestionBankView';

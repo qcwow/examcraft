@@ -22,6 +22,7 @@ export const SUBJECTIVE_TYPES = new Set([
   'material_analysis',
   'code_reading',
   'code_fill',
+  'proof',
 ]);
 
 export const SOURCE_PRIORITY_LABELS: Record<number, string> = {

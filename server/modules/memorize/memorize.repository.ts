@@ -1,4 +1,5 @@
 import { db, uid, withDbRetry } from '../../db.ts';
+import { getEffectiveExamDateForUser } from '../../services/coursePermissions.ts';
 
 export function listSyncableQuestionsForUser(courseId: string, userId: string): Array<Record<string, unknown>> {
   return db
@@ -134,7 +135,10 @@ export function updateFlashcardFavoriteRow(cardId: string, userId: string, isFav
   });
 }
 
-export function findCourseExamDate(courseId: string): string {
+export function findCourseExamDate(courseId: string, userId?: string): string {
+  if (userId) {
+    return getEffectiveExamDateForUser(userId, courseId);
+  }
   const row = db.prepare('SELECT exam_date FROM courses WHERE id = ?').get(courseId) as { exam_date?: string } | undefined;
   return row?.exam_date || '';
 }

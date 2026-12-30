@@ -1,6 +1,7 @@
 import type { AuthUser } from '../../../shared/contracts/index.ts';
-import { db, DEFAULT_BLUEPRINT, nowIso, safeJsonParse, type ExamBlueprint } from '../../db.ts';
+import { db, nowIso } from '../../db.ts';
 import { analyzeBankHealth } from '../../services/bankHealth.ts';
+import { listUserActiveShelfCourses } from '../../services/coursePermissions.ts';
 import { detectCourseProfile } from '../../services/courseProfiles.ts';
 import { getCourseMatchReport } from '../../services/kpMatcher.ts';
 import { computeCoursePersonalStats, computeGlobalPersonalStats } from '../../services/stats.ts';
@@ -9,24 +10,18 @@ import { loadPlanByDate } from '../study-plan/index.ts';
 
 export function getCommandCenterForUser(user: AuthUser) {
   const userId = user.id;
-  const courses = db
-    .prepare("SELECT * FROM courses ORDER BY CASE WHEN exam_date = '' THEN 1 ELSE 0 END, exam_date ASC, updated_at DESC")
-    .all() as Array<Record<string, unknown>>;
+  const shelfEntries = listUserActiveShelfCourses(user);
 
   const todayStr = getShanghaiDate();
 
-  const courseSummaries = courses.map((c) => {
+  const courseSummaries = shelfEntries.map(({ course: c, effective }) => {
     const courseId = String(c.id);
-    const examDate = String(c.exam_date || '');
+    const examDate = effective.examDate;
     const daysLeft = computeDaysUntilShanghai(examDate);
-    const bp = safeJsonParse<ExamBlueprint>(String(c.exam_blueprint || ''), DEFAULT_BLUEPRINT);
+    const bp = effective.examBlueprint;
     const profileKey = detectCourseProfile(String(c.name));
     const personal = computeCoursePersonalStats(userId, courseId);
-
-    const goalRow = db
-      .prepare('SELECT target_score FROM user_course_goals WHERE user_id = ? AND course_id = ?')
-      .get(userId, courseId) as { target_score: number } | undefined;
-    const targetScore = goalRow ? Number(goalRow.target_score) : Number(c.target_score || 88);
+    const targetScore = effective.targetScore;
 
     const kps = db
       .prepare(`
@@ -128,17 +123,31 @@ export function getCommandCenterForUser(user: AuthUser) {
     const health = analyzeBankHealth(courseId);
 
     const urgencyFactor = daysLeft === null ? 1 : daysLeft <= 5 ? 1.8 : daysLeft <= 10 ? 1.4 : 1.0;
-    const gapFactor = Math.max(0.3, (100 - avgMastery) / 100);
-    const suggestedMinutes = Math.round(Math.max(30, Math.min(120, 45 * urgencyFactor * gapFactor)) / 5) * 5;
+    const priorityFactor =
+      effective.priority === 1 ? 1.25 : effective.priority === 2 ? 1.12 : effective.priority >= 4 ? 0.85 : 1.0;
+    const pinnedFactor = effective.isPinned ? 1.1 : 1.0;
+    const targetGapBase = Math.max(80, Math.min(100, targetScore));
+    const gapFactor = Math.max(0.3, (targetGapBase - Math.min(targetGapBase, avgMastery)) / 100 + 0.15);
+    const suggestedMinutes =
+      Math.round(Math.max(30, Math.min(150, 45 * urgencyFactor * gapFactor * priorityFactor * pinnedFactor)) / 5) * 5;
 
     return {
       courseId,
       name: String(c.name),
+      school: String(c.school || ''),
+      major: String(c.major || ''),
+      semester: String(c.semester || ''),
+      textbookName: String(c.textbook_name || ''),
+      visibility: String(c.visibility || 'public'),
+      isPinned: effective.isPinned,
+      priority: effective.priority,
+      customExamDate: effective.customExamDate,
+      courseDefaultExamDate: String(c.exam_date || ''),
       profileKey,
       examDate,
       daysLeft,
       targetScore,
-      examScopeSummary: String(c.exam_scope_summary || ''),
+      examScopeSummary: effective.examScopeSummary,
       blueprintTotalScore: bp.sections.reduce((s, x) => s + x.count * x.scorePerQuestion, 0),
       totalKps,
       syllabusCoverageRate,
@@ -227,11 +236,31 @@ export function getCommandCenterForUser(user: AuthUser) {
       : null;
 
   const globalStats = computeGlobalPersonalStats(userId);
-  const todayAiRow = db
+  const todayAiRows = db
     .prepare(
-      "SELECT COALESCE(SUM(total_tokens), 0) AS tokens, COALESCE(SUM(estimated_cost), 0) AS cost FROM ai_usage_logs WHERE user_id = ? AND shanghai_date = ? AND usage_source = 'provider_usage'"
+      `SELECT LOWER(COALESCE(NULLIF(provider, ''), 'deepseek')) AS prov,
+              UPPER(COALESCE(NULLIF(currency, ''), 'CNY')) AS cur,
+              SUM(CASE WHEN usage_source = 'unknown' THEN 1 ELSE 0 END) AS unknown_calls,
+              COALESCE(SUM(CASE WHEN usage_source = 'provider_usage' THEN total_tokens ELSE 0 END), 0) AS tokens,
+              COALESCE(SUM(CASE WHEN usage_source = 'provider_usage' AND estimated_cost IS NOT NULL THEN estimated_cost ELSE 0 END), 0) AS cost
+       FROM ai_usage_logs
+       WHERE user_id = ? AND shanghai_date = ?
+       GROUP BY LOWER(COALESCE(NULLIF(provider, ''), 'deepseek')), UPPER(COALESCE(NULLIF(currency, ''), 'CNY'))`
     )
-    .get(userId, todayStr) as { tokens: number; cost: number };
+    .all(userId, todayStr) as Array<{ prov: string; cur: string; unknown_calls: number; tokens: number; cost: number }>;
+
+  let todayTokensTotal = 0;
+  let todayUnknownCalls = 0;
+  const todayCostByCurrency: Record<string, number> = {};
+  for (const r of todayAiRows) {
+    todayTokensTotal += Number(r.tokens || 0);
+    todayUnknownCalls += Number(r.unknown_calls || 0);
+    const cur = String(r.cur || 'CNY').toUpperCase();
+    const costVal = Number(r.cost || 0);
+    if (costVal > 0 || !(cur in todayCostByCurrency)) {
+      todayCostByCurrency[cur] = (todayCostByCurrency[cur] || 0) + costVal;
+    }
+  }
 
   const last7Dates = Array.from({ length: 7 }, (_, i) => shiftShanghaiDate(i - 6));
   const sessionByDate = new Map<string, { minutes: number; qs: number }>();
@@ -325,8 +354,11 @@ export function getCommandCenterForUser(user: AuthUser) {
       streakDays: globalStats.streakDays,
       todayPlanCompletionRate: planTotal > 0 ? Math.round((planCompleted / planTotal) * 100) : 0,
       totalMinutes: globalStats.totalMinutes,
-      todayTokens: Number(todayAiRow?.tokens || 0),
-      todayCost: Number(todayAiRow?.cost || 0),
+      todayTokens: todayTokensTotal,
+      // Strict per-currency map (NEVER sums CNY + USD together!)
+      todayCost: Number(todayCostByCurrency.CNY || 0),
+      todayCostByCurrency,
+      todayUnknownCalls,
     },
     lastActivity,
     courses: courseSummaries,

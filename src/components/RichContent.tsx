@@ -24,6 +24,14 @@ function loadMermaid() {
   return mermaidPromise;
 }
 
+function sanitizeMermaidSvg(rawSvg: string): string {
+  return rawSvg
+    .replace(/style="max-width:[^"]*"/i, '')
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(/(href|xlink:href)\s*=\s*["']\s*javascript:[^"']*["']/gi, '');
+}
+
 const MermaidBlock: React.FC<{ code: string }> = ({ code }) => {
   const uniqueId = useId().replace(/:/g, '');
   const [svg, setSvg] = useState<string>('');
@@ -48,8 +56,7 @@ const MermaidBlock: React.FC<{ code: string }> = ({ code }) => {
       .then((m) => m.render(`mmd-${uniqueId}`, code))
       .then((res) => {
         if (!cancelled) {
-          const cleanedSvg = res.svg.replace(/style="max-width:[^"]*"/i, '');
-          setSvg(cleanedSvg);
+          setSvg(sanitizeMermaidSvg(res.svg));
           setError('');
         }
       })

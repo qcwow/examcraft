@@ -12,6 +12,7 @@ import { retrieveTopChunks, splitTextIntoChunks, truncateText, type TextChunk } 
 import { detectCourseProfile } from '../services/courseProfiles.ts';
 import { AiQuotaExceededError, type RecordedUsageSummary } from '../services/aiMetering.ts';
 import { assertQuestionVisible, requireAuthUser } from '../services/permissions.ts';
+import { assertCourseAccess } from '../services/coursePermissions.ts';
 import { getShanghaiDate } from '../services/time.ts';
 
 const router = Router();
@@ -72,6 +73,16 @@ function getQuickPromptsForQuestion(qType: string, profileKey: string, answerRev
       { label: '如何快速记忆？', prompt: '请帮我设计一个好记的口诀或逻辑主线，方便考前快速背下来。', category: '背诵' },
       { label: '考试应该怎么写？', prompt: '请示范在考场上如何分点组织答案（总起 + 结合材料分点 + 总结），拿满采分点。', category: '背诵' },
       { label: '哪些是必拿分点？', prompt: '请按重要程度标出这道题的必拿分采分点，以及容易漏写丢分的地方。', category: '背诵' }
+    );
+  }
+
+  if (qType === 'proof' || profileKey === 'optimization') {
+    specialized.push(
+      { label: '证明突破口怎么想？', prompt: '请告诉我这道证明/推导题最核心的切入点与思路链条（为什么第一步要这样构造？）。', category: '证明/优化' },
+      { label: '哪些前提条件不可或缺？', prompt: '请逐一拆解本题用到的前提假设（如凸性、L-光滑性、对称正定、独立同分布等），并说明去掉某个假设会有什么反例？', category: '证明/优化' },
+      { label: '每一步放缩/配方展开', prompt: '请把本题中的每一处不等式放缩、内积展开、配方或链式法则逐行展开，不能跳步。', category: '证明/优化' },
+      { label: '结合几何直觉理解', prompt: '请结合几何图像/等高线/切平面/投影直觉，帮我直观理解为什么这个结论或算法更新式成立。', category: '证明/优化' },
+      { label: '有没有反例或易错坑？', prompt: '请指出这类优化/证明题在考场上最容易忽略的边界情况（如步长边界、不可微点、非正定 Hessian、s=0）与经典反例。', category: '证明/优化' }
     );
   }
 
@@ -322,6 +333,7 @@ router.get('/question/:questionId/state', (req, res) => {
   const requestedConvId = typeof req.query.conversationId === 'string' ? req.query.conversationId : '';
 
   const qRow = assertQuestionVisible(questionId, user);
+  assertCourseAccess(user, String(qRow.course_id));
   const questionRow = {
     id: String(qRow.id),
     course_id: String(qRow.course_id),
@@ -386,6 +398,7 @@ router.post('/question/:questionId/conversations', (req, res) => {
   const { title = '新对话', mode = 'detailed' } = (req.body || {}) as { title?: string; mode?: TutorMode };
 
   const qRow = assertQuestionVisible(questionId, user);
+  assertCourseAccess(user, String(qRow.course_id));
   const q = { id: String(qRow.id), course_id: String(qRow.course_id) };
 
   const id = uid();
@@ -475,6 +488,7 @@ router.post('/question/:questionId/ask', async (req, res) => {
   const user = requireAuthUser(req);
   const questionRow = assertQuestionVisible(questionId, user);
   const courseId = String(questionRow.course_id);
+  assertCourseAccess(user, courseId);
   const courseRow = db.prepare('SELECT * FROM courses WHERE id = ?').get(courseId) as Record<string, unknown> | undefined;
   if (!courseRow) {
     res.status(404).json({ error: '课程不存在' });

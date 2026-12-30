@@ -20,5 +20,24 @@ export function verifyPassword(password: string, storedHash: string): boolean {
 }
 
 export function getInitialAdminPassword(): string {
-  return (process.env.ADMIN_PASSWORD || process.env.ACCESS_PASSWORD || 'admin123456').trim();
+  const explicitAdminPwd = (process.env.ADMIN_PASSWORD || '').trim();
+  if (explicitAdminPwd) {
+    if (process.env.NODE_ENV === 'production' && explicitAdminPwd.length < 10) {
+      console.warn('[Security] WARNING: ADMIN_PASSWORD in production is shorter than 10 characters.');
+    }
+    return explicitAdminPwd;
+  }
+  const legacyAccessPwd = (process.env.ACCESS_PASSWORD || '').trim();
+  if (legacyAccessPwd) {
+    if (process.env.NODE_ENV === 'production') {
+      console.warn('[Security] WARNING: Using ACCESS_PASSWORD for initial admin bootstrap. Configure a dedicated ADMIN_PASSWORD.');
+    }
+    return legacyAccessPwd;
+  }
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error(
+      '[Security] Refuse to initialize admin account in production without ADMIN_PASSWORD (or ACCESS_PASSWORD). Set a strong ADMIN_PASSWORD env var.'
+    );
+  }
+  return 'admin123456';
 }

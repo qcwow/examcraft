@@ -2,9 +2,17 @@ import type { AuthUser } from '../../../shared/contracts/index.ts';
 import { getAISettings, nowIso, uid } from '../../db.ts';
 import { computeStemHash } from '../../services/bankHealth.ts';
 import { buildCourseContext } from '../../services/courseContext.ts';
+import { assertCourseAccess, canManageCourse } from '../../services/coursePermissions.ts';
 import { autoLinkQuestion } from '../../services/kpMatcher.ts';
 import { chatCompletion, chatJSON, makeAiCacheKey, QUESTION_TYPE_LABELS, STEM_SYSTEM_PROMPT } from '../../services/llm.ts';
 import { assertQuestionManageable, assertQuestionVisible, HttpError } from '../../services/permissions.ts';
+import {
+  listQuestionFeedbacksForAdmin,
+  resolveQuestionFeedbackByAdmin,
+  runAiQuestionQualityGate,
+  submitQuestionFeedbackForUser,
+  updateQuestionQualityStatusByAdmin,
+} from '../../services/questionQuality.ts';
 import { buildScopePromptInstruction } from '../../services/scopeEngine.ts';
 import { normalizeObjectiveAnswer } from './grading.service.ts';
 import {
@@ -13,15 +21,71 @@ import {
   findQuestionRowById,
   insertQuestionRecord,
   listVisibleQuestions,
+  queryQuestionBankForUser,
+  reviewQuestionShareRequest,
   serializeQuestion,
+  submitQuestionShareRequest,
   updateCrossCheckStatus,
   updateHumanVerification,
   updateQuestionFields,
 } from './question.repository.ts';
-import type { GenerateQuestionsInput, QuestionListFilter, SerializedQuestion, SubQuestionDef } from './question.types.ts';
+import type { GenerateQuestionsInput, QuestionBankFilter, QuestionListFilter, SerializedQuestion, SubQuestionDef } from './question.types.ts';
 
-export function listQuestionsForUser(filter: QuestionListFilter): SerializedQuestion[] {
+export function listQuestionsForUser(filter: QuestionListFilter, user?: AuthUser): SerializedQuestion[] {
+  if (user) {
+    assertCourseAccess(user, filter.courseId);
+  }
   return listVisibleQuestions(filter);
+}
+
+export function getQuestionBankForUser(user: AuthUser, filter: QuestionBankFilter) {
+  return queryQuestionBankForUser(user, filter);
+}
+
+export function requestShareQuestionForUser(user: AuthUser, questionId: string) {
+  return submitQuestionShareRequest(user, questionId);
+}
+
+export function reviewShareQuestionByAdmin(
+  admin: AuthUser,
+  questionId: string,
+  decision: 'approve' | 'reject',
+  note?: string
+) {
+  return reviewQuestionShareRequest(admin, questionId, decision, note);
+}
+
+export function reportQuestionFeedback(
+  user: AuthUser,
+  questionId: string,
+  payload: { issueType?: string; description: string; suggestedAnswer?: string }
+) {
+  return submitQuestionFeedbackForUser(user, questionId, payload);
+}
+
+export function getAdminQuestionFeedbacks(admin: AuthUser, filter?: { status?: string; courseId?: string }) {
+  return listQuestionFeedbacksForAdmin(admin, filter);
+}
+
+export function resolveAdminQuestionFeedback(
+  admin: AuthUser,
+  feedbackId: string,
+  payload: { action: 'correct' | 'verify' | 'disable' | 'dismiss'; answer?: string; explanation?: string; adminNote?: string }
+) {
+  return resolveQuestionFeedbackByAdmin(admin, feedbackId, payload);
+}
+
+export function setAdminQuestionQualityStatus(
+  admin: AuthUser,
+  questionId: string,
+  payload: {
+    qualityStatus: 'unverified' | 'ai_reviewed' | 'human_verified' | 'disputed' | 'corrected' | 'disabled';
+    answer?: string;
+    explanation?: string;
+    verifyNote?: string;
+  }
+) {
+  return updateQuestionQualityStatusByAdmin(admin, questionId, payload);
 }
 
 export async function generateTargetedQuestions(
@@ -40,9 +104,11 @@ export async function generateTargetedQuestions(
     signal,
   } = input;
 
+  assertCourseAccess(user, courseId);
   const safeCount = Math.max(1, Math.min(12, Number(count) || 5));
   const typeLabel = QUESTION_TYPE_LABELS[type] || '单选题';
   const ctx = buildCourseContext(courseId, {
+    user,
     chapterIds: Array.isArray(chapterIds) ? chapterIds : [],
     query: [customTopic, typeLabel, focusKeyPointsOnly ? '重点 必考' : ''].filter(Boolean).join(' '),
     maxTextbookChars: 9000,
@@ -66,7 +132,9 @@ export async function generateTargetedQuestions(
                   ? 'options 为 []，stem 包含完整规范的 C++ 代码（无未定义行为、符合 C++11/17 标准，含头文件与 main 函数）并要求写出运行输出结果，answer 写精确输出，explanation 必须含逐行变量/容器状态追踪。'
                   : type === 'code_fill'
                     ? 'options 为 []，stem 包含完整 C++ 代码框架并用 /* ___(1)___ */ 标出 2~4 处填空位，answer 给出每空标准答案，explanation 讲清原理。'
-                    : 'options 为 []，answer 给出完整严谨的标准解答（推导过程/代码/分点论述），rubric 给出 3~5 条清晰的采分点。';
+                    : type === 'proof'
+                      ? 'options 为 []，stem 给出清晰严密的数学/理论证明命题（明确所有假设条件），answer 给出不跳步的完整严谨证明过程（使用标准 LaTeX 公式），rubric 给出 3~5 条按步骤分配的采分点，commonMistake 指出证明中常见逻辑漏洞或边界遗漏。'
+                      : 'options 为 []，answer 给出完整严谨的标准解答（推导过程/代码/分点论述），rubric 给出 3~5 条清晰的采分点。';
 
   const generated = await chatJSON<{
     questions: Array<{
@@ -144,7 +212,38 @@ ${ctx.textbookExcerpt}
     throw abortErr;
   }
 
-  const ownerUserId = user.role === 'admin' ? null : user.id;
+  // Unified AI question ownership policy (applies identically to students AND admins):
+  // - General AI generation defaults to course shared AI candidate bank ('course_shared').
+  // - Personalized generation (weakness / private_material / mistake) defaults to 'private'.
+  // - Users can explicitly choose 'course_shared' or 'private' before generating!
+  const isPersonalCustom =
+    input.customBasis === 'weakness' || input.customBasis === 'private_material' || input.customBasis === 'mistake';
+  const effectivePolicy: 'course_shared' | 'private' =
+    input.sharePolicy === 'private' || input.visibilityTarget === 'private'
+      ? 'private'
+      : input.sharePolicy === 'course_shared' || input.visibilityTarget === 'public'
+        ? 'course_shared'
+        : isPersonalCustom
+          ? 'private'
+          : 'course_shared';
+
+  let visibility: 'public' | 'private' | 'pending_review';
+  let ownerUserId: string | null;
+  if (user.role === 'admin' && input.visibilityTarget === 'pending_review') {
+    visibility = 'pending_review';
+    ownerUserId = user.id;
+  } else if (effectivePolicy === 'private') {
+    visibility = 'private';
+    ownerUserId = user.id;
+  } else {
+    visibility = 'public';
+    ownerUserId = null;
+  }
+
+  const generationScope: 'course_shared' | 'private_custom' =
+    effectivePolicy === 'private' ? 'private_custom' : 'course_shared';
+  const isSharedCandidate = visibility === 'public' && ownerUserId === null;
+  const generationModel = getAISettings().modelName || 'deepseek-chat';
   const targetChapterId = Array.isArray(chapterIds) && chapterIds.length === 1 ? chapterIds[0] : null;
   const now = nowIso();
   const saved: SerializedQuestion[] = [];
@@ -152,19 +251,39 @@ ${ctx.textbookExcerpt}
 
   for (const q of generated.questions || []) {
     if (!q.stem || !q.answer) continue;
+    const opts = Array.isArray(q.options) ? q.options : type === 'true_false' ? ['正确', '错误'] : [];
+
+    // Run deterministic quality & dedupe gate BEFORE inserting
+    const gate = runAiQuestionQualityGate({
+      courseId,
+      chapterId: targetChapterId,
+      type,
+      stem: q.stem,
+      options: opts,
+      answer: String(q.answer),
+      userId: user.id,
+      targetShared: isSharedCandidate,
+    });
+    if (gate.action === 'reject') continue;
+    if (gate.action === 'reuse_existing' && gate.existingQuestionId) {
+      const existingRow = findQuestionRowById(gate.existingQuestionId);
+      if (existingRow) saved.push(serializeQuestion(existingRow));
+      continue;
+    }
+
     const id = uid();
     const diff = q.difficulty === 'easy' || q.difficulty === 'hard' ? q.difficulty : 'medium';
-    const opts = Array.isArray(q.options) ? q.options : type === 'true_false' ? ['正确', '错误'] : [];
     const rubric = Array.isArray(q.rubric) ? q.rubric : [];
     const kps = Array.isArray(q.knowledgePoints) ? q.knowledgePoints : [];
     const tags = ['AI生成', typeLabel, ...(customTopic ? [customTopic] : [])];
+    const verifyNote = gate.similarityNote || (isSharedCandidate ? 'AI共享候选题目，待核验' : 'AI生成题目，待人工核验');
 
     insertQuestionRecord({
       id,
       courseId,
       chapterId: targetChapterId,
       source: 'generated',
-      type,
+      type: gate.normalizedType,
       difficulty: diff,
       stem: q.stem,
       options: opts,
@@ -174,9 +293,12 @@ ${ctx.textbookExcerpt}
       knowledgePoints: kps,
       tags,
       verifiedStatus: 'unverified',
-      verifyNote: 'AI生成题目，待人工核验',
-      scopeStatus: 'in_scope',
+      qualityStatus: 'unverified',
+      verifyNote,
+      scopeStatus: gate.scopeStatus,
       isAiGenerated: true,
+      isSharedCandidate,
+      generationScope,
       sourceBasis: q.sourceBasis || 'AI依据课程资料命题',
       commonMistake: q.commonMistake || '',
       subQuestions: Array.isArray(q.subQuestions) ? q.subQuestions : [],
@@ -187,8 +309,13 @@ ${ctx.textbookExcerpt}
       keywords: Array.isArray(q.keywords) ? q.keywords : [],
       memoryTip: q.memoryTip || '',
       textbookRef: q.sourceBasis || '',
-      stemHash: computeStemHash(q.stem),
+      stemHash: gate.stemHash,
+      normalizedFingerprint: gate.fingerprint,
       ownerUserId,
+      creatorUserId: user.id,
+      visibility,
+      generationModel,
+      shareStatus: visibility === 'pending_review' ? 'pending_review' : 'none',
       createdAt: now,
     });
 
@@ -232,8 +359,10 @@ export async function generateVariantQuestion(
     throw abortErr;
   }
 
-  const ownerUserId = user.role === 'admin' ? null : user.id;
+  const ownerUserId = user.id; // Variant questions default to personal bank; user can submit to share
+  const generationModel = getAISettings().modelName || 'deepseek-chat';
   const orig = serializeQuestion(row);
+  assertCourseAccess(user, orig.courseId);
   const courseName = findCourseNameById(orig.courseId);
 
   const variant = await chatJSON<{
@@ -278,6 +407,17 @@ ${orig.options.join('\n') || '无'}
   );
 
   const id = uid();
+  const variantOpts = Array.isArray(variant.options) ? variant.options : orig.type === 'true_false' ? ['正确', '错误'] : [];
+  const variantGate = runAiQuestionQualityGate({
+    courseId: orig.courseId,
+    chapterId: orig.chapterId,
+    type: orig.type,
+    stem: variant.stem,
+    options: variantOpts,
+    answer: String(variant.answer),
+    userId: user.id,
+    targetShared: false,
+  });
   insertQuestionRecord({
     id,
     courseId: orig.courseId,
@@ -286,21 +426,29 @@ ${orig.options.join('\n') || '无'}
     type: orig.type,
     difficulty: orig.difficulty,
     stem: variant.stem,
-    options: Array.isArray(variant.options) ? variant.options : orig.type === 'true_false' ? ['正确', '错误'] : [],
+    options: variantOpts,
     answer: String(variant.answer),
     rubric: Array.isArray(variant.rubric) ? variant.rubric : [],
     explanation: variant.explanation || '',
     knowledgePoints: Array.isArray(variant.knowledgePoints) ? variant.knowledgePoints : orig.knowledgePoints,
     tags: ['AI变式题', '错题变式巩固'],
     verifiedStatus: 'unverified',
+    qualityStatus: 'unverified',
     verifyNote: 'AI变式题，待人工核验',
     scopeStatus: orig.scopeStatus || 'in_scope',
     isAiGenerated: true,
+    isSharedCandidate: false,
+    generationScope: 'private_custom',
     sourceBasis: '基于原题变式生成',
     commonMistake: variant.commonMistake || orig.commonMistake || '',
     specialtyTag: orig.specialtyTag || '',
-    stemHash: computeStemHash(variant.stem),
+    stemHash: variantGate.stemHash,
+    normalizedFingerprint: variantGate.fingerprint,
     ownerUserId,
+    creatorUserId: user.id,
+    visibility: 'private',
+    generationModel,
+    originQuestionId: orig.id,
     createdAt: nowIso(),
   });
 
@@ -485,6 +633,7 @@ export async function lookupExternalTiku(user: AuthUser, questionId: string) {
     material_analysis: 4,
     code_reading: 4,
     code_fill: 2,
+    proof: 4,
   };
 
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };

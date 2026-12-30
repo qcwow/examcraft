@@ -31,6 +31,38 @@ export interface ExamListItem {
   started_at: string;
   submitted_at: string | null;
   question_count: number;
+  template_id?: string | null;
+  reused_question_count?: number;
+  generated_question_count?: number;
+  generation_tokens?: number;
+  generation_cost?: number | null;
+  generation_currency?: string;
+}
+
+export interface ExamTemplateItemSummary {
+  id: string;
+  courseId: string;
+  title: string;
+  description: string;
+  questionCount: number;
+  durationMinutes: number;
+  totalScore: number;
+  difficultyLabel: string;
+  scopeCoverage: {
+    inScopeCount: number;
+    verifiedCount: number;
+    kpCount: number;
+    sectionSummary: Array<{ type: string; label: string; count: number; scorePerQuestion: number }>;
+  };
+  sourceMode: string;
+  verifiedStatus: 'unverified' | 'ai_reviewed' | 'human_verified' | 'disputed' | 'disabled';
+  creatorUserId: string;
+  creatorName: string;
+  usageCount: number;
+  myAttemptCount: number;
+  myBestScore: number | null;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface ExamItemDetail {
@@ -64,6 +96,12 @@ export interface ExamDetail {
   totalScore: number;
   earnedScore: number | null;
   status: ExamStatus;
+  templateId?: string | null;
+  reusedQuestionCount?: number;
+  generatedQuestionCount?: number;
+  generationTokens?: number;
+  generationCost?: number | null;
+  generationCurrency?: string;
   timingMode?: ExamTimingMode;
   pausedSeconds?: number;
   pausedAt?: string | null;

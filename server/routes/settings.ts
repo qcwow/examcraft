@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { getAISettings, setSetting, withDbRetry } from '../db.ts';
-import { requireAdmin } from '../shared/authContext.ts';
+import { requireAdmin, requireAdminStepUp } from '../shared/authContext.ts';
+import { getClientIp, getClientUserAgent, logSecurityAudit } from '../services/securityAudit.ts';
 import {
   getAdapterForType,
   getAiRoutingConfig,
@@ -67,7 +68,7 @@ router.get('/', (req, res) => {
   });
 });
 
-router.put('/', requireAdmin, (req, res) => {
+router.put('/', requireAdmin, requireAdminStepUp, (req, res) => {
   const {
     apiBaseUrl,
     apiKey,
@@ -111,6 +112,19 @@ router.put('/', requireAdmin, (req, res) => {
   });
 
   const next = getAISettings();
+  logSecurityAudit({
+    eventType: 'settings.ai.updated',
+    actorUserId: req.user?.id || null,
+    actorUsername: req.user?.username || '',
+    ipAddress: getClientIp(req),
+    userAgent: getClientUserAgent(req),
+    status: 'success',
+    detail: {
+      scope: 'global_settings',
+      apiKeyUpdated: Boolean(clearApiKey === true || (typeof apiKey === 'string' && apiKey.trim())),
+      modelName: next.modelName,
+    },
+  });
   res.json({
     ok: true,
     settings: {
@@ -136,7 +150,7 @@ router.get('/providers', requireAdmin, (_req, res) => {
   });
 });
 
-router.put('/providers/:providerId', requireAdmin, (req, res, next) => {
+router.put('/providers/:providerId', requireAdmin, requireAdminStepUp, (req, res, next) => {
   try {
     const providerId = String(req.params.providerId);
     const body = (req.body || {}) as Record<string, unknown>;
@@ -155,6 +169,24 @@ router.put('/providers/:providerId', requireAdmin, (req, res, next) => {
       supportsTools: typeof body.supportsTools === 'boolean' ? body.supportsTools : undefined,
       notes: typeof body.notes === 'string' ? body.notes : undefined,
     });
+    logSecurityAudit({
+      eventType: 'settings.ai.updated',
+      actorUserId: req.user?.id || null,
+      actorUsername: req.user?.username || '',
+      ipAddress: getClientIp(req),
+      userAgent: getClientUserAgent(req),
+      status: 'success',
+      detail: {
+        scope: 'provider_config',
+        providerId,
+        enabled: updated.enabled,
+        apiKeyUpdated: Boolean(body.clearApiKey === true || (typeof body.apiKey === 'string' && body.apiKey.trim())),
+        gatewayTokenUpdated: Boolean(
+          body.clearGatewayToken === true || (typeof body.gatewayToken === 'string' && body.gatewayToken.trim())
+        ),
+        defaultModel: updated.defaultModel,
+      },
+    });
     res.json({
       ok: true,
       provider: updated,
@@ -166,8 +198,17 @@ router.put('/providers/:providerId', requireAdmin, (req, res, next) => {
   }
 });
 
-router.put('/routing', requireAdmin, (req, res) => {
+router.put('/routing', requireAdmin, requireAdminStepUp, (req, res) => {
   const routing = updateAiRoutingConfig((req.body || {}) as Record<string, unknown>);
+  logSecurityAudit({
+    eventType: 'settings.ai.updated',
+    actorUserId: req.user?.id || null,
+    actorUsername: req.user?.username || '',
+    ipAddress: getClientIp(req),
+    userAgent: getClientUserAgent(req),
+    status: 'success',
+    detail: { scope: 'routing_config', defaultTextProvider: routing.defaultTextProvider },
+  });
   res.json({ ok: true, routing });
 });
 

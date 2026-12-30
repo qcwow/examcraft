@@ -82,6 +82,7 @@ const RECOMMENDED_TARGETS_BY_PROFILE: Record<string, Record<string, number>> = {
   uml: { single_choice: 100, true_false: 80, short_answer: 40, modeling: 25 },
   stl: { single_choice: 80, code_reading: 50, code_fill: 30, programming: 20 },
   xisixiang: { single_choice: 150, multiple_choice: 60, short_answer: 45, material_analysis: 20 },
+  optimization: { short_answer: 30, calculation: 30, proof: 20 },
 };
 
 export function analyzeBankHealth(courseId: string): BankHealthReport {
@@ -186,6 +187,14 @@ export function analyzeBankHealth(courseId: string): BankHealthReport {
           currentType: type,
           suggestedType: 'code_reading',
           reason: '程序阅读写结果题建议归入「程序阅读写结果」专项',
+          stemPreview: stem.slice(0, 90),
+        });
+      } else if (profileKey === 'optimization' && /(证明[：:，,\s]|试证|求证)/.test(stem)) {
+        misclassifiedQuestions.push({
+          questionId: id,
+          currentType: type,
+          suggestedType: 'proof',
+          reason: '数学证明题建议归入独立「证明题」题型',
           stemPreview: stem.slice(0, 90),
         });
       }

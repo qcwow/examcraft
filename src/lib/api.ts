@@ -1,9 +1,14 @@
 let authEpoch = 0;
 const inFlightControllers = new Set<AbortController>();
 let authExpiredListener: (() => void) | null = null;
+let adminMismatchListener: (() => void) | null = null;
 
 export function setAuthExpiredListener(fn: (() => void) | null): void {
   authExpiredListener = fn;
+}
+
+export function setAdminMismatchListener(fn: (() => void) | null): void {
+  adminMismatchListener = fn;
 }
 
 export function getAuthEpoch(): number {
@@ -87,6 +92,9 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
         if (typeof data.code === 'string') code = data.code;
         if (res.status === 401 && data.authRequired && !url.includes('/api/auth/')) {
           authExpiredListener?.();
+        }
+        if (res.status === 403 && data.code === 'ADMIN_REQUIRED') {
+          adminMismatchListener?.();
         }
       } catch {
         const text = await res.text().catch(() => '');

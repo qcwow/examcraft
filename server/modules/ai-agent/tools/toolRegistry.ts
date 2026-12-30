@@ -1,5 +1,7 @@
 import type { AuthUser, ControlledUiAction } from '../../../../shared/contracts/index.ts';
 import { buildCourseContext } from '../../../services/courseContext.ts';
+import { assertCourseAccess, getEffectiveCourseConfigForUser } from '../../../services/coursePermissions.ts';
+import { computeDaysUntilShanghai } from '../../../services/time.ts';
 import { getMyAiUsageSummaryForTool } from '../../../services/globalTutorStore.ts';
 import { listPersonalMasteryForCourse } from '../../../services/mastery.ts';
 import { buildScopePromptInstruction, listCourseScopeRules } from '../../../services/scopeEngine.ts';
@@ -53,6 +55,7 @@ export const AGENT_TOOLS: readonly AgentToolDefinition[] = [
     },
     execute: (ctx, args) => {
       const courseId = String(args.courseId);
+      assertCourseAccess(ctx.user, courseId);
       const limit = Number(args.limit);
       return {
         courseId,
@@ -77,6 +80,7 @@ export const AGENT_TOOLS: readonly AgentToolDefinition[] = [
     },
     execute: (ctx, args) => {
       const courseId = String(args.courseId);
+      assertCourseAccess(ctx.user, courseId);
       return {
         courseId,
         mistakes: listMistakesForUser(ctx.user.id, courseId, {
@@ -100,17 +104,18 @@ export const AGENT_TOOLS: readonly AgentToolDefinition[] = [
         maxChars: { type: 'integer', minimum: 500, maximum: 8000, default: 3500 },
       },
     },
-    execute: (_ctx, args) => {
+    execute: (ctx, args) => {
       const courseId = String(args.courseId);
+      assertCourseAccess(ctx.user, courseId);
       const query = String(args.query);
       const maxChars = Number(args.maxChars);
-      const ctx = buildCourseContext(courseId, { query, maxTextbookChars: maxChars });
+      const bundle = buildCourseContext(courseId, { user: ctx.user, query, maxTextbookChars: maxChars });
       return {
         courseId,
-        courseName: ctx.courseName,
+        courseName: bundle.courseName,
         query,
-        keyPointsText: ctx.keyPointsText,
-        textbookExcerpt: ctx.textbookExcerpt,
+        keyPointsText: bundle.keyPointsText,
+        textbookExcerpt: bundle.textbookExcerpt,
       };
     },
   },
@@ -124,10 +129,18 @@ export const AGENT_TOOLS: readonly AgentToolDefinition[] = [
       required: ['courseId'],
       properties: { courseId: { type: 'string' } },
     },
-    execute: (_ctx, args) => {
+    execute: (ctx, args) => {
       const courseId = String(args.courseId);
+      const courseRow = assertCourseAccess(ctx.user, courseId);
+      const eff = getEffectiveCourseConfigForUser(ctx.user.id, courseRow);
       return {
         courseId,
+        examDate: eff.examDate,
+        daysLeft: computeDaysUntilShanghai(eff.examDate),
+        targetScore: eff.targetScore,
+        priority: eff.priority,
+        isPinned: eff.isPinned,
+        examScopeSummary: eff.examScopeSummary,
         rules: listCourseScopeRules(courseId),
         scopeSummaryPrompt: buildScopePromptInstruction(courseId),
       };
@@ -144,9 +157,22 @@ export const AGENT_TOOLS: readonly AgentToolDefinition[] = [
     },
     execute: (ctx, args) => {
       const courseId = String(args.courseId || '');
+      let personalCoursePrefs: Record<string, unknown> | null = null;
+      if (courseId) {
+        const courseRow = assertCourseAccess(ctx.user, courseId);
+        const eff = getEffectiveCourseConfigForUser(ctx.user.id, courseRow);
+        personalCoursePrefs = {
+          examDate: eff.examDate,
+          daysLeft: computeDaysUntilShanghai(eff.examDate),
+          targetScore: eff.targetScore,
+          priority: eff.priority,
+          isPinned: eff.isPinned,
+        };
+      }
       return {
         global: computeGlobalPersonalStats(ctx.user.id),
         course: courseId ? computeCoursePersonalStats(ctx.user.id, courseId) : null,
+        personalCoursePrefs,
       };
     },
   },

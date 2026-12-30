@@ -78,4 +78,26 @@ export const drillApi = {
     ),
   generateVariant: (questionId: string) => api.post<Question>(`/api/questions/${questionId}/variant`),
   deleteQuestion: (questionId: string) => api.delete<{ ok: boolean }>(`/api/questions/${questionId}`),
+  queryBank: (params?: Record<string, string>) => {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params || {})) {
+      if (v && v !== 'all') qs.set(k, v);
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return api.get<{
+      questions: Question[];
+      categoryCounts: Record<string, number>;
+      models: string[];
+    }>(`/api/questions/bank${suffix}`);
+  },
+  requestShareQuestion: (questionId: string) =>
+    api.post<{ ok: boolean; shareStatus: string; message: string }>(`/api/questions/${questionId}/share-request`),
+  submitFeedback: (
+    questionId: string,
+    payload: {
+      issueType: 'wrong_answer' | 'typo' | 'out_of_scope' | 'duplicate' | 'unclear' | 'other';
+      description: string;
+      suggestedAnswer?: string;
+    }
+  ) => api.post<{ id: string; status: string }>(`/api/questions/${questionId}/feedback`, payload),
 };

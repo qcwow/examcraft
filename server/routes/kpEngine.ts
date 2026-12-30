@@ -18,17 +18,20 @@ import { analyzeBankHealth, deduplicateCourseQuestions, computeStemHash } from '
 import { createConsistentBackup } from '../migrations.ts';
 import { chatJSON, QUESTION_TYPE_LABELS, STEM_SYSTEM_PROMPT } from '../services/llm.ts';
 import { buildCourseContext } from '../services/courseContext.ts';
-import { getReqUserId, requireAdmin } from '../shared/authContext.ts';
+import { getReqUser, getReqUserId, requireAdmin } from '../shared/authContext.ts';
+import { assertCourseAccess } from '../services/coursePermissions.ts';
+import { getClientIp, getClientUserAgent, logSecurityAudit } from '../services/securityAudit.ts';
 
 const router = Router();
 
 // ===== 1. KNOWLEDGE POINT ASSOCIATION & TAXONOMY ENGINE =====
 
-router.get('/course/:courseId/report', (req, res) => {
+router.get('/course/:courseId/report', (req, res, next) => {
   try {
+    assertCourseAccess(getReqUser(req), req.params.courseId);
     res.json(getCourseMatchReport(req.params.courseId));
   } catch (err) {
-    res.status(500).json({ error: (err as Error).message });
+    next(err);
   }
 });
 
@@ -163,12 +166,14 @@ ${qList}
   }
 });
 
-router.post('/course/:courseId/recompute-mastery', (req, res) => {
+router.post('/course/:courseId/recompute-mastery', (req, res, next) => {
   try {
-    const result = recomputeCourseMastery(req.params.courseId, getReqUserId(req));
+    const user = getReqUser(req);
+    assertCourseAccess(user, req.params.courseId);
+    const result = recomputeCourseMastery(req.params.courseId, user.id);
     res.json({ ok: true, ...result });
   } catch (err) {
-    res.status(500).json({ error: (err as Error).message });
+    next(err);
   }
 });
 
@@ -209,7 +214,9 @@ router.patch('/links', requireAdmin, (req, res) => {
  */
 router.get('/course/:courseId/matrix', (req, res) => {
   const courseId = req.params.courseId;
-  const userId = getReqUserId(req);
+  const user = getReqUser(req);
+  const userId = user.id;
+  assertCourseAccess(user, courseId);
   const rows = db
     .prepare(`
       SELECT kp.id, kp.course_id, kp.chapter_id, kp.kp_code, kp.name, kp.aliases_json, kp.importance,
@@ -288,6 +295,7 @@ router.get('/course/:courseId/matrix', (req, res) => {
 // ===== 2. EXAM SCOPE RULES MANAGEMENT =====
 
 router.get('/course/:courseId/scope-rules', (req, res) => {
+  assertCourseAccess(getReqUser(req), req.params.courseId);
   const rows = db
     .prepare('SELECT * FROM exam_scope_rules WHERE course_id = ? ORDER BY source_priority ASC, target_type ASC, target_label ASC')
     .all(req.params.courseId) as Array<Record<string, unknown>>;
@@ -439,11 +447,12 @@ router.delete('/scope-rules/:id', requireAdmin, (req, res) => {
 
 // ===== 3. QUESTION BANK HEALTH CHECK, DEDUPE, RECLASSIFY & RESUMABLE BATCH GAP-FILL =====
 
-router.get('/course/:courseId/bank-health', (req, res) => {
+router.get('/course/:courseId/bank-health', (req, res, next) => {
   try {
+    assertCourseAccess(getReqUser(req), req.params.courseId);
     res.json(analyzeBankHealth(req.params.courseId));
   } catch (err) {
-    res.status(500).json({ error: (err as Error).message });
+    next(err);
   }
 });
 
@@ -705,12 +714,21 @@ router.post('/batch-jobs/:jobId/resume', requireAdmin, (req, res) => {
 
 // ===== 4. MANUAL BACKUP TRIGGER =====
 
-router.post('/system/backup', requireAdmin, (_req, res) => {
+router.post('/system/backup', requireAdmin, (req, res) => {
   const backupPath = createConsistentBackup(db, DB_PATH, 'manual');
   if (!backupPath) {
     res.status(500).json({ error: '备份创建失败' });
     return;
   }
+  logSecurityAudit({
+    eventType: 'data.export',
+    actorUserId: req.user?.id || null,
+    actorUsername: req.user?.username || '',
+    ipAddress: getClientIp(req),
+    userAgent: getClientUserAgent(req),
+    status: 'success',
+    detail: { resource: 'sqlite_backup' },
+  });
   res.json({ ok: true, backupPath });
 });
 

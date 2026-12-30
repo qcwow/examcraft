@@ -14,31 +14,154 @@ import {
   generateQuestionDiagram,
   generateTargetedQuestions,
   generateVariantQuestion,
+  getAdminQuestionFeedbacks,
+  getQuestionBankForUser,
   listQuestionsForUser,
   lookupExternalTiku,
+  reportQuestionFeedback,
+  requestShareQuestionForUser,
+  resolveAdminQuestionFeedback,
+  reviewShareQuestionByAdmin,
+  setAdminQuestionQualityStatus,
   updateQuestionByAdmin,
   verifyQuestionByAdmin,
 } from './question.service.ts';
+import type { QuestionBankCategory } from './question.types.ts';
 
 const router = Router();
 
+router.get('/bank', (req, res, next) => {
+  try {
+    const user = requireAuthUser(req);
+    const q = req.query as Record<string, string | undefined>;
+    res.json(
+      getQuestionBankForUser(user, {
+        category: (q.category as QuestionBankCategory) || 'all',
+        courseId: q.courseId,
+        chapterId: q.chapterId,
+        kpId: q.kpId,
+        source: q.source,
+        model: q.model,
+        difficulty: q.difficulty,
+        verifiedStatus: q.verifiedStatus,
+        qualityStatus: q.qualityStatus,
+        dateFrom: q.dateFrom,
+        dateTo: q.dateTo,
+        keyword: q.keyword,
+        limit: q.limit ? Number(q.limit) : undefined,
+      })
+    );
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/:id/share-request', (req, res, next) => {
+  try {
+    const user = requireAuthUser(req);
+    res.json(requestShareQuestionForUser(user, req.params.id));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/:id/share-review', requireAdmin, (req, res, next) => {
+  try {
+    const admin = requireAuthUser(req);
+    const { decision, note = '' } = (req.body || {}) as { decision?: 'approve' | 'reject'; note?: string };
+    if (decision !== 'approve' && decision !== 'reject') {
+      res.status(400).json({ error: 'decision 必须为 approve 或 reject' });
+      return;
+    }
+    res.json(reviewShareQuestionByAdmin(admin, req.params.id, decision, note));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/:id/feedback', (req, res, next) => {
+  try {
+    const user = requireAuthUser(req);
+    const { issueType, description = '', suggestedAnswer = '' } = (req.body || {}) as {
+      issueType?: string;
+      description?: string;
+      suggestedAnswer?: string;
+    };
+    res.status(201).json(reportQuestionFeedback(user, req.params.id, { issueType, description, suggestedAnswer }));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/admin/feedbacks', requireAdmin, (req, res, next) => {
+  try {
+    const admin = requireAuthUser(req);
+    const { status, courseId } = req.query as Record<string, string | undefined>;
+    res.json(getAdminQuestionFeedbacks(admin, { status, courseId }));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/admin/feedbacks/:feedbackId/resolve', requireAdmin, (req, res, next) => {
+  try {
+    const admin = requireAuthUser(req);
+    const { action, answer, explanation, adminNote } = (req.body || {}) as {
+      action?: 'correct' | 'verify' | 'disable' | 'dismiss';
+      answer?: string;
+      explanation?: string;
+      adminNote?: string;
+    };
+    if (!action || !['correct', 'verify', 'disable', 'dismiss'].includes(action)) {
+      res.status(400).json({ error: '无效的处理动作 action' });
+      return;
+    }
+    res.json(resolveAdminQuestionFeedback(admin, req.params.feedbackId, { action, answer, explanation, adminNote }));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.patch('/:id/quality-status', requireAdmin, (req, res, next) => {
+  try {
+    const admin = requireAuthUser(req);
+    const { qualityStatus, answer, explanation, verifyNote } = (req.body || {}) as {
+      qualityStatus?: 'unverified' | 'ai_reviewed' | 'human_verified' | 'disputed' | 'corrected' | 'disabled';
+      answer?: string;
+      explanation?: string;
+      verifyNote?: string;
+    };
+    if (!qualityStatus) {
+      res.status(400).json({ error: '请指定 qualityStatus' });
+      return;
+    }
+    res.json(setAdminQuestionQualityStatus(admin, req.params.id, { qualityStatus, answer, explanation, verifyNote }));
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.get('/course/:courseId', (req, res, next) => {
   try {
-    const userId = getReqUserId(req);
-    const { type, chapterId, difficulty, kpId, specialtyTag, includeOutOfScope } = req.query as Record<
+    const user = requireAuthUser(req);
+    const { type, chapterId, difficulty, kpId, specialtyTag, includeOutOfScope, includeUnverified } = req.query as Record<
       string,
       string | undefined
     >;
-    const list = listQuestionsForUser({
-      courseId: req.params.courseId,
-      userId,
-      type,
-      chapterId,
-      difficulty,
-      kpId,
-      specialtyTag,
-      includeOutOfScope: includeOutOfScope === '1',
-    });
+    const list = listQuestionsForUser(
+      {
+        courseId: req.params.courseId,
+        userId: user.id,
+        type,
+        chapterId,
+        difficulty,
+        kpId,
+        specialtyTag,
+        includeOutOfScope: includeOutOfScope === '1',
+        includeUnverified: includeUnverified === '0' ? false : true,
+      },
+      user
+    );
     res.json(list);
   } catch (err) {
     next(err);

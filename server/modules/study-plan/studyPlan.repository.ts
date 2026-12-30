@@ -25,19 +25,44 @@ export function upsertUserCourseGoals(userId: string, targetScores: Record<strin
       VALUES (?, ?, ?, ?)
       ON CONFLICT(user_id, course_id) DO UPDATE SET target_score = excluded.target_score, updated_at = excluded.updated_at
     `);
+    const updateShelfGoal = db.prepare(`
+      UPDATE user_courses SET target_score = ?, updated_at = ? WHERE user_id = ? AND course_id = ?
+    `);
     for (const [cId, sc] of Object.entries(targetScores)) {
       if (typeof sc === 'number' && sc >= 60 && sc <= 100) {
-        upsertGoal.run(userId, cId, Math.round(sc), now);
+        const rounded = Math.round(sc);
+        upsertGoal.run(userId, cId, rounded, now);
+        updateShelfGoal.run(rounded, now, userId, cId);
       }
     }
   });
 }
 
-export function listAllCourseRows(): Array<Record<string, unknown>> {
-  return db.prepare('SELECT * FROM courses').all() as Array<Record<string, unknown>>;
+export function listActiveShelfCourseRowsForUser(userId: string): Array<Record<string, unknown>> {
+  return db
+    .prepare(`
+      SELECT c.*,
+             COALESCE(NULLIF(uc.custom_exam_date, ''), c.exam_date) AS effective_exam_date,
+             COALESCE(uc.target_score, c.target_score) AS effective_target_score,
+             COALESCE(uc.priority, 3) AS shelf_priority,
+             COALESCE(uc.is_pinned, 0) AS is_pinned
+      FROM user_courses uc
+      JOIN courses c ON uc.course_id = c.id
+      WHERE uc.user_id = ? AND uc.shelf_status = 'active'
+      ORDER BY uc.is_pinned DESC, uc.sort_order ASC,
+               CASE WHEN COALESCE(NULLIF(uc.custom_exam_date, ''), c.exam_date) = '' THEN 1 ELSE 0 END,
+               COALESCE(NULLIF(uc.custom_exam_date, ''), c.exam_date) ASC
+    `)
+    .all(userId) as Array<Record<string, unknown>>;
 }
 
 export function findUserCourseTargetScore(userId: string, courseId: string): number | null {
+  const shelf = db
+    .prepare('SELECT target_score FROM user_courses WHERE user_id = ? AND course_id = ?')
+    .get(userId, courseId) as { target_score: number | null } | undefined;
+  if (shelf && shelf.target_score !== null && shelf.target_score !== undefined) {
+    return Number(shelf.target_score);
+  }
   const row = db
     .prepare('SELECT target_score FROM user_course_goals WHERE user_id = ? AND course_id = ?')
     .get(userId, courseId) as { target_score: number } | undefined;

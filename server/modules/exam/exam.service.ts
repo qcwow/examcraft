@@ -1,6 +1,7 @@
 import type { AuthUser, ExamGradingJobStatus } from '../../../shared/contracts/index.ts';
 import {
   DEFAULT_BLUEPRINT,
+  getAISettings,
   nowIso,
   runInTransaction,
   safeJsonParse,
@@ -11,6 +12,8 @@ import {
 import { runWithAiContext } from '../../infrastructure/ai/metering.ts';
 import { computeStemHash } from '../../services/bankHealth.ts';
 import { buildCourseContext } from '../../services/courseContext.ts';
+import { assertCourseAccess, assertCourseManage, getCourseRowById, getEffectiveCourseConfigForUser, getEffectiveExamDateForUser } from '../../services/coursePermissions.ts';
+import { runAiQuestionQualityGate } from '../../services/questionQuality.ts';
 import {
   applyManualGrade,
   makePendingOutcome,
@@ -22,11 +25,18 @@ import { chatCompletion, chatJSON, QUESTION_TYPE_LABELS, STEM_SYSTEM_PROMPT } fr
 import { deleteUserExamAndSync, recordQuestionAttempt } from '../../services/mastery.ts';
 import { assertExamOwned, HttpError } from '../../services/permissions.ts';
 import { buildScopePromptInstruction, isQuestionAllowedInExamSlot } from '../../services/scopeEngine.ts';
-import { getShanghaiDate } from '../../services/time.ts';
-import { gradeSingleAnswer, serializeQuestion, type SerializedQuestion } from '../question/index.ts';
+import { computeDaysUntilShanghai, getShanghaiDate } from '../../services/time.ts';
+import {
+  gradeSingleAnswer,
+  requestShareQuestionForUser,
+  reviewShareQuestionByAdmin,
+  serializeQuestion,
+  type SerializedQuestion,
+} from '../question/index.ts';
 import {
   claimExamGradingRecoveryTransaction,
   countPendingExamItems,
+  findApprovedPublicCopyForPrivateQuestion,
   findConfirmedCourseKpLinks,
   findCourseName,
   findExamExportItems,
@@ -34,15 +44,23 @@ import {
   findExamItemsForGrading,
   findExamItemsWithQuestions,
   findExamRowById,
+  findExamTemplateById,
   findInterruptedSubmittedExams,
+  findShareablePublicQuestionsByType,
   findUserPracticedQuestionIds,
   findVisibleCourseQuestionsByType,
   findVisibleCourseQuestionsForPreflight,
+  incrementExamTemplateUsage,
+  insertExamTemplateRow,
   insertExamWithItems,
   insertGeneratedMockQuestion,
+  isQuestionPublicShareable,
   listCourseExamRows,
+  listExamTemplateRows,
   lockExamSubmittedTransaction,
   persistExamDraftTransaction,
+  sumMockGenerationUsageSince,
+  updateExamTemplateStatusRow,
   recordExamGradingFailure,
   touchExamGradingHeartbeat,
   updateExamFinalSummary,
@@ -160,6 +178,12 @@ export function getExamDetailForUser(userId: string, examId: string) {
     totalScore: exam.total_score,
     earnedScore: exam.earned_score,
     status: exam.status,
+    templateId: exam.template_id ? String(exam.template_id) : null,
+    reusedQuestionCount: Number(exam.reused_question_count || 0),
+    generatedQuestionCount: Number(exam.generated_question_count || 0),
+    generationTokens: Number(exam.generation_tokens || 0),
+    generationCost: exam.generation_cost !== null && exam.generation_cost !== undefined ? Number(exam.generation_cost) : null,
+    generationCurrency: String(exam.generation_currency || 'CNY'),
     aiSummaryMarkdown: exam.ai_summary_markdown || '',
     startedAt: exam.started_at,
     submittedAt: exam.submitted_at,
@@ -260,7 +284,9 @@ async function generateSectionQuestions(params: {
                 ? `options 为 []，每题满分 ${section.scorePerQuestion} 分，给出完整背景材料并在 subQuestions 中提供 2 个子问（每问 ${section.scorePerQuestion / 2} 分，含 id, prompt, score, answer, rubric, keywords）。`
                 : section.type === 'code_reading'
                   ? `options 为 []，每题满分 ${section.scorePerQuestion} 分，给出规范无 UB 的完整 C++ 程序代码，answer 写精确运行输出，explanation 逐行追踪变量和容器变化。`
-                  : `options 为 []，每题满分 ${section.scorePerQuestion} 分，rubric 必须按总分 ${section.scorePerQuestion} 分拆出明确采分点，answer 写完整标准推导/代码/论述。`;
+                  : section.type === 'proof'
+                    ? `options 为 []，每题满分 ${section.scorePerQuestion} 分，给出严密的数学/理论证明题（明确所有前提条件），rubric 按总分 ${section.scorePerQuestion} 分拆出分步采分点，answer 写出不跳步的完整 LaTeX 严谨证明。`
+                    : `options 为 []，每题满分 ${section.scorePerQuestion} 分，rubric 必须按总分 ${section.scorePerQuestion} 分拆出明确采分点，answer 写完整标准推导/代码/论述。`;
 
   const res = await chatJSON<{
     questions: Array<{
@@ -331,6 +357,7 @@ export interface CreateMockExamInput {
   courseId: string;
   title?: string;
   sourceMode?: 'ai_fresh' | 'hybrid' | 'bank_only';
+  sharePolicy?: 'course_shared' | 'private';
   chapterIds?: string[];
   customBlueprint?: ExamBlueprint;
   preferUnpracticed?: boolean;
@@ -341,11 +368,11 @@ export interface CreateMockExamInput {
 
 export async function createMockExamForUser(user: AuthUser, input: CreateMockExamInput) {
   const userId = user.id;
-  const ownerUserId = user.role === 'admin' ? null : user.id;
   const {
     courseId,
     title,
     sourceMode = 'hybrid',
+    sharePolicy = 'course_shared',
     chapterIds = [],
     customBlueprint,
     preferUnpracticed = true,
@@ -354,7 +381,19 @@ export async function createMockExamForUser(user: AuthUser, input: CreateMockExa
     signal,
   } = input;
 
+  assertCourseAccess(user, courseId);
+  // Default 'course_shared' enters course AI shared candidate pool (for both students & admins) to maximize reuse & save Tokens!
+  const isSharedTarget = sharePolicy !== 'private';
+  const ownerUserId = isSharedTarget ? null : userId;
+  const visibility: 'public' | 'private' = isSharedTarget ? 'public' : 'private';
+  const generationScope: 'course_shared' | 'private_custom' = isSharedTarget ? 'course_shared' : 'private_custom';
+
+  const examId = uid();
+  const genStartedAtIso = nowIso();
+  const generationModel = getAISettings().modelName || 'deepseek-chat';
+
   const ctx = buildCourseContext(courseId, {
+    user,
     chapterIds: Array.isArray(chapterIds) ? chapterIds : [],
     query: '期末 模拟卷 重点 必考 综合 计算',
     maxTextbookChars: 9500,
@@ -394,6 +433,8 @@ export async function createMockExamForUser(user: AuthUser, input: CreateMockExa
   }
 
   const pickedItems: Array<{ questionId: string; maxScore: number }> = [];
+  let reusedQuestionCount = 0;
+  let generatedQuestionCount = 0;
   const usedIds = new Set<string>();
   const usedHashes = new Set<string>();
   const usedStems: string[] = [];
@@ -416,46 +457,64 @@ export async function createMockExamForUser(user: AuthUser, input: CreateMockExa
         );
       });
 
-      while (needed > 0 && eligible.length > 0) {
-        let bestIdx = -1;
-        let bestScore = -1e9;
+      // Default shared assembly (`course_shared`) STRICTLY prioritizes shareable public questions first.
+      // Private questions are never randomly mixed ahead of eligible public questions; they are only used
+      // when `sharePolicy === 'private_only'` or as a last-resort fallback in `bank_only` when public bank is insufficient.
+      const isPublicShareable = (q: (typeof eligible)[number]) =>
+        !q.owner_user_id && String(q.visibility || 'public') === 'public';
 
-        for (let i = 0; i < eligible.length; i++) {
-          const c = eligible[i];
-          const h = computeStemHash(c.stem);
-          if (usedHashes.has(h)) continue;
+      const pools: Array<typeof eligible> =
+        sharePolicy === 'course_shared'
+          ? sourceMode === 'bank_only'
+            ? [eligible.filter(isPublicShareable), eligible.filter((q) => !isPublicShareable(q))]
+            : [eligible.filter(isPublicShareable)]
+          : [eligible];
 
-          let sc = Math.random() * 6;
-          if (c.verified_status === 'human_verified') sc += 30;
-          else if (c.verified_status === 'ai_consistent') sc += 15;
-          if (c.source === 'extracted_past_exam') sc += 25;
-          else if (c.source === 'textbook_bank') sc += 12;
-          if (preferUnpracticed && !practicedSet.has(c.id)) sc += 22;
+      for (const pool of pools) {
+        while (needed > 0 && pool.length > 0) {
+          let bestIdx = -1;
+          let bestScore = -1e9;
 
-          const kps = qKpMap.get(c.id) || [];
-          if (kps.length > 0) {
-            const uncoveredHigh = kps.filter((k) => k.importance === 'high' && (coveredKpCounts.get(k.kpId) || 0) === 0).length;
-            const minUse = Math.min(...kps.map((k) => coveredKpCounts.get(k.kpId) || 0));
-            sc += uncoveredHigh * 18 - minUse * 8;
+          for (let i = 0; i < pool.length; i++) {
+            const c = pool[i];
+            const h = computeStemHash(c.stem);
+            if (usedHashes.has(h)) continue;
+
+            let sc = Math.random() * 5;
+            const qs = c.quality_status || 'unverified';
+            if (qs === 'human_verified' || qs === 'corrected' || c.verified_status === 'human_verified') sc += 36;
+            else if (qs === 'ai_reviewed' || c.verified_status === 'ai_consistent') sc += 20;
+            else if (qs === 'disputed' || c.verified_status === 'ai_conflict') sc -= 40;
+            if (c.source === 'extracted_past_exam') sc += 25;
+            else if (c.source === 'textbook_bank') sc += 12;
+            if (preferUnpracticed && !practicedSet.has(c.id)) sc += 24;
+
+            const kps = qKpMap.get(c.id) || [];
+            if (kps.length > 0) {
+              const uncoveredHigh = kps.filter((k) => k.importance === 'high' && (coveredKpCounts.get(k.kpId) || 0) === 0).length;
+              const minUse = Math.min(...kps.map((k) => coveredKpCounts.get(k.kpId) || 0));
+              sc += uncoveredHigh * 18 - minUse * 8;
+            }
+
+            if (sc > bestScore) {
+              bestScore = sc;
+              bestIdx = i;
+            }
           }
 
-          if (sc > bestScore) {
-            bestScore = sc;
-            bestIdx = i;
+          if (bestIdx === -1) break;
+          const chosen = pool.splice(bestIdx, 1)[0];
+          const h = computeStemHash(chosen.stem);
+          usedIds.add(chosen.id);
+          usedHashes.add(h);
+          pickedItems.push({ questionId: chosen.id, maxScore: sec.scorePerQuestion });
+          reusedQuestionCount += 1;
+          usedStems.push(chosen.stem.slice(0, 60));
+          for (const k of qKpMap.get(chosen.id) || []) {
+            coveredKpCounts.set(k.kpId, (coveredKpCounts.get(k.kpId) || 0) + 1);
           }
+          needed -= 1;
         }
-
-        if (bestIdx === -1) break;
-        const chosen = eligible.splice(bestIdx, 1)[0];
-        const h = computeStemHash(chosen.stem);
-        usedIds.add(chosen.id);
-        usedHashes.add(h);
-        pickedItems.push({ questionId: chosen.id, maxScore: sec.scorePerQuestion });
-        usedStems.push(chosen.stem.slice(0, 60));
-        for (const k of qKpMap.get(chosen.id) || []) {
-          coveredKpCounts.set(k.kpId, (coveredKpCounts.get(k.kpId) || 0) + 1);
-        }
-        needed -= 1;
       }
     }
 
@@ -484,14 +543,30 @@ export async function createMockExamForUser(user: AuthUser, input: CreateMockExa
         : 'not_applicable';
 
       for (const q of generatedList.slice(0, needed)) {
+        const opts = Array.isArray(q.options) ? q.options : sec.type === 'true_false' ? ['正确', '错误'] : [];
+        const gate = runAiQuestionQualityGate({
+          courseId,
+          type: sec.type,
+          stem: q.stem,
+          options: opts,
+          answer: String(q.answer),
+          userId,
+          targetShared: isSharedTarget,
+        });
+        if (gate.action === 'reject') continue;
+        if (gate.action === 'reuse_existing' && gate.existingQuestionId && !usedIds.has(gate.existingQuestionId)) {
+          usedIds.add(gate.existingQuestionId);
+          pickedItems.push({ questionId: gate.existingQuestionId, maxScore: sec.scorePerQuestion });
+          reusedQuestionCount += 1;
+          continue;
+        }
+
         const qId = uid();
         const diff = q.difficulty === 'easy' || q.difficulty === 'hard' ? q.difficulty : 'medium';
-        const opts = Array.isArray(q.options) ? q.options : sec.type === 'true_false' ? ['正确', '错误'] : [];
-        const h = computeStemHash(q.stem);
         insertGeneratedMockQuestion({
           id: qId,
           courseId,
-          type: sec.type,
+          type: gate.normalizedType,
           difficulty: diff,
           stem: q.stem,
           options: opts,
@@ -505,14 +580,25 @@ export async function createMockExamForUser(user: AuthUser, input: CreateMockExa
           subQuestions: Array.isArray(q.subQuestions) ? q.subQuestions : [],
           referenceDiagramCode: q.referenceDiagramCode || '',
           codeVerificationStatus: codeVerStatus,
-          stemHash: h,
+          stemHash: gate.stemHash,
+          normalizedFingerprint: gate.fingerprint,
+          verifyNote: gate.similarityNote || undefined,
+          scopeStatus: gate.scopeStatus,
           ownerUserId,
+          creatorUserId: userId,
+          visibility,
+          generationScope,
+          isSharedCandidate: isSharedTarget,
+          generationModel,
+          originExamId: examId,
           createdAt: now,
         });
         autoLinkQuestion(courseId, qId);
+        usedIds.add(qId);
         pickedItems.push({ questionId: qId, maxScore: sec.scorePerQuestion });
+        generatedQuestionCount += 1;
         usedStems.push(q.stem.slice(0, 60));
-        usedHashes.add(h);
+        usedHashes.add(gate.stemHash);
       }
     }
   }
@@ -530,12 +616,15 @@ export async function createMockExamForUser(user: AuthUser, input: CreateMockExa
     );
   }
 
-  const examId = uid();
   const now = nowIso();
   const safeTimingMode: 'timed' | 'untimed' = timingMode === 'untimed' ? 'untimed' : 'timed';
   const durationMins = bp.durationMinutes || 120;
   const expiresAt = safeTimingMode === 'timed' ? new Date(Date.now() + durationMins * 60_000).toISOString() : null;
   const examTitle = title?.trim() || `《${ctx.courseName}》期末全真模拟卷 (${getShanghaiDate()})`;
+  const usageStats =
+    generatedQuestionCount > 0 || sourceMode !== 'bank_only'
+      ? sumMockGenerationUsageSince(userId, courseId, genStartedAtIso)
+      : { tokens: 0, cost: null, currency: 'CNY' };
 
   insertExamWithItems({
     examId,
@@ -543,16 +632,581 @@ export async function createMockExamForUser(user: AuthUser, input: CreateMockExa
     courseId,
     title: examTitle,
     mode: 'mock_exam',
-    configJson: JSON.stringify({ sourceMode, preferUnpracticed, timingMode: safeTimingMode, blueprint: bp }),
+    configJson: JSON.stringify({ sourceMode, sharePolicy, preferUnpracticed, timingMode: safeTimingMode, blueprint: bp }),
     durationMinutes: durationMins,
     totalScore,
     startedAt: now,
     timingMode: safeTimingMode,
     expiresAt,
+    reusedQuestionCount,
+    generatedQuestionCount,
+    generationTokens: usageStats.tokens,
+    generationCost: usageStats.cost,
+    generationCurrency: usageStats.currency,
     items: pickedItems,
   });
 
-  return { id: examId, title: examTitle, questionCount: pickedItems.length, totalScore, timingMode: safeTimingMode, expiresAt };
+  return {
+    id: examId,
+    title: examTitle,
+    questionCount: pickedItems.length,
+    totalScore,
+    timingMode: safeTimingMode,
+    expiresAt,
+    sourceMode,
+    sharePolicy,
+    reusedQuestionCount,
+    generatedQuestionCount,
+    generationTokens: usageStats.tokens,
+    generationCost: usageStats.cost,
+    generationCurrency: usageStats.currency,
+  };
+}
+
+// ===== SHARED MOCK EXAM PAPER LIBRARY =====
+
+export function listCourseExamTemplatesForUser(user: AuthUser, courseId: string) {
+  assertCourseAccess(user, courseId);
+  const rows = listExamTemplateRows(courseId, user.id);
+  return rows.map((r) => {
+    const items = safeJsonParse<Array<{ questionId: string; maxScore: number }>>(String(r.question_items_json || '[]'), []);
+    const coverage = safeJsonParse<{
+      inScopeCount?: number;
+      verifiedCount?: number;
+      kpCount?: number;
+      sectionSummary?: Array<{ type: string; label: string; count: number; scorePerQuestion: number }>;
+    }>(String(r.scope_coverage_json || '{}'), {});
+    return {
+      id: String(r.id),
+      courseId: String(r.course_id),
+      title: String(r.title),
+      description: String(r.description || ''),
+      questionCount: items.length,
+      durationMinutes: Number(r.duration_minutes || 120),
+      totalScore: Number(r.total_score || 100),
+      difficultyLabel: String(r.difficulty_label || 'medium'),
+      scopeCoverage: {
+        inScopeCount: Number(coverage.inScopeCount ?? items.length),
+        verifiedCount: Number(coverage.verifiedCount ?? 0),
+        kpCount: Number(coverage.kpCount ?? 0),
+        sectionSummary: Array.isArray(coverage.sectionSummary) ? coverage.sectionSummary : [],
+      },
+      sourceMode: String(r.source_mode || 'hybrid'),
+      verifiedStatus: String(r.verified_status || 'unverified'),
+      creatorUserId: String(r.creator_user_id),
+      creatorName: String(r.creator_name || '平台用户'),
+      usageCount: Number(r.usage_count || 0),
+      myAttemptCount: Number(r.my_attempt_count || 0),
+      myBestScore: r.my_best_score !== null && r.my_best_score !== undefined ? Number(r.my_best_score) : null,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
+  });
+}
+
+export interface ExamPublishPrivateItemInfo {
+  examItemId: string;
+  questionId: string;
+  idx: number;
+  type: string;
+  typeLabel: string;
+  stemPreview: string;
+  shareStatus: string;
+  approvedPublicQuestionId: string | null;
+  canReplaceWithPublic: boolean;
+}
+
+export interface ExamPublishPreflight {
+  examId: string;
+  courseId: string;
+  totalQuestionCount: number;
+  publicQuestionCount: number;
+  privateQuestionCount: number;
+  approvedSharedCopyCount: number;
+  pendingReviewCount: number;
+  unauthorizedPrivateCount: number;
+  canPublishDirectly: boolean;
+  canReplaceAllWithPublic: boolean;
+  privateQuestions: ExamPublishPrivateItemInfo[];
+  impactSummary: string;
+}
+
+/**
+ * Inspect every question in an exam before publishing it to the course Shared Paper Library.
+ * Strictly checks public visibility & super-admin share approval — NEVER expands private question visibility automatically.
+ */
+export function getExamPublishPreflightForUser(user: AuthUser, examId: string): ExamPublishPreflight {
+  const exam = assertExamOwned(examId, user.id);
+  const courseId = String(exam.course_id);
+  assertCourseAccess(user, courseId);
+
+  const items = findExamItemsWithQuestions(examId);
+  if (items.length === 0) {
+    throw new HttpError(400, '空试卷无法发布到课程试卷库', 'BAD_REQUEST');
+  }
+
+  const usedQuestionIds = new Set(items.map((it) => String(it.question_id)));
+  const usedStemHashes = new Set(items.map((it) => computeStemHash(String(it.stem || ''))));
+  let publicQuestionCount = 0;
+  let approvedSharedCopyCount = 0;
+  let pendingReviewCount = 0;
+  let unauthorizedPrivateCount = 0;
+
+  const privateItemsRaw: Array<{
+    examItemId: string;
+    questionId: string;
+    idx: number;
+    type: string;
+    typeLabel: string;
+    stemPreview: string;
+    shareStatus: string;
+    approvedPublicQuestionId: string | null;
+  }> = [];
+
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const qId = String(it.question_id);
+    const isPublic = !it.owner_user_id && String(it.visibility || 'public') === 'public';
+    const isDisabled = String(it.quality_status || 'unverified') === 'disabled';
+
+    if (isPublic && !isDisabled) {
+      publicQuestionCount += 1;
+      continue;
+    }
+
+    const shareStatus = String(it.share_status || 'none');
+    const approvedPublicId =
+      shareStatus === 'approved' ? findApprovedPublicCopyForPrivateQuestion(qId, courseId) : null;
+
+    if (approvedPublicId) {
+      approvedSharedCopyCount += 1;
+      usedQuestionIds.add(approvedPublicId);
+    } else {
+      unauthorizedPrivateCount += 1;
+      if (shareStatus === 'pending') pendingReviewCount += 1;
+    }
+
+    const qType = String(it.type || 'single_choice');
+    privateItemsRaw.push({
+      examItemId: String(it.id),
+      questionId: qId,
+      idx: i,
+      type: qType,
+      typeLabel: QUESTION_TYPE_LABELS[qType] || qType,
+      stemPreview: String(it.stem || '').replace(/\s+/g, ' ').slice(0, 80),
+      shareStatus,
+      approvedPublicQuestionId: approvedPublicId,
+    });
+  }
+
+  const replacementPoolsByType = new Map<string, string[]>();
+  const getPool = (qType: string) => {
+    let pool = replacementPoolsByType.get(qType);
+    if (!pool) {
+      pool = findShareablePublicQuestionsByType(courseId, qType)
+        .filter((cand) => !usedQuestionIds.has(cand.id) && !usedStemHashes.has(computeStemHash(cand.stem)))
+        .map((cand) => cand.id);
+      replacementPoolsByType.set(qType, pool);
+    }
+    return pool;
+  };
+
+  let canReplaceAllWithPublic = true;
+  const privateQuestions: ExamPublishPrivateItemInfo[] = privateItemsRaw.map((p) => {
+    if (p.approvedPublicQuestionId) {
+      return { ...p, canReplaceWithPublic: true };
+    }
+    const pool = getPool(p.type);
+    if (pool.length > 0) {
+      pool.shift();
+      return { ...p, canReplaceWithPublic: true };
+    }
+    canReplaceAllWithPublic = false;
+    return { ...p, canReplaceWithPublic: false };
+  });
+
+  const canPublishDirectly = unauthorizedPrivateCount === 0;
+  const impactSummary = canPublishDirectly
+    ? approvedSharedCopyCount > 0
+      ? `本卷共 ${items.length} 题，均具备公开共享资格（其中 ${approvedSharedCopyCount} 道私人题将复用超管已审核通过的干净公共副本），不会泄露个人作答、笔记或对话。`
+      : `本卷共 ${items.length} 题，全部为公共可共享题目，可直接发布为课程共享模拟试卷模板（不含任何个人作答与隐私数据）。`
+    : `本卷包含 ${unauthorizedPrivateCount} 道尚未公开的私人题目${
+        pendingReviewCount > 0 ? `（其中 ${pendingReviewCount} 道正在等待超级管理员审核）` : ''
+      }。为保护私人题库归属，发布试卷模板不会自动公开私人题目；您可以选择「使用同题型公共题替换后发布」或「明确授权并提交超级管理员审核通过后再发布」。`;
+
+  return {
+    examId,
+    courseId,
+    totalQuestionCount: items.length,
+    publicQuestionCount,
+    privateQuestionCount: privateQuestions.length,
+    approvedSharedCopyCount,
+    pendingReviewCount,
+    unauthorizedPrivateCount,
+    canPublishDirectly,
+    canReplaceAllWithPublic,
+    privateQuestions,
+    impactSummary,
+  };
+}
+
+export function publishExamAsTemplateForUser(
+  user: AuthUser,
+  examId: string,
+  payload?: {
+    title?: string;
+    description?: string;
+    difficultyLabel?: string;
+    privateQuestionAction?: 'reject' | 'replace_with_public' | 'submit_for_review';
+    authorizePrivateShare?: unknown;
+  }
+) {
+  const exam = assertExamOwned(examId, user.id);
+  const courseId = String(exam.course_id);
+  assertCourseAccess(user, courseId);
+
+  const items = findExamItemsWithQuestions(examId);
+  if (items.length === 0) {
+    throw new HttpError(400, '空试卷无法发布到课程试卷库', 'BAD_REQUEST');
+  }
+
+  const preflight = getExamPublishPreflightForUser(user, examId);
+  const action = payload?.privateQuestionAction || 'reject';
+  const now = nowIso();
+  const replacedItems: Array<{ idx: number; fromQuestionId: string; toQuestionId: string; type: string }> = [];
+
+  const resolvedPublicByIdx = new Map<
+    number,
+    {
+      questionId: string;
+      type: string;
+      scopeStatus: string;
+      qualityStatus: string;
+      verifiedStatus: string;
+      knowledgePointsJson: string;
+    }
+  >();
+
+  if (!preflight.canPublishDirectly) {
+    if (action === 'reject') {
+      const err = new HttpError(
+        409,
+        `本试卷包含 ${preflight.unauthorizedPrivateCount} 道未授权公开的私人题目，禁止自动进入公共题库。请选择使用同题型公共题替换，或明确授权后提交超级管理员审核。`,
+        'PRIVATE_QUESTIONS_IN_EXAM'
+      );
+      (err as HttpError & { preflight?: ExamPublishPreflight }).preflight = preflight;
+      throw err;
+    }
+
+    if (action === 'replace_with_public') {
+      if (!preflight.canReplaceAllWithPublic) {
+        const err = new HttpError(
+          422,
+          '课程公共题库中缺少足够数量的同题型公共题目来替换全部私人题，请先补充公共题库或选择提交私人题审核。',
+          'INSUFFICIENT_PUBLIC_REPLACEMENTS'
+        );
+        (err as HttpError & { preflight?: ExamPublishPreflight }).preflight = preflight;
+        throw err;
+      }
+
+      const usedIds = new Set(items.map((it) => String(it.question_id)));
+      const usedHashes = new Set(items.map((it) => computeStemHash(String(it.stem || ''))));
+      const poolByType = new Map<string, ReturnType<typeof findShareablePublicQuestionsByType>>();
+
+      for (const p of preflight.privateQuestions) {
+        if (p.approvedPublicQuestionId) {
+          usedIds.add(p.approvedPublicQuestionId);
+          continue;
+        }
+        let pool = poolByType.get(p.type);
+        if (!pool) {
+          pool = findShareablePublicQuestionsByType(courseId, p.type).filter(
+            (c) => !usedIds.has(c.id) && !usedHashes.has(computeStemHash(c.stem))
+          );
+          poolByType.set(p.type, pool);
+        }
+        const replacement = pool.shift();
+        if (!replacement) {
+          const err = new HttpError(
+            422,
+            `题型「${p.typeLabel}」暂无可用的公共替换题，已中止发布。`,
+            'INSUFFICIENT_PUBLIC_REPLACEMENTS'
+          );
+          (err as HttpError & { preflight?: ExamPublishPreflight }).preflight = preflight;
+          throw err;
+        }
+        usedIds.add(replacement.id);
+        usedHashes.add(computeStemHash(replacement.stem));
+        resolvedPublicByIdx.set(p.idx, {
+          questionId: replacement.id,
+          type: replacement.type,
+          scopeStatus: replacement.scope_status,
+          qualityStatus: replacement.quality_status,
+          verifiedStatus: replacement.verified_status,
+          knowledgePointsJson: replacement.knowledge_points_json,
+        });
+        replacedItems.push({
+          idx: p.idx,
+          fromQuestionId: p.questionId,
+          toQuestionId: replacement.id,
+          type: p.type,
+        });
+      }
+    } else if (action === 'submit_for_review') {
+      if (payload?.authorizePrivateShare !== true) {
+        throw new HttpError(
+          400,
+          '提交私人题目进入公共题库审核前，必须明确授权确认（authorizePrivateShare 必须为布尔值 true）。',
+          'AUTHORIZATION_REQUIRED'
+        );
+      }
+
+      const submittedQuestionIds: string[] = [];
+      const alreadyPendingQuestionIds: string[] = [];
+
+      for (const p of preflight.privateQuestions) {
+        if (p.approvedPublicQuestionId) continue;
+        if (p.shareStatus === 'pending') {
+          alreadyPendingQuestionIds.push(p.questionId);
+        } else {
+          requestShareQuestionForUser(user, p.questionId);
+          submittedQuestionIds.push(p.questionId);
+        }
+
+        if (user.role === 'admin') {
+          const approved = reviewShareQuestionByAdmin(user, p.questionId, 'approve', '超级管理员明确授权随共享模拟卷公开');
+          if (approved.publicQuestionId) {
+            const origItem = items[p.idx];
+            resolvedPublicByIdx.set(p.idx, {
+              questionId: approved.publicQuestionId,
+              type: String(origItem.type || 'single_choice'),
+              scopeStatus: String(origItem.scope_status || 'in_scope'),
+              qualityStatus: String(origItem.quality_status || 'unverified'),
+              verifiedStatus: String(origItem.verified_status || 'unverified'),
+              knowledgePointsJson: String(origItem.knowledge_points_json || '[]'),
+            });
+          }
+        }
+      }
+
+      if (user.role !== 'admin') {
+        const pendingCount = submittedQuestionIds.length + alreadyPendingQuestionIds.length;
+        return {
+          ok: true,
+          published: false,
+          awaitingAdminReview: true,
+          templateId: null,
+          questionCount: items.length,
+          totalScore: Number(exam.total_score || 100),
+          submittedQuestionIds,
+          alreadyPendingQuestionIds,
+          pendingQuestionCount: pendingCount,
+          message: `已将 ${pendingCount} 道私人题目提交至超级管理员审核队列。审核通过前相应私人题目保持私有，待审核通过后即可发布本共享模拟卷。`,
+        };
+      }
+    } else {
+      throw new HttpError(400, '无效的私人题目处理策略', 'BAD_REQUEST');
+    }
+  }
+
+  const templateId = uid();
+  const config = safeJsonParse<{ sourceMode?: string; blueprint?: ExamBlueprint }>(String(exam.config_json || '{}'), {});
+  const sectionMap = new Map<string, { type: string; label: string; count: number; scorePerQuestion: number }>();
+  const kpNames = new Set<string>();
+  let inScopeCount = 0;
+  let verifiedCount = 0;
+
+  const templateItems: Array<{ questionId: string; idx: number; maxScore: number; sectionType: string; sectionLabel: string }> = [];
+
+  runInTransaction(() => {
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      const override = resolvedPublicByIdx.get(i);
+      const qId = String(it.question_id);
+      const isPublic = !it.owner_user_id && String(it.visibility || 'public') === 'public';
+
+      let finalPublicQId = override?.questionId || '';
+      if (!finalPublicQId) {
+        if (isPublic) {
+          finalPublicQId = qId;
+        } else {
+          const approvedCopy =
+            String(it.share_status || 'none') === 'approved'
+              ? findApprovedPublicCopyForPrivateQuestion(qId, courseId)
+              : null;
+          if (!approvedCopy) {
+            throw new HttpError(
+              409,
+              '检测到未授权或未审核通过的私人题目，已阻止发布共享试卷。',
+              'PRIVATE_QUESTIONS_IN_EXAM'
+            );
+          }
+          finalPublicQId = approvedCopy;
+        }
+      }
+
+      if (!isQuestionPublicShareable(finalPublicQId, courseId)) {
+        throw new HttpError(
+          409,
+          '发布校验失败：共享试卷模板仅允许引用已审核公开且未停用的公共题目。',
+          'PRIVATE_QUESTIONS_IN_EXAM'
+        );
+      }
+
+      const qType = override?.type || String(it.type || 'single_choice');
+      const label = QUESTION_TYPE_LABELS[qType] || qType;
+      const maxScore = Number(it.max_score || 5);
+      templateItems.push({
+        questionId: finalPublicQId,
+        idx: i,
+        maxScore,
+        sectionType: qType,
+        sectionLabel: label,
+      });
+
+      const secKey = `${qType}:${maxScore}`;
+      const existingSec = sectionMap.get(secKey);
+      if (existingSec) {
+        existingSec.count += 1;
+      } else {
+        sectionMap.set(secKey, { type: qType, label, count: 1, scorePerQuestion: maxScore });
+      }
+      const effScope = override?.scopeStatus || String(it.scope_status || 'in_scope');
+      if (effScope !== 'out_of_scope') inScopeCount += 1;
+      const qs = override?.qualityStatus || String(it.quality_status || '');
+      const vs = override?.verifiedStatus || String(it.verified_status || '');
+      if (qs === 'human_verified' || qs === 'corrected' || vs === 'human_verified') {
+        verifiedCount += 1;
+      }
+      const kpJson = override?.knowledgePointsJson || String(it.knowledge_points_json || '[]');
+      for (const kp of safeJsonParse<string[]>(kpJson, [])) {
+        if (kp) kpNames.add(kp);
+      }
+    }
+
+    const templateTitle = (payload?.title || String(exam.title || '')).trim() || `共享模拟试卷 (${getShanghaiDate()})`;
+    const allVerified = verifiedCount === items.length && items.length > 0;
+
+    insertExamTemplateRow({
+      id: templateId,
+      courseId,
+      title: templateTitle,
+      description: String(payload?.description || '').trim(),
+      questionItemsJson: JSON.stringify(templateItems),
+      blueprintJson: JSON.stringify(config.blueprint || {}),
+      durationMinutes: Number(exam.duration_minutes || 120),
+      totalScore: Number(exam.total_score || 100),
+      difficultyLabel: String(payload?.difficultyLabel || 'medium'),
+      scopeCoverageJson: JSON.stringify({
+        inScopeCount,
+        verifiedCount,
+        kpCount: kpNames.size,
+        sectionSummary: Array.from(sectionMap.values()),
+      }),
+      sourceMode: String(config.sourceMode || 'hybrid'),
+      verifiedStatus: user.role === 'admin' && allVerified ? 'human_verified' : 'unverified',
+      creatorUserId: user.id,
+      originExamId: examId,
+      now,
+    });
+  });
+
+  return {
+    ok: true,
+    published: true,
+    awaitingAdminReview: false,
+    templateId,
+    questionCount: templateItems.length,
+    totalScore: Number(exam.total_score || 100),
+    replacedPrivateCount: replacedItems.length,
+    replacedItems,
+  };
+}
+
+export function startExamFromTemplateForUser(
+  user: AuthUser,
+  templateId: string,
+  options?: { timingMode?: 'timed' | 'untimed' }
+) {
+  const tpl = findExamTemplateById(templateId);
+  if (!tpl || String(tpl.verified_status) === 'disabled') {
+    throw new HttpError(404, '共享模拟试卷模板不存在或已停用', 'NOT_FOUND');
+  }
+  const courseId = String(tpl.course_id);
+  assertCourseAccess(user, courseId);
+
+  const tplItems = safeJsonParse<Array<{ questionId: string; maxScore: number }>>(String(tpl.question_items_json || '[]'), []);
+  if (tplItems.length === 0) {
+    throw new HttpError(400, '该试卷模板无有效题目', 'BAD_REQUEST');
+  }
+  for (const it of tplItems) {
+    if (!isQuestionPublicShareable(String(it.questionId), courseId)) {
+      throw new HttpError(
+        409,
+        '该共享试卷模板包含已停用或无公开共享资格的题目，已阻止开考以保护数据权限。',
+        'TEMPLATE_QUESTION_UNAVAILABLE'
+      );
+    }
+  }
+
+  const examId = uid();
+  const now = nowIso();
+  const safeTimingMode: 'timed' | 'untimed' = options?.timingMode === 'untimed' ? 'untimed' : 'timed';
+  const durationMins = Number(tpl.duration_minutes || 120);
+  const totalScore = Number(tpl.total_score || 100);
+  const expiresAt = safeTimingMode === 'timed' ? new Date(Date.now() + durationMins * 60_000).toISOString() : null;
+
+  insertExamWithItems({
+    examId,
+    userId: user.id,
+    courseId,
+    title: `${String(tpl.title)}`,
+    mode: 'mock_exam',
+    configJson: JSON.stringify({
+      sourceMode: 'template',
+      templateId,
+      timingMode: safeTimingMode,
+      blueprint: safeJsonParse(String(tpl.blueprint_json || '{}'), {}),
+    }),
+    durationMinutes: durationMins,
+    totalScore,
+    startedAt: now,
+    timingMode: safeTimingMode,
+    expiresAt,
+    templateId,
+    reusedQuestionCount: tplItems.length,
+    generatedQuestionCount: 0,
+    generationTokens: 0,
+    generationCost: null,
+    generationCurrency: 'CNY',
+    items: tplItems.map((it) => ({ questionId: String(it.questionId), maxScore: Number(it.maxScore || 5) })),
+  });
+  incrementExamTemplateUsage(templateId);
+
+  return {
+    id: examId,
+    templateId,
+    title: String(tpl.title),
+    questionCount: tplItems.length,
+    totalScore,
+    timingMode: safeTimingMode,
+    expiresAt,
+    reusedQuestionCount: tplItems.length,
+    generatedQuestionCount: 0,
+    generationTokens: 0,
+  };
+}
+
+export function updateExamTemplateStatusByManager(
+  user: AuthUser,
+  templateId: string,
+  verifiedStatus: 'unverified' | 'ai_reviewed' | 'human_verified' | 'disputed' | 'disabled'
+) {
+  const tpl = findExamTemplateById(templateId);
+  if (!tpl) throw new HttpError(404, '试卷模板不存在', 'NOT_FOUND');
+  assertCourseManage(user, String(tpl.course_id));
+  updateExamTemplateStatusRow(templateId, verifiedStatus, nowIso());
+  return { ok: true, templateId, verifiedStatus };
 }
 
 export function createWeaknessExamForUser(
@@ -700,22 +1354,46 @@ export function saveExamDraftForUser(
   };
 }
 
-async function withItemTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return promise;
-  let timer: ReturnType<typeof setTimeout> | null = null;
+/**
+ * Real AbortController-backed timeout wrapper:
+ * - Passes an active `AbortSignal` all the way into `gradeSingleAnswer` / `chatCompletion` / HTTP `fetch`.
+ * - On timeout, immediately aborts the underlying HTTP connection, stops retries, and releases AI concurrency slots.
+ * - Even if a late response races with the timeout boundary, the timed-out call deterministically throws `TimeoutError`
+ *   so the caller handles it cleanly (e.g. `pending_grade`) while any real upstream usage already returned stays truthfully logged.
+ */
+async function runWithTimeoutAbort<T>(
+  fn: (signal: AbortSignal) => Promise<T>,
+  timeoutMs: number,
+  timeoutMessage: string
+): Promise<T> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return fn(new AbortController().signal);
+  }
+
+  const ac = new AbortController();
+  let timedOut = false;
+  let timeoutError: Error | null = null;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    const err = new Error(timeoutMessage);
+    err.name = 'TimeoutError';
+    timeoutError = err;
+    ac.abort(err);
+  }, timeoutMs);
+
   try {
-    return await Promise.race([
-      promise,
-      new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => {
-          const err = new Error(`单题 AI 阅卷超时（>${Math.round(timeoutMs / 1000)}s），已转为待批改`);
-          err.name = 'TimeoutError';
-          reject(err);
-        }, timeoutMs);
-      }),
-    ]);
+    const result = await fn(ac.signal);
+    if (timedOut) {
+      throw timeoutError!;
+    }
+    return result;
+  } catch (err) {
+    if (timedOut) {
+      throw timeoutError!;
+    }
+    throw err;
   } finally {
-    if (timer) clearTimeout(timer);
+    clearTimeout(timer);
   }
 }
 
@@ -732,9 +1410,11 @@ async function runExamGradingPipeline(params: {
   submittedAt: string;
   isRecovery?: boolean;
   itemTimeoutMs?: number;
+  summaryTimeoutMs?: number;
 }) {
   const { userId, examId, examRow, submittedAt, isRecovery = false } = params;
   const itemTimeoutMs = params.itemTimeoutMs ?? GRADING_ITEM_TIMEOUT_MS;
+  const summaryTimeoutMs = params.summaryTimeoutMs ?? itemTimeoutMs;
 
   return runWithAiContext({ userId }, async () => {
     const courseName = findCourseName(String(examRow.course_id));
@@ -774,17 +1454,21 @@ async function runExamGradingPipeline(params: {
 
       let graded;
       try {
-        graded = await withItemTimeout(
-          gradeSingleAnswer({
-            question: q,
-            userAnswer,
-            maxScore,
-            courseName,
-            userImageData,
-            userDiagramCode,
-            subAnswers,
-          }),
-          itemTimeoutMs
+        graded = await runWithTimeoutAbort(
+          (signal) =>
+            gradeSingleAnswer({
+              question: q,
+              userAnswer,
+              maxScore,
+              courseName,
+              userImageData,
+              userDiagramCode,
+              subAnswers,
+              signal,
+              timeoutMs: itemTimeoutMs,
+            }),
+          itemTimeoutMs,
+          `单题 AI 阅卷超时（>${Math.max(1, Math.round(itemTimeoutMs / 1000))}s），已取消底层请求并转为待批改`
         );
       } catch (gradeErr) {
         graded = makePendingOutcome({
@@ -844,26 +1528,42 @@ async function runExamGradingPipeline(params: {
         : `本次考试总分 **${earnedScore} / ${totalScore}**（得分率 **${Math.round((earnedScore / Math.max(1, totalScore)) * 100)}%**）。`);
 
     if (pendingCount === 0 && !existingSummary) {
+      const courseRow = getCourseRowById(String(examRow.course_id));
+      const effConfig = courseRow ? getEffectiveCourseConfigForUser(userId, courseRow) : null;
+      const effectiveExamDate = getEffectiveExamDateForUser(userId, String(examRow.course_id));
+      const daysLeft = computeDaysUntilShanghai(effectiveExamDate);
+      const personalGoalLine = effConfig
+        ? `个人考试日期：${effectiveExamDate || '未设置'}${daysLeft !== null ? `（距考试 ${daysLeft} 天）` : ''} ｜ 个人目标分：${effConfig.targetScore} 分`
+        : '';
       try {
-        aiSummary = await withItemTimeout(
-          chatCompletion(
-            [
-              { role: 'system', content: STEM_SYSTEM_PROMPT },
-              {
-                role: 'user',
-                content: `学生刚完成《${courseName}》模拟卷《${examRow.title}》，得分 **${earnedScore} / ${totalScore}**。
+        aiSummary = await runWithTimeoutAbort(
+          (signal) =>
+            chatCompletion(
+              [
+                { role: 'system', content: STEM_SYSTEM_PROMPT },
+                {
+                  role: 'user',
+                  content: `学生刚完成《${courseName}》模拟卷《${examRow.title}》，得分 **${earnedScore} / ${totalScore}**。
+${personalGoalLine}
 各题得分情况如下：
 ${summaryLines.join('\n')}
 
 请用简洁有力的 Markdown 写一份**考后诊断与提分处方**（300~500字），包含：
-1. 总体水平定位与各题型表现亮点/短板；
+1. 总体水平定位（对照个人目标分）与各题型表现亮点/短板；
 2. 失分最集中的 Top 3 薄弱知识点；
-3. 接下来 48 小时最有性价比的复习行动建议。`,
-              },
-            ],
-            { maxTokens: 1200, temperature: 0.4, usageContext: { userId, feature: 'exam_grade', courseId: String(examRow.course_id) } }
-          ),
-          itemTimeoutMs
+3. 结合个人剩余备考天数，给出接下来最有性价比的复习行动建议。`,
+                },
+              ],
+              {
+                maxTokens: 1200,
+                temperature: 0.4,
+                signal,
+                timeoutMs: summaryTimeoutMs,
+                usageContext: { userId, feature: 'exam_grade', courseId: String(examRow.course_id) },
+              }
+            ),
+          summaryTimeoutMs,
+          `整卷 AI 诊断总结超时（>${Math.max(1, Math.round(summaryTimeoutMs / 1000))}s），已取消请求并使用确定性总结`
         );
       } catch {
         // keep deterministic fallback
@@ -889,7 +1589,7 @@ export async function submitExamForUser(
   userId: string,
   examId: string,
   incomingItems?: Array<{ id: string; userAnswer?: string; flagged?: boolean; userImageData?: string; userDiagramCode?: string }>,
-  options?: { draftVersion?: number }
+  options?: { draftVersion?: number; itemTimeoutMs?: number; summaryTimeoutMs?: number }
 ) {
   let acquired = false;
   try {
@@ -986,6 +1686,8 @@ export async function submitExamForUser(
       examRow: activeRow,
       submittedAt,
       isRecovery: lockRes.outcome === 'already_submitted',
+      itemTimeoutMs: options?.itemTimeoutMs,
+      summaryTimeoutMs: options?.summaryTimeoutMs,
     });
 
     return { ok: true, idempotent: false, examId, ...summary };
@@ -1018,6 +1720,7 @@ export async function recoverInterruptedExamGradingJobs(options?: {
   staleTimeoutMs?: number;
   maxRetries?: number;
   itemTimeoutMs?: number;
+  summaryTimeoutMs?: number;
 }): Promise<RecoverExamGradingSummary> {
   const staleTimeoutMs = options?.staleTimeoutMs ?? GRADING_STALE_TIMEOUT_MS;
   const maxRetries = options?.maxRetries ?? MAX_GRADING_RECOVERY_RETRIES;
@@ -1082,6 +1785,7 @@ export async function recoverInterruptedExamGradingJobs(options?: {
         submittedAt: String(cand.submitted_at || nowIso()),
         isRecovery: true,
         itemTimeoutMs: options?.itemTimeoutMs,
+        summaryTimeoutMs: options?.summaryTimeoutMs,
       });
       summary.recovered += 1;
       summary.examIds.push(cand.id);
@@ -1116,75 +1820,90 @@ export function startExamGradingRecoveryScheduler(): void {
   recoverySweepTimer.unref?.();
 }
 
-export async function regradeExamPendingItemsForUser(userId: string, examId: string, itemId?: string) {
+export async function regradeExamPendingItemsForUser(
+  userId: string,
+  examId: string,
+  itemId?: string,
+  options?: { itemTimeoutMs?: number }
+) {
   const exam = assertExamOwned(examId, userId);
   const courseName = findCourseName(String(exam.course_id));
   const rows = findExamItemsForGrading(examId, itemId ? { itemId } : { onlyPending: true });
+  const itemTimeoutMs = options?.itemTimeoutMs ?? GRADING_ITEM_TIMEOUT_MS;
 
   let regraded = 0;
   let stillPending = 0;
   const submittedAt = String(exam.submitted_at || nowIso());
 
-  for (const r of rows) {
-    const q = serializeQuestion(r);
-    const maxScore = Math.max(0.5, Number(r.max_score) || 5);
-    const userAnswer = String(r.user_answer || '');
-    let subAnswers: Record<string, string> | undefined;
-    if (q.type === 'material_analysis' && q.subQuestions.length > 0) {
-      const parsed = parseStoredSubAnswers(userAnswer, q.subQuestions);
-      if (parsed.structured) subAnswers = parsed.structured;
-    }
+  return runWithAiContext({ userId }, async () => {
+    for (const r of rows) {
+      const q = serializeQuestion(r);
+      const maxScore = Math.max(0.5, Number(r.max_score) || 5);
+      const userAnswer = String(r.user_answer || '');
+      let subAnswers: Record<string, string> | undefined;
+      if (q.type === 'material_analysis' && q.subQuestions.length > 0) {
+        const parsed = parseStoredSubAnswers(userAnswer, q.subQuestions);
+        if (parsed.structured) subAnswers = parsed.structured;
+      }
 
-    try {
-      const graded = await gradeSingleAnswer({
-        question: q,
-        userAnswer,
-        maxScore,
-        courseName,
-        userImageData: String(r.user_image_data || ''),
-        userDiagramCode: String(r.user_diagram_code || ''),
-        subAnswers,
-      });
+      try {
+        const graded = await runWithTimeoutAbort(
+          (signal) =>
+            gradeSingleAnswer({
+              question: q,
+              userAnswer,
+              maxScore,
+              courseName,
+              userImageData: String(r.user_image_data || ''),
+              userDiagramCode: String(r.user_diagram_code || ''),
+              subAnswers,
+              signal,
+              timeoutMs: itemTimeoutMs,
+            }),
+          itemTimeoutMs,
+          `重试 AI 批改超时（>${Math.max(1, Math.round(itemTimeoutMs / 1000))}s），已取消底层请求并保持待批改状态`
+        );
 
-      runInTransaction(() => {
-        updateExamItemGradeRow({
-          itemId: String(r.item_id),
-          isCorrect: graded.isCorrect,
-          earnedScore: graded.earnedScore,
-          gradingStatus: graded.gradingStatus,
-          gradingError: graded.gradingError || '',
-          aiFeedbackMarkdown: graded.aiFeedbackMarkdown,
-          rubricBreakdownJson: JSON.stringify(graded.rubricBreakdown),
-          subScoresJson: JSON.stringify(graded.subScores || []),
-          knowledgeReviewMarkdown: graded.knowledgeReviewMarkdown,
+        runInTransaction(() => {
+          updateExamItemGradeRow({
+            itemId: String(r.item_id),
+            isCorrect: graded.isCorrect,
+            earnedScore: graded.earnedScore,
+            gradingStatus: graded.gradingStatus,
+            gradingError: graded.gradingError || '',
+            aiFeedbackMarkdown: graded.aiFeedbackMarkdown,
+            rubricBreakdownJson: JSON.stringify(graded.rubricBreakdown),
+            subScoresJson: JSON.stringify(graded.subScores || []),
+            knowledgeReviewMarkdown: graded.knowledgeReviewMarkdown,
+          });
+
+          recordQuestionAttempt({
+            userId,
+            courseId: String(exam.course_id),
+            questionId: q.id,
+            examId,
+            examItemId: String(r.item_id),
+            sourceMode: String(exam.mode || 'mock_exam'),
+            earnedScore: graded.earnedScore,
+            maxScore,
+            isCorrect: graded.isCorrect,
+            difficulty: q.difficulty,
+            gradingStatus: graded.gradingStatus,
+            attemptedAt: submittedAt,
+          });
         });
 
-        recordQuestionAttempt({
-          userId,
-          courseId: String(exam.course_id),
-          questionId: q.id,
-          examId,
-          examItemId: String(r.item_id),
-          sourceMode: String(exam.mode || 'mock_exam'),
-          earnedScore: graded.earnedScore,
-          maxScore,
-          isCorrect: graded.isCorrect,
-          difficulty: q.difficulty,
-          gradingStatus: graded.gradingStatus,
-          attemptedAt: submittedAt,
-        });
-      });
-
-      if (graded.gradingStatus === 'pending_grade') stillPending += 1;
-      else regraded += 1;
-    } catch (err) {
-      stillPending += 1;
-      updateExamItemGradingError(String(r.item_id), (err as Error).message);
+        if (graded.gradingStatus === 'pending_grade') stillPending += 1;
+        else regraded += 1;
+      } catch (err) {
+        stillPending += 1;
+        updateExamItemGradingError(String(r.item_id), (err as Error).message);
+      }
     }
-  }
 
-  const summary = recomputeExamSummaryScore(examId);
-  return { ok: true, regraded, stillPending, ...summary };
+    const summary = recomputeExamSummaryScore(examId);
+    return { ok: true, regraded, stillPending, ...summary };
+  });
 }
 
 export function manualGradeExamItemForUser(

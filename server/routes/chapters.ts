@@ -3,7 +3,8 @@ import { db, uid, nowIso, withDbRetry } from '../db.ts';
 import { buildCourseContext } from '../services/courseContext.ts';
 import { streamChatCompletion, STEM_SYSTEM_PROMPT, type ChatMessage } from '../services/llm.ts';
 import { truncateText } from '../services/retrieval.ts';
-import { getReqUserId, requireAdmin } from '../shared/authContext.ts';
+import { getReqUser, getReqUserId, requireAdmin } from '../shared/authContext.ts';
+import { assertCourseAccess } from '../services/coursePermissions.ts';
 
 const router = Router();
 
@@ -171,7 +172,9 @@ async function runGuideJob(job: GuideJobState) {
 }
 
 router.get('/course/:courseId', (req, res) => {
-  const userId = getReqUserId(req);
+  const user = getReqUser(req);
+  const userId = user.id;
+  assertCourseAccess(user, req.params.courseId);
   const rows = db
     .prepare(
       `SELECT c.id, c.course_id, c.material_id, c.idx, c.title, c.summary,
@@ -200,7 +203,8 @@ router.get('/course/:courseId', (req, res) => {
 });
 
 router.get('/:id', (req, res) => {
-  const userId = getReqUserId(req);
+  const user = getReqUser(req);
+  const userId = user.id;
   const row = db
     .prepare(
       `SELECT c.*,
@@ -219,6 +223,7 @@ router.get('/:id', (req, res) => {
     res.status(404).json({ error: '章节不存在' });
     return;
   }
+  assertCourseAccess(user, String(row.course_id));
   // Track per-user studied progress cleanly
   if (typeof row.guide_markdown === 'string' && row.guide_markdown.length > 50) {
     withDbRetry(() => {
@@ -458,7 +463,8 @@ router.post('/:id/generate-guide', requireAdmin, async (req, res) => {
  * Interactive AI Tutor chat scoped to a specific chapter (SSE streaming).
  */
 router.post('/:id/chat', async (req, res) => {
-  const userId = getReqUserId(req);
+  const user = getReqUser(req);
+  const userId = user.id;
   const chapter = db.prepare('SELECT * FROM chapters WHERE id = ?').get(req.params.id) as
     | { id: string; course_id: string; title: string; content: string; guide_markdown: string }
     | undefined;
@@ -467,6 +473,7 @@ router.post('/:id/chat', async (req, res) => {
     res.status(404).json({ error: '章节不存在' });
     return;
   }
+  assertCourseAccess(user, chapter.course_id);
 
   const { message } = req.body as { message?: string };
   if (!message?.trim()) {

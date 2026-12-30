@@ -159,7 +159,7 @@ db.exec(`
     course_id TEXT NOT NULL,
     chapter_id TEXT,
     source TEXT NOT NULL DEFAULT 'generated',
-    type TEXT NOT NULL CHECK(type IN ('single_choice', 'multiple_choice', 'true_false', 'fill_blank', 'short_answer', 'calculation', 'programming', 'analysis')),
+    type TEXT NOT NULL CHECK(type IN ('single_choice', 'multiple_choice', 'true_false', 'fill_blank', 'short_answer', 'calculation', 'programming', 'analysis', 'modeling', 'material_analysis', 'code_reading', 'code_fill', 'proof')),
     difficulty TEXT NOT NULL DEFAULT 'medium' CHECK(difficulty IN ('easy', 'medium', 'hard')),
     stem TEXT NOT NULL,
     options_json TEXT DEFAULT '[]',
@@ -260,7 +260,8 @@ export type QuestionTypeDb =
   | 'modeling'
   | 'material_analysis'
   | 'code_reading'
-  | 'code_fill';
+  | 'code_fill'
+  | 'proof';
 
 export interface BlueprintSection {
   type: QuestionTypeDb;

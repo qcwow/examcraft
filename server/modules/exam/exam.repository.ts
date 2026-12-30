@@ -13,6 +13,10 @@ export function listCourseExamRows(userId: string, courseId: string) {
   return db
     .prepare(
       `SELECT id, course_id, title, mode, duration_minutes, total_score, earned_score, status, started_at, submitted_at,
+              template_id, COALESCE(reused_question_count, 0) AS reused_question_count,
+              COALESCE(generated_question_count, 0) AS generated_question_count,
+              COALESCE(generation_tokens, 0) AS generation_tokens,
+              generation_cost, COALESCE(generation_currency, 'CNY') AS generation_currency,
               (SELECT COUNT(*) FROM exam_items WHERE exam_id = exams.id) AS question_count,
               (SELECT COUNT(*) FROM exam_items WHERE exam_id = exams.id AND grading_status = 'pending_grade') AS pending_grade_count
        FROM exams
@@ -26,9 +30,12 @@ export function findExamItemsWithQuestions(examId: string): Array<Record<string,
   return db
     .prepare(
       `SELECT ei.*, q.type, q.difficulty, q.stem, q.options_json, q.answer, q.rubric_json, q.explanation,
-              q.knowledge_points_json, q.chapter_id, q.source, q.verified_status, q.verify_note,
+              q.knowledge_points_json, q.chapter_id, q.source, q.verified_status, COALESCE(q.quality_status, 'unverified') AS quality_status, q.verify_note,
               q.scope_status, q.is_ai_generated, q.sub_questions_json, q.reference_diagram_code,
-              q.code_verification_status, q.common_mistake, q.source_basis
+              q.code_verification_status, q.common_mistake, q.source_basis, q.owner_user_id,
+              COALESCE(q.visibility, 'public') AS visibility,
+              COALESCE(q.share_status, 'none') AS share_status,
+              q.shared_from_question_id
        FROM exam_items ei
        JOIN questions q ON ei.question_id = q.id
        WHERE ei.exam_id = ?
@@ -40,7 +47,7 @@ export function findExamItemsWithQuestions(examId: string): Array<Record<string,
 export function findVisibleCourseQuestionsForPreflight(courseId: string, userId: string) {
   return db
     .prepare(
-      'SELECT id, chapter_id, type, scope_status, source, verified_status, stem FROM questions WHERE course_id = ? AND (owner_user_id IS NULL OR owner_user_id = ?)'
+      "SELECT id, chapter_id, type, scope_status, source, verified_status, COALESCE(quality_status, 'unverified') AS quality_status, stem FROM questions WHERE course_id = ? AND COALESCE(quality_status, 'unverified') != 'disabled' AND ((owner_user_id IS NULL AND COALESCE(visibility, 'public') = 'public') OR owner_user_id = ?)"
     )
     .all(courseId, userId) as Array<{
     id: string;
@@ -49,6 +56,7 @@ export function findVisibleCourseQuestionsForPreflight(courseId: string, userId:
     scope_status: string;
     source: string;
     verified_status: string;
+    quality_status: string;
     stem: string;
   }>;
 }
@@ -56,9 +64,13 @@ export function findVisibleCourseQuestionsForPreflight(courseId: string, userId:
 export function findVisibleCourseQuestionsByType(courseId: string, type: string, userId: string) {
   return db
     .prepare(`
-      SELECT id, chapter_id, type, difficulty, stem, source, verified_status, scope_status
+      SELECT id, chapter_id, type, difficulty, stem, source, verified_status,
+             COALESCE(quality_status, 'unverified') AS quality_status, scope_status,
+             owner_user_id, COALESCE(visibility, 'public') AS visibility
       FROM questions
-      WHERE course_id = ? AND type = ? AND scope_status != 'out_of_scope' AND (owner_user_id IS NULL OR owner_user_id = ?)
+      WHERE course_id = ? AND type = ? AND scope_status != 'out_of_scope'
+        AND COALESCE(quality_status, 'unverified') != 'disabled'
+        AND ((owner_user_id IS NULL AND COALESCE(visibility, 'public') = 'public') OR owner_user_id = ?)
     `)
     .all(courseId, type, userId) as Array<{
     id: string;
@@ -68,8 +80,78 @@ export function findVisibleCourseQuestionsByType(courseId: string, type: string,
     stem: string;
     source: string;
     verified_status: string;
+    quality_status: string;
     scope_status: string;
+    owner_user_id: string | null;
+    visibility: string;
   }>;
+}
+
+export function findShareablePublicQuestionsByType(courseId: string, type: string): Array<{
+  id: string;
+  type: string;
+  stem: string;
+  scope_status: string;
+  quality_status: string;
+  verified_status: string;
+  knowledge_points_json: string;
+}> {
+  return db
+    .prepare(`
+      SELECT id, type, stem, scope_status,
+             COALESCE(quality_status, 'unverified') AS quality_status,
+             verified_status, knowledge_points_json
+      FROM questions
+      WHERE course_id = ? AND type = ? AND scope_status != 'out_of_scope'
+        AND owner_user_id IS NULL AND COALESCE(visibility, 'public') = 'public'
+        AND COALESCE(quality_status, 'unverified') != 'disabled'
+      ORDER BY CASE COALESCE(quality_status, 'unverified')
+                 WHEN 'human_verified' THEN 1
+                 WHEN 'corrected' THEN 2
+                 WHEN 'ai_reviewed' THEN 3
+                 WHEN 'unverified' THEN 4
+                 ELSE 5
+               END,
+               created_at ASC
+    `)
+    .all(courseId, type) as Array<{
+    id: string;
+    type: string;
+    stem: string;
+    scope_status: string;
+    quality_status: string;
+    verified_status: string;
+    knowledge_points_json: string;
+  }>;
+}
+
+export function findApprovedPublicCopyForPrivateQuestion(privateQuestionId: string, courseId: string): string | null {
+  const row = db
+    .prepare(`
+      SELECT id
+      FROM questions
+      WHERE course_id = ? AND shared_from_question_id = ?
+        AND owner_user_id IS NULL AND COALESCE(visibility, 'public') = 'public'
+        AND COALESCE(quality_status, 'unverified') != 'disabled'
+      ORDER BY created_at DESC
+      LIMIT 1
+    `)
+    .get(courseId, privateQuestionId) as { id: string } | undefined;
+  return row?.id || null;
+}
+
+export function isQuestionPublicShareable(questionId: string, courseId: string): boolean {
+  const row = db
+    .prepare(`
+      SELECT 1
+      FROM questions
+      WHERE id = ? AND course_id = ?
+        AND owner_user_id IS NULL AND COALESCE(visibility, 'public') = 'public'
+        AND COALESCE(quality_status, 'unverified') != 'disabled'
+      LIMIT 1
+    `)
+    .get(questionId, courseId);
+  return Boolean(row);
 }
 
 export function findUserPracticedQuestionIds(userId: string, courseId: string): Set<string> {
@@ -110,17 +192,32 @@ export function insertGeneratedMockQuestion(params: {
   referenceDiagramCode: string;
   codeVerificationStatus: string;
   stemHash: string;
+  normalizedFingerprint?: string;
+  verifyNote?: string;
+  scopeStatus?: 'in_scope' | 'out_of_scope';
   ownerUserId: string | null;
+  creatorUserId?: string | null;
+  visibility?: 'public' | 'private' | 'pending_review';
+  generationScope?: 'course_shared' | 'private_custom';
+  isSharedCandidate?: boolean;
+  generationModel?: string;
+  originExamId?: string | null;
   createdAt: string;
 }) {
+  const vis = params.visibility || (params.ownerUserId ? 'private' : 'public');
+  const creator = params.creatorUserId !== undefined ? params.creatorUserId : params.ownerUserId;
+  const genScope = params.generationScope || (params.ownerUserId ? 'private_custom' : 'course_shared');
+  const isShared = params.isSharedCandidate !== undefined ? params.isSharedCandidate : !params.ownerUserId && vis === 'public';
   db.prepare(`
     INSERT INTO questions (
       id, course_id, chapter_id, source, type, difficulty, stem, options_json, answer, rubric_json,
-      explanation, knowledge_points_json, tags_json, verified_status, verify_note,
+      explanation, knowledge_points_json, tags_json, verified_status, quality_status, verify_note,
       scope_status, is_ai_generated, source_basis, common_mistake, sub_questions_json,
-      reference_diagram_code, code_verification_status, stem_hash, owner_user_id, created_at
+      reference_diagram_code, code_verification_status, stem_hash, normalized_fingerprint, owner_user_id,
+      visibility, creator_user_id, generation_model, origin_exam_id, generation_scope, is_shared_candidate,
+      created_at
     )
-    VALUES (?, ?, NULL, 'generated', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unverified', 'AI模拟卷补题，待人工核验', 'in_scope', 1, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, NULL, 'generated', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unverified', 'unverified', ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     params.id,
     params.courseId,
@@ -133,15 +230,41 @@ export function insertGeneratedMockQuestion(params: {
     params.explanation,
     JSON.stringify(params.knowledgePoints),
     JSON.stringify(params.tags),
+    params.verifyNote || (isShared ? 'AI模拟卷共享候选补题，待核验' : 'AI模拟卷补题，待人工核验'),
+    params.scopeStatus || 'in_scope',
     params.sourceBasis,
     params.commonMistake,
     JSON.stringify(params.subQuestions),
     params.referenceDiagramCode,
     params.codeVerificationStatus,
     params.stemHash,
+    params.normalizedFingerprint || params.stemHash,
     params.ownerUserId,
+    vis,
+    creator,
+    params.generationModel || '',
+    params.originExamId || null,
+    genScope,
+    isShared ? 1 : 0,
     params.createdAt
   );
+}
+
+export function sumMockGenerationUsageSince(userId: string, courseId: string, sinceIso: string) {
+  const row = db
+    .prepare(`
+      SELECT COALESCE(SUM(total_tokens), 0) AS total_tokens,
+             SUM(estimated_cost) AS total_cost,
+             MAX(currency) AS currency
+      FROM ai_usage_logs
+      WHERE user_id = ? AND course_id = ? AND feature = 'mock_exam_generate' AND created_at >= ?
+    `)
+    .get(userId, courseId, sinceIso) as { total_tokens?: number; total_cost?: number | null; currency?: string } | undefined;
+  return {
+    tokens: Number(row?.total_tokens || 0),
+    cost: row?.total_cost !== null && row?.total_cost !== undefined ? Number(row.total_cost) : null,
+    currency: String(row?.currency || 'CNY'),
+  };
 }
 
 export function insertExamWithItems(params: {
@@ -156,15 +279,23 @@ export function insertExamWithItems(params: {
   startedAt: string;
   timingMode: 'timed' | 'untimed';
   expiresAt: string | null;
+  templateId?: string | null;
+  reusedQuestionCount?: number;
+  generatedQuestionCount?: number;
+  generationTokens?: number;
+  generationCost?: number | null;
+  generationCurrency?: string;
   items: Array<{ questionId: string; maxScore: number }>;
 }) {
   runInTransaction(() => {
     db.prepare(`
       INSERT INTO exams (
         id, user_id, course_id, title, mode, config_json, duration_minutes, total_score, earned_score,
-        status, ai_summary_markdown, started_at, submitted_at, timing_mode, paused_seconds, paused_at, expires_at, draft_version, draft_updated_at
+        status, ai_summary_markdown, started_at, submitted_at, timing_mode, paused_seconds, paused_at, expires_at,
+        draft_version, draft_updated_at,
+        template_id, reused_question_count, generated_question_count, generation_tokens, generation_cost, generation_currency
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 'in_progress', '', ?, NULL, ?, 0, NULL, ?, 0, '')
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 'in_progress', '', ?, NULL, ?, 0, NULL, ?, 0, '', ?, ?, ?, ?, ?, ?)
     `).run(
       params.examId,
       params.userId,
@@ -176,7 +307,13 @@ export function insertExamWithItems(params: {
       params.totalScore,
       params.startedAt,
       params.timingMode,
-      params.expiresAt
+      params.expiresAt,
+      params.templateId || null,
+      params.reusedQuestionCount ?? params.items.length,
+      params.generatedQuestionCount ?? 0,
+      params.generationTokens ?? 0,
+      params.generationCost ?? null,
+      params.generationCurrency || 'CNY'
     );
 
     const insertItem = db.prepare(`
@@ -590,3 +727,84 @@ export function findExamExportItems(examId: string): Array<Record<string, unknow
     )
     .all(examId) as Array<Record<string, unknown>>;
 }
+
+// ===== SHARED MOCK EXAM PAPER LIBRARY (exam_templates) =====
+
+export function listExamTemplateRows(courseId: string, userId: string): Array<Record<string, unknown>> {
+  return db
+    .prepare(`
+      SELECT t.*,
+             COALESCE(u.display_name, u.username, '平台用户') AS creator_name,
+             (SELECT COUNT(*) FROM exams e WHERE e.template_id = t.id AND e.user_id = ?) AS my_attempt_count,
+             (SELECT MAX(e.earned_score) FROM exams e WHERE e.template_id = t.id AND e.user_id = ? AND e.status IN ('graded', 'partially_graded')) AS my_best_score
+      FROM exam_templates t
+      LEFT JOIN users u ON t.creator_user_id = u.id
+      WHERE t.course_id = ? AND t.verified_status != 'disabled'
+      ORDER BY CASE t.verified_status WHEN 'human_verified' THEN 1 WHEN 'ai_reviewed' THEN 2 WHEN 'unverified' THEN 3 ELSE 4 END,
+               t.usage_count DESC, t.created_at DESC
+    `)
+    .all(userId, userId, courseId) as Array<Record<string, unknown>>;
+}
+
+export function findExamTemplateById(templateId: string): Record<string, unknown> | undefined {
+  return db.prepare('SELECT * FROM exam_templates WHERE id = ?').get(templateId) as Record<string, unknown> | undefined;
+}
+
+export function insertExamTemplateRow(params: {
+  id: string;
+  courseId: string;
+  title: string;
+  description: string;
+  questionItemsJson: string;
+  blueprintJson: string;
+  durationMinutes: number;
+  totalScore: number;
+  difficultyLabel: string;
+  scopeCoverageJson: string;
+  sourceMode: string;
+  verifiedStatus: string;
+  creatorUserId: string;
+  originExamId: string | null;
+  now: string;
+}) {
+  db.prepare(`
+    INSERT INTO exam_templates (
+      id, course_id, title, description, question_items_json, blueprint_json,
+      duration_minutes, total_score, difficulty_label, scope_coverage_json,
+      source_mode, verified_status, creator_user_id, origin_exam_id, usage_count, created_at, updated_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+  `).run(
+    params.id,
+    params.courseId,
+    params.title,
+    params.description,
+    params.questionItemsJson,
+    params.blueprintJson,
+    params.durationMinutes,
+    params.totalScore,
+    params.difficultyLabel,
+    params.scopeCoverageJson,
+    params.sourceMode,
+    params.verifiedStatus,
+    params.creatorUserId,
+    params.originExamId,
+    params.now,
+    params.now
+  );
+}
+
+export function incrementExamTemplateUsage(templateId: string) {
+  db.prepare('UPDATE exam_templates SET usage_count = COALESCE(usage_count, 0) + 1 WHERE id = ?').run(templateId);
+}
+
+export function updateExamTemplateStatusRow(templateId: string, verifiedStatus: string, now: string) {
+  db.prepare('UPDATE exam_templates SET verified_status = ?, updated_at = ? WHERE id = ?').run(
+    verifiedStatus,
+    now,
+    templateId
+  );
+}
+
+// Removed unauthorized auto-promotion helper: private questions MUST NEVER be silently cloned
+// into the public bank during template publishing without explicit owner authorization + super-admin review.

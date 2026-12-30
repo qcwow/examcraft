@@ -42,6 +42,8 @@ export interface MaterialItem {
   ocr_progress?: number;
   ocr_total_pages?: number;
   ocr_error?: string;
+  visibility?: 'course_shared' | 'private';
+  canManage?: boolean;
   created_at: string;
   preview?: string;
   raw_text?: string;
@@ -111,6 +113,7 @@ export const QUESTION_TYPE_META: Record<QuestionType, { label: string; short: st
   material_analysis: { label: '材料分析题（多问）', short: '材料分析', color: 'bg-red-50 text-red-700 border-red-200' },
   code_reading: { label: '程序阅读写结果', short: '程序阅读', color: 'bg-cyan-50 text-cyan-700 border-cyan-200' },
   code_fill: { label: '程序填空题', short: '程序填空', color: 'bg-lime-50 text-lime-700 border-lime-200' },
+  proof: { label: '证明题', short: '证明', color: 'bg-purple-50 text-purple-700 border-purple-200' },
 };
 
 export const SCOPE_STATUS_META: Record<ScopeStatus, { label: string; badge: string }> = {

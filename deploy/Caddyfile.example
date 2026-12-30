@@ -1,0 +1,27 @@
+# ExamCraft HTTPS Reverse Proxy Template (Caddy — automatic Let's Encrypt TLS)
+#
+# Prerequisites:
+# 1. Point your domain's DNS A record to 123.56.138.66
+# 2. Open TCP ports 80 and 443 in the cloud security group / firewall
+# 3. Replace `examcraft.example.com` below with your real domain
+# 4. Bind the backend container strictly to 127.0.0.1:3001 (see docker-compose.https.yml.example)
+# 5. Once HTTPS is verified working, close public port 3001 in the cloud firewall
+
+examcraft.example.com {
+    encode gzip zstd
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        -Server
+    }
+
+    reverse_proxy 127.0.0.1:3001 {
+        flush_interval -1
+        header_up X-Forwarded-Proto {scheme}
+        header_up X-Forwarded-Host {host}
+        header_up X-Real-IP {remote_host}
+    }
+}

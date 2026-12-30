@@ -1,18 +1,22 @@
 import { Router } from 'express';
 import { db, uid, nowIso, safeJsonParse, runInTransaction } from '../db.ts';
-import { getReqUserId, requireAdmin } from '../shared/authContext.ts';
+import { getReqUser, getReqUserId, requireAdmin } from '../shared/authContext.ts';
 import { computeCoursePersonalStats } from '../services/stats.ts';
 import { assertExamItemOwned } from '../services/permissions.ts';
+import { assertCourseAccess, materialVisibilitySql } from '../services/coursePermissions.ts';
 
 const router = Router();
 
 router.get('/course/:courseId/dashboard', (req, res) => {
   const courseId = req.params.courseId;
-  const userId = getReqUserId(req);
+  const user = getReqUser(req);
+  const userId = user.id;
+  assertCourseAccess(user, courseId);
+  const matVis = materialVisibilitySql('', userId);
 
   const materialBreakdown = db
-    .prepare('SELECT category, COUNT(*) AS count, SUM(char_count) AS chars FROM materials WHERE course_id = ? GROUP BY category')
-    .all(courseId) as Array<{ category: string; count: number; chars: number }>;
+    .prepare(`SELECT category, COUNT(*) AS count, SUM(char_count) AS chars FROM materials WHERE course_id = ? AND ${matVis.clause} GROUP BY category`)
+    .all(courseId, ...matVis.params) as Array<{ category: string; count: number; chars: number }>;
 
   const chapterStats = db
     .prepare(
@@ -57,7 +61,9 @@ router.get('/course/:courseId/dashboard', (req, res) => {
 });
 
 router.get('/course/:courseId/knowledge-points', (req, res) => {
-  const userId = getReqUserId(req);
+  const user = getReqUser(req);
+  const userId = user.id;
+  assertCourseAccess(user, req.params.courseId);
   const rows = db
     .prepare(
       `SELECT kp.id, kp.course_id, kp.chapter_id, kp.name, kp.importance, kp.category, kp.summary, kp.formulas,
@@ -125,7 +131,9 @@ router.delete('/knowledge-points/:id', requireAdmin, (req, res) => {
 });
 
 router.get('/course/:courseId/mistakes', (req, res) => {
-  const userId = getReqUserId(req);
+  const user = getReqUser(req);
+  const userId = user.id;
+  assertCourseAccess(user, req.params.courseId);
   const showMastered = req.query.includeMastered === '1';
   const rows = db
     .prepare(

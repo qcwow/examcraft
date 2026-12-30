@@ -1,8 +1,10 @@
 import { db, uid, nowIso, safeJsonParse, withDbRetry } from '../db.ts';
 import { HttpError } from './permissions.ts';
 import { buildCourseContext } from './courseContext.ts';
+import { canAccessCourse, getEffectiveCourseConfigForUser, listUserActiveShelfCourses, type CourseRow } from './coursePermissions.ts';
 import { getUserQuotaStatus } from './aiMetering.ts';
 import { computeCoursePersonalStats, computeGlobalPersonalStats } from './stats.ts';
+import { computeDaysUntilShanghai } from './time.ts';
 import type { AiPageContext, AiProviderId, AuthUser, ControlledUiAction } from '../../shared/contracts/index.ts';
 
 export interface GlobalConversationRecord {
@@ -575,7 +577,22 @@ export function addGlobalMessageToPersonalNote(userId: string, messageId: string
 
   const effectiveCourseId =
     courseId ||
-    ((db.prepare('SELECT id FROM courses ORDER BY exam_date ASC LIMIT 1').get() as { id: string } | undefined)?.id ?? 'general');
+    ((
+      db
+        .prepare(`
+          SELECT uc.course_id AS id
+          FROM user_courses uc
+          JOIN courses c ON uc.course_id = c.id
+          WHERE uc.user_id = ? AND uc.shelf_status = 'active'
+          ORDER BY uc.is_pinned DESC, uc.sort_order ASC,
+                   CASE WHEN COALESCE(NULLIF(uc.custom_exam_date, ''), c.exam_date) = '' THEN 1 ELSE 0 END,
+                   COALESCE(NULLIF(uc.custom_exam_date, ''), c.exam_date) ASC
+          LIMIT 1
+        `)
+        .get(userId) as { id: string } | undefined
+    )?.id ??
+      (db.prepare('SELECT id FROM courses ORDER BY exam_date ASC LIMIT 1').get() as { id: string } | undefined)?.id ??
+      'general');
 
   const existing = db
     .prepare('SELECT id, is_bookmarked, note_markdown FROM user_notes_bookmarks WHERE user_id = ? AND target_type = ? AND target_id = ?')
@@ -664,20 +681,34 @@ export function hydratePageContextForUser(
 
   let courseId: string | null = ctx.courseId || null;
   let courseName: string | null = ctx.courseName || null;
+  let effectiveCourseInfo: ReturnType<typeof getEffectiveCourseConfigForUser> | null = null;
   if (courseId) {
-    const c = db.prepare('SELECT id, name, exam_date, target_score FROM courses WHERE id = ?').get(courseId) as
-      | { id: string; name: string; exam_date: string; target_score: number }
-      | undefined;
-    if (c) {
+    const c = db.prepare('SELECT * FROM courses WHERE id = ?').get(courseId) as CourseRow | undefined;
+    if (c && canAccessCourse(user, c)) {
       courseName = c.name;
+      effectiveCourseInfo = getEffectiveCourseConfigForUser(user.id, c);
     } else {
       courseId = null;
+      courseName = null;
     }
   }
 
   const parts: string[] = [];
   parts.push(`当前页面：${ctx.pageTitle || ctx.pageId} (pageId=${ctx.pageId})`);
   if (courseName) parts.push(`当前课程：${courseName} (courseId=${courseId})`);
+  if (effectiveCourseInfo) {
+    const daysLeft = computeDaysUntilShanghai(effectiveCourseInfo.examDate);
+    parts.push(
+      `个人学习计划参数：考试日期=${effectiveCourseInfo.examDate || '未设置'}${
+        daysLeft !== null ? `（距考试 ${daysLeft} 天）` : ''
+      } | 目标分=${effectiveCourseInfo.targetScore}分 | 优先级=P${effectiveCourseInfo.priority}${
+        effectiveCourseInfo.isPinned ? '（已置顶）' : ''
+      }`
+    );
+    if (effectiveCourseInfo.examScopeSummary) {
+      parts.push(`个人/课程考试范围摘要：${effectiveCourseInfo.examScopeSummary.slice(0, 400)}`);
+    }
+  }
   if (ctx.currentAction) parts.push(`当前操作：${ctx.currentAction}`);
 
   let contextLabel = ctx.pageTitle || '期末作战中心';
@@ -714,7 +745,8 @@ export function hydratePageContextForUser(
 
     // Enforce visibility: public question (owner_user_id IS NULL) OR owned by current user
     const ownerId = q?.owner_user_id ? String(q.owner_user_id) : null;
-    if (q && (!ownerId || ownerId === user.id || user.role === 'admin')) {
+    const qCourseAccessible = q?.course_id ? canAccessCourse(user, String(q.course_id)) : false;
+    if (q && qCourseAccessible && (!ownerId || ownerId === user.id || user.role === 'admin')) {
       hasQuestionContext = true;
       if (!courseId && q.course_id) {
         courseId = String(q.course_id);
@@ -799,7 +831,7 @@ export function hydratePageContextForUser(
       // Targeted course material snippet for this question
       if (courseId) {
         const searchTerms = `${kps.join(' ')} ${String(q.stem || '').slice(0, 120)} ${userQuestionText.slice(0, 80)}`.trim();
-        const cc = buildCourseContext(courseId, { query: searchTerms, maxTextbookChars: 1800 });
+        const cc = buildCourseContext(courseId, { user, query: searchTerms, maxTextbookChars: 1800 });
         if (cc.keyPointsText) parts.push(`\n老师重点摘录：\n${cc.keyPointsText.slice(0, 900)}`);
         if (cc.textbookExcerpt) parts.push(`\n相关教材片段：\n${cc.textbookExcerpt.slice(0, 1400)}`);
       }
@@ -904,22 +936,20 @@ export function hydratePageContextForUser(
     }
   }
 
-  // 6. Command Center high-level personal stats
+  // 6. Command Center high-level personal stats (strictly scoped to current user's active shelf!)
   if (ctx.pageId === 'command') {
     const g = computeGlobalPersonalStats(user.id);
-    const courses = db
-      .prepare('SELECT id, name, exam_date, target_score FROM courses ORDER BY exam_date ASC')
-      .all() as Array<{ id: string; name: string; exam_date: string; target_score: number }>;
-    parts.push(`\n--- 个人期末全局概览 ---`);
+    const shelfCourses = listUserActiveShelfCourses(user);
+    parts.push(`\n--- 个人复习书架全局概览（共 ${shelfCourses.length} 门在读课程） ---`);
     parts.push(
       `总做题数：${g.totalAttempts} | 今日做题：${g.todayAttempts} | 总体正确率：${
         g.overallAccuracyRate !== null ? `${g.overallAccuracyRate}%` : '暂无'
       } | 今日学习：${g.todayMinutes}分钟 | 连续学习：${g.streakDays}天`
     );
-    for (const c of courses) {
+    for (const { course: c, effective } of shelfCourses) {
       const cs = computeCoursePersonalStats(user.id, c.id);
       parts.push(
-        `- ${c.name} (courseId=${c.id}, 考试日期=${c.exam_date}, 目标=${c.target_score}分): 掌握率 ${cs.kpStats.avgMastery}%, 考纲覆盖率 ${cs.kpStats.coverageRate}%, 待复测错题 ${cs.mistakeStats.dueRetestCount}/${cs.mistakeStats.unresolvedCount} 道`
+        `- ${c.name}${c.school ? ` [${c.school}]` : ''} (courseId=${c.id}, 考试日期=${effective.examDate || '未设'}, 目标=${effective.targetScore}分): 掌握率 ${cs.kpStats.avgMastery}%, 考纲覆盖率 ${cs.kpStats.coverageRate}%, 待复测错题 ${cs.mistakeStats.dueRetestCount}/${cs.mistakeStats.unresolvedCount} 道`
       );
     }
   }

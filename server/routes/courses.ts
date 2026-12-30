@@ -1,137 +1,315 @@
 import { Router } from 'express';
-import { db, uid, nowIso, safeJsonParse, DEFAULT_BLUEPRINT, type ExamBlueprint } from '../db.ts';
+import { db, uid, nowIso, type ExamBlueprint } from '../db.ts';
 import { createDemoCourse } from '../services/demoCourse.ts';
 import { buildCourseContext } from '../services/courseContext.ts';
 import { chatJSON, STEM_SYSTEM_PROMPT } from '../services/llm.ts';
-import { getReqUserId, requireAdmin } from '../shared/authContext.ts';
+import { getReqUser, requireAdmin } from '../shared/authContext.ts';
+import {
+  assertCourseAccess,
+  assertCourseManage,
+  getCourseRowById,
+} from '../services/coursePermissions.ts';
+import {
+  addCourseMemberByManager,
+  createCourseForUser,
+  forkCourseForUser,
+  getAdminCoursesOverview,
+  getCoursePreviewForUser,
+  joinCourseByInviteCode,
+  joinCourseToShelf,
+  listCourseMembersForManager,
+  listShelfCoursesForUser,
+  removeCourseFromShelf,
+  removeCourseMemberByManager,
+  reorderUserShelf,
+  requestPublishCourseToLibrary,
+  reviewCoursePublishRequest,
+  searchCourseLibrary,
+  serializeCourseForUser,
+  updateCourseForUser,
+  updateShelfPreference,
+  type CreateCourseInput,
+} from '../services/courseLibrary.service.ts';
 
 const router = Router();
 
-function serializeCourse(row: Record<string, unknown>, userId: string) {
-  const courseId = String(row.id);
-  const counts = db.prepare(`
-    SELECT
-      (SELECT COUNT(*) FROM materials WHERE course_id = ?) AS materialCount,
-      (SELECT COUNT(*) FROM chapters WHERE course_id = ?) AS chapterCount,
-      (SELECT COUNT(*) FROM questions WHERE course_id = ? AND (owner_user_id IS NULL OR owner_user_id = ?)) AS questionCount,
-      (SELECT COUNT(*) FROM exams WHERE course_id = ? AND user_id = ? AND mode NOT IN ('type_drill', 'specialty_drill')) AS examCount,
-      (SELECT COUNT(*) FROM knowledge_points WHERE course_id = ?) AS kpCount
-  `).get(courseId, courseId, courseId, userId, courseId, userId, courseId) as Record<string, number>;
-
-  const goalRow = db
-    .prepare('SELECT target_score FROM user_course_goals WHERE user_id = ? AND course_id = ?')
-    .get(userId, courseId) as { target_score: number } | undefined;
-
-  return {
-    id: row.id,
-    name: row.name,
-    description: row.description,
-    examDate: row.exam_date,
-    targetScore: goalRow ? Number(goalRow.target_score) : Number(row.target_score || 88),
-    examScopeSummary: String(row.exam_scope_summary || ''),
-    examBlueprint: safeJsonParse<ExamBlueprint>(String(row.exam_blueprint || ''), DEFAULT_BLUEPRINT),
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-    stats: counts,
-  };
-}
-
-router.get('/', (req, res) => {
-  const userId = getReqUserId(req);
-  const rows = db.prepare('SELECT * FROM courses ORDER BY updated_at DESC').all() as Array<Record<string, unknown>>;
-  res.json(rows.map((r) => serializeCourse(r, userId)));
-});
-
-router.post('/', requireAdmin, (req, res) => {
-  const userId = getReqUserId(req);
-  const { name, description = '', examDate = '', examBlueprint } = req.body as {
-    name?: string;
-    description?: string;
-    examDate?: string;
-    examBlueprint?: ExamBlueprint;
-  };
-  if (!name || !name.trim()) {
-    res.status(400).json({ error: '请填写课程名称' });
-    return;
+/**
+ * Current user's active study shelf courses ("我的复习科目").
+ */
+router.get('/', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    const includeArchived = req.query.includeArchived === '1';
+    const strictShelf = req.query.shelfOnly === '1';
+    res.json(listShelfCoursesForUser(user, includeArchived, strictShelf));
+  } catch (err) {
+    next(err);
   }
-
-  const id = uid();
-  const now = nowIso();
-  const bp = examBlueprint || DEFAULT_BLUEPRINT;
-  db.prepare(`
-    INSERT INTO courses (id, name, description, exam_date, exam_blueprint, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-  `).run(id, name.trim(), description.trim(), examDate.trim(), JSON.stringify(bp), now, now);
-
-  const created = db.prepare('SELECT * FROM courses WHERE id = ?').get(id) as Record<string, unknown>;
-  res.status(201).json(serializeCourse(created, userId));
 });
 
-router.post('/demo', requireAdmin, (req, res) => {
-  const userId = getReqUserId(req);
-  const id = createDemoCourse();
-  const created = db.prepare('SELECT * FROM courses WHERE id = ?').get(id) as Record<string, unknown>;
-  res.status(201).json(serializeCourse(created, userId));
-});
-
-router.get('/:id', (req, res) => {
-  const userId = getReqUserId(req);
-  const row = db.prepare('SELECT * FROM courses WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
-  if (!row) {
-    res.status(404).json({ error: '课程不存在' });
-    return;
+/**
+ * Full shelf listing including archived courses (strictly user's personal shelf).
+ */
+router.get('/shelf', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    const includeArchived = req.query.includeArchived !== '0';
+    res.json(listShelfCoursesForUser(user, includeArchived, true));
+  } catch (err) {
+    next(err);
   }
-  res.json(serializeCourse(row, userId));
 });
 
-router.put('/:id', requireAdmin, (req, res) => {
-  const userId = getReqUserId(req);
-  const existing = db.prepare('SELECT * FROM courses WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
-  if (!existing) {
-    res.status(404).json({ error: '课程不存在' });
-    return;
+/**
+ * Course Library search & filtering (public + same school + owned + invited).
+ */
+router.get('/library', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    const q = req.query as Record<string, string | undefined>;
+    res.json(
+      searchCourseLibrary(user, {
+        q: q.q,
+        school: q.school,
+        major: q.major,
+        semester: q.semester,
+        textbook: q.textbook,
+        category: q.category,
+        visibility: q.visibility,
+        onlyMine: q.onlyMine === '1',
+      })
+    );
+  } catch (err) {
+    next(err);
   }
-
-  const { name, description, examDate, examBlueprint, targetScore, examScopeSummary } = req.body as {
-    name?: string;
-    description?: string;
-    examDate?: string;
-    examBlueprint?: ExamBlueprint;
-    targetScore?: number;
-    examScopeSummary?: string;
-  };
-
-  db.prepare(`
-    UPDATE courses
-    SET name = ?, description = ?, exam_date = ?, exam_blueprint = ?, target_score = ?, exam_scope_summary = ?, updated_at = ?
-    WHERE id = ?
-  `).run(
-    name !== undefined ? name.trim() : String(existing.name),
-    description !== undefined ? description.trim() : String(existing.description || ''),
-    examDate !== undefined ? examDate.trim() : String(existing.exam_date || ''),
-    examBlueprint !== undefined ? JSON.stringify(examBlueprint) : String(existing.exam_blueprint),
-    typeof targetScore === 'number' ? Math.max(60, Math.min(100, Math.round(targetScore))) : Number(existing.target_score || 88),
-    examScopeSummary !== undefined ? examScopeSummary.trim() : String(existing.exam_scope_summary || ''),
-    nowIso(),
-    req.params.id
-  );
-
-  const updated = db.prepare('SELECT * FROM courses WHERE id = ?').get(req.params.id) as Record<string, unknown>;
-  res.json(serializeCourse(updated, userId));
 });
 
-router.delete('/:id', requireAdmin, (req, res) => {
-  db.prepare('DELETE FROM courses WHERE id = ?').run(req.params.id);
-  res.json({ ok: true });
+/**
+ * Admin multi-school overview: all courses, publish queue, question share queue, resource & AI usage stats.
+ */
+router.get('/admin/overview', requireAdmin, (req, res, next) => {
+  try {
+    const admin = getReqUser(req);
+    res.json(getAdminCoursesOverview(admin));
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * Join an invite/school course by invite code and add to shelf.
+ */
+router.post('/join-by-invite', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    const { inviteCode = '' } = (req.body || {}) as { inviteCode?: string };
+    res.json(joinCourseByInviteCode(user, inviteCode));
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * Persist drag-and-drop shelf ordering.
+ */
+router.put('/shelf/reorder', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    const { courseIds } = (req.body || {}) as { courseIds?: string[] };
+    if (!Array.isArray(courseIds)) {
+      res.status(400).json({ error: 'courseIds 必须是数组' });
+      return;
+    }
+    res.json(reorderUserShelf(user, courseIds.map(String)));
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * Create a new course:
+ * - Any student can create personal private/invite courses.
+ * - Admin can create public/school/private/invite courses directly.
+ */
+router.post('/', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    const created = createCourseForUser(user, (req.body || {}) as CreateCourseInput);
+    res.status(201).json(created);
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/demo', requireAdmin, (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    const id = createDemoCourse();
+    joinCourseToShelf(user, id);
+    const created = getCourseRowById(id)!;
+    res.status(201).json(serializeCourseForUser(created, user));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/:id/preview', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    res.json(getCoursePreviewForUser(user, req.params.id));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/:id', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    const row = assertCourseAccess(user, req.params.id);
+    res.json(serializeCourseForUser(row, user));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.put('/:id', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    const updated = updateCourseForUser(user, req.params.id, (req.body || {}) as Record<string, unknown>);
+    res.json(updated);
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.delete('/:id', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    assertCourseManage(user, req.params.id);
+    db.prepare('DELETE FROM courses WHERE id = ?').run(req.params.id);
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * Personal shelf actions for a specific course.
+ */
+router.post('/:id/shelf/join', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    res.json(joinCourseToShelf(user, req.params.id));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.delete('/:id/shelf', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    res.json(removeCourseFromShelf(user, req.params.id));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.patch('/:id/shelf', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    res.json(updateShelfPreference(user, req.params.id, (req.body || {}) as Record<string, unknown>));
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * Fork/copy an accessible course into an independent personal private course.
+ */
+router.post('/:id/fork', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    res.status(201).json(forkCourseForUser(user, req.params.id, (req.body || {}) as Record<string, string>));
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * Course publish-to-library workflow.
+ */
+router.post('/:id/publish-request', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    res.json(requestPublishCourseToLibrary(user, req.params.id, (req.body || {}) as Record<string, string>));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/:id/publish-review', requireAdmin, (req, res, next) => {
+  try {
+    const admin = getReqUser(req);
+    const { decision, targetVisibility, note } = (req.body || {}) as {
+      decision?: 'approve' | 'reject';
+      targetVisibility?: 'public' | 'school';
+      note?: string;
+    };
+    if (decision !== 'approve' && decision !== 'reject') {
+      res.status(400).json({ error: 'decision 必须为 approve 或 reject' });
+      return;
+    }
+    res.json(reviewCoursePublishRequest(admin, req.params.id, decision, { targetVisibility, note }));
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * Course member management (for course creator or admin).
+ */
+router.get('/:id/members', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    res.json(listCourseMembersForManager(user, req.params.id));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/:id/members', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    const { userId, memberRole = 'member' } = (req.body || {}) as { userId?: string; memberRole?: 'member' | 'editor' };
+    if (!userId) {
+      res.status(400).json({ error: '请提供 userId' });
+      return;
+    }
+    res.json(addCourseMemberByManager(user, req.params.id, userId, memberRole));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.delete('/:id/members/:memberUserId', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    res.json(removeCourseMemberByManager(user, req.params.id, req.params.memberUserId));
+  } catch (err) {
+    next(err);
+  }
 });
 
 /**
  * Use AI to extract a structured knowledge point map from the course's textbook chapters & key points.
+ * Allowed for course creator/manager OR admin.
  */
-router.post('/:id/extract-knowledge', requireAdmin, async (req, res) => {
+router.post('/:id/extract-knowledge', async (req, res, next) => {
   try {
+    const user = getReqUser(req);
     const courseId = req.params.id;
-    const ctx = buildCourseContext(courseId, { maxTextbookChars: 11000, maxKeyPointsChars: 4000 });
+    assertCourseManage(user, courseId);
+    const ctx = buildCourseContext(courseId, { user, maxTextbookChars: 11000, maxKeyPointsChars: 4000 });
     const chapters = db
       .prepare('SELECT id, title FROM chapters WHERE course_id = ? ORDER BY idx ASC')
       .all(courseId) as Array<{ id: string; title: string }>;
@@ -177,7 +355,7 @@ ${ctx.textbookExcerpt}
   ]
 }`,
       },
-    ], { usageContext: { feature: 'kp_extract', courseId } });
+    ], { usageContext: { userId: user.id, feature: 'kp_extract', courseId } });
 
     const items = Array.isArray(result.knowledgePoints) ? result.knowledgePoints : [];
     const existingNames = new Set(
@@ -205,18 +383,20 @@ ${ctx.textbookExcerpt}
 
     res.json({ ok: true, inserted, totalExtracted: items.length });
   } catch (err) {
-    res.status(500).json({ error: (err as Error).message });
+    next(err);
   }
 });
 
 /**
  * Use AI to parse uploaded question_types / past_exam text into a structured ExamBlueprint.
  */
-router.post('/:id/parse-blueprint', requireAdmin, async (req, res) => {
+router.post('/:id/parse-blueprint', async (req, res, next) => {
   try {
+    const user = getReqUser(req);
     const courseId = req.params.id;
+    assertCourseManage(user, courseId);
     const { rawText } = req.body as { rawText?: string };
-    const ctx = buildCourseContext(courseId);
+    const ctx = buildCourseContext(courseId, { user });
     const sourceText = rawText?.trim() || ctx.questionTypeNotesText || ctx.pastExamStyleText;
 
     if (!sourceText) {
@@ -245,7 +425,7 @@ ${sourceText.slice(0, 4000)}
   "extraInstructions": "总体命题要求"
 }`,
       },
-    ], { usageContext: { feature: 'material_analyze', courseId } });
+    ], { usageContext: { userId: user.id, feature: 'material_analyze', courseId } });
 
     if (!parsed.sections || !Array.isArray(parsed.sections) || parsed.sections.length === 0) {
       throw new Error('未能从文本中识别出有效题型结构');
@@ -259,7 +439,7 @@ ${sourceText.slice(0, 4000)}
 
     res.json({ ok: true, examBlueprint: parsed });
   } catch (err) {
-    res.status(500).json({ error: (err as Error).message });
+    next(err);
   }
 });
 

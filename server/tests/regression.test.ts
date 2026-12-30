@@ -349,8 +349,16 @@ describe('P0: Multi-Account Permission Isolation & Mandatory A/B/C Verification'
     // Mutation isolation 3: Student cannot manage public courses/questions/settings/users
     const bDelPublicQ = await apiReq('DELETE', `/api/questions/${questionIds[0]}`, { token: tokenB });
     assert.equal(bDelPublicQ.status, 403);
-    const bCreateCourse = await apiReq('POST', '/api/courses', { token: tokenB, body: { name: '非法建课' } });
-    assert.equal(bCreateCourse.status, 403);
+    const bCreatePublicCourse = await apiReq('POST', '/api/courses', {
+      token: tokenB,
+      body: { name: '非法公共建课', visibility: 'public' },
+    });
+    assert.equal(bCreatePublicCourse.status, 403);
+    const bEditPublicCourse = await apiReq('PUT', `/api/courses/${courseId}`, {
+      token: tokenB,
+      body: { name: '非法篡改公共课' },
+    });
+    assert.equal(bEditPublicCourse.status, 403);
     const bListUsers = await apiReq('GET', '/api/auth/users', { token: tokenB });
     assert.equal(bListUsers.status, 403);
     const bSettings = await apiReq('GET', '/api/settings', { token: tokenB });

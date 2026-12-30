@@ -29,6 +29,7 @@ import {
 interface MaterialsViewProps {
   course: Course;
   isAdmin?: boolean;
+  canManageCourse?: boolean;
   onCourseUpdated: (course: Course) => void;
 }
 
@@ -46,11 +47,27 @@ const QUESTION_TYPES: QuestionType[] = [
   'material_analysis',
   'code_reading',
   'code_fill',
+  'proof',
 ];
 
-export const MaterialsView: React.FC<MaterialsViewProps> = ({ course, isAdmin = false, onCourseUpdated }) => {
+export const MaterialsView: React.FC<MaterialsViewProps> = ({
+  course,
+  isAdmin = false,
+  canManageCourse = false,
+  onCourseUpdated,
+}) => {
+  const canManageResources = Boolean(isAdmin || canManageCourse);
   const [activeCat, setActiveCat] = useState<MaterialCategory>('textbook');
   const [materials, setMaterials] = useState<MaterialItem[]>([]);
+  const [resourceSummary, setResourceSummary] = useState<{
+    materials: { sharedTextbooks: number; privateTextbooks: number; keyPointsDocs: number; blueprintDocs: number; pastExamDocs: number; myPrivateMaterials: number };
+    questions: { publicQuestions: number; privateQuestions: number; aiQuestions: number; pastExamQuestions: number };
+    chapters: { totalChapters: number; aiGuideChapters: number };
+    knowledgePoints: { totalKps: number; highImportanceKps: number };
+  } | null>(null);
+  const [uploadVisibility, setUploadVisibility] = useState<'course_shared' | 'private'>(
+    canManageResources ? 'course_shared' : 'private'
+  );
   const [uploading, setUploading] = useState(false);
   const [pasteOpen, setPasteOpen] = useState(false);
   const [pasteTitle, setPasteTitle] = useState('');
@@ -74,6 +91,10 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({ course, isAdmin = 
 
   const loadMaterials = () => {
     api.get<MaterialItem[]>(`/api/materials/course/${course.id}`).then(setMaterials).catch(() => {});
+    api
+      .get<typeof resourceSummary>(`/api/materials/course/${course.id}/resources-summary`)
+      .then(setResourceSummary)
+      .catch(() => {});
   };
 
   useEffect(() => {
@@ -109,6 +130,7 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({ course, isAdmin = 
       formData.append('file', file);
       formData.append('category', activeCat);
       formData.append('title', file.name);
+      formData.append('visibility', canManageResources ? uploadVisibility : 'private');
       try {
         const res = await api.post<{ chapterCount: number; ocrQueued?: boolean; ocrTotalPages?: number }>(
           `/api/materials/course/${course.id}/upload`,
@@ -151,6 +173,7 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({ course, isAdmin = 
         category: activeCat,
         title: pasteTitle.trim() || `${MATERIAL_CATEGORY_META[activeCat].label}（粘贴）`,
         rawText: pasteText,
+        visibility: canManageResources ? uploadVisibility : 'private',
       });
       setPasteOpen(false);
       setPasteTitle('');
@@ -254,11 +277,32 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({ course, isAdmin = 
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-xl font-bold text-slate-900">资料中心与试卷题型蓝图</h1>
+        <h1 className="text-xl font-bold text-slate-900">课程知识库、题库资源与试卷蓝图</h1>
         <p className="text-sm text-slate-500 mt-1">
-          支持上传 <span className="font-medium text-slate-700">文字 PDF / 扫描图片 PDF（自动中文 OCR）/ PPTX / DOCX / Markdown / TXT / 拍照图片</span> 或直接粘贴文本。
+          支持上传 <span className="font-medium text-slate-700">文字 PDF / 扫描图片 PDF（自动中文 OCR）/ PPTX / DOCX / Markdown / TXT / 拍照图片</span> 或直接粘贴文本；个人上传的资料默认仅自己可见，不会泄露给其他用户。
         </p>
       </div>
+
+      {/* Course Knowledge & Question Bank Resource Overview */}
+      {resourceSummary && (
+        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2">
+          {[
+            { label: '共享教材', value: resourceSummary.materials.sharedTextbooks, cls: 'text-indigo-700' },
+            { label: '私人资料', value: resourceSummary.materials.myPrivateMaterials, cls: 'text-slate-700' },
+            { label: '老师重点', value: resourceSummary.materials.keyPointsDocs, cls: 'text-amber-700' },
+            { label: '历年真题卷', value: resourceSummary.materials.pastExamDocs, cls: 'text-rose-700' },
+            { label: '公共题库', value: resourceSummary.questions.publicQuestions, cls: 'text-emerald-700' },
+            { label: '个人题库', value: resourceSummary.questions.privateQuestions, cls: 'text-violet-700' },
+            { label: 'AI精讲/题', value: `${resourceSummary.chapters.aiGuideChapters}/${resourceSummary.questions.aiQuestions}`, cls: 'text-sky-700' },
+            { label: '知识点图谱', value: resourceSummary.knowledgePoints.totalKps, cls: 'text-indigo-700' },
+          ].map((item) => (
+            <div key={item.label} className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-center shadow-xs">
+              <div className={`text-sm font-extrabold ${item.cls}`}>{item.value}</div>
+              <div className="text-[10px] text-slate-400 mt-0.5">{item.label}</div>
+            </div>
+          ))}
+        </div>
+      )}
 
       {statusMsg && (
         <div
@@ -315,39 +359,49 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({ course, isAdmin = 
             </h2>
             <p className="text-xs text-slate-500">{MATERIAL_CATEGORY_META[activeCat].subtitle}</p>
           </div>
-          {isAdmin ? (
-            <div className="flex items-center gap-2.5">
-              <button
-                onClick={() => setPasteOpen(true)}
-                className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+          <div className="flex flex-wrap items-center gap-2">
+            {canManageResources ? (
+              <select
+                value={uploadVisibility}
+                onChange={(e) => setUploadVisibility(e.target.value as 'course_shared' | 'private')}
+                className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs text-slate-700"
+                title="选择上传资料的可见范围"
               >
-                <ClipboardPaste className="h-4 w-4" />
-                直接粘贴文本
-              </button>
-              <label
-                data-ai-target="upload-material-btn"
-                className="cursor-pointer inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700"
-              >
-                {uploading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
-                上传文件 (可多选)
-                <input
-                  type="file"
-                  multiple
-                  accept=".pdf,.docx,.pptx,.md,.markdown,.txt,.tex,.png,.jpg,.jpeg,.webp"
-                  className="hidden"
-                  disabled={uploading}
-                  onChange={(e) => {
-                    handleFileUpload(e.target.files);
-                    e.target.value = '';
-                  }}
-                />
-              </label>
-            </div>
-          ) : (
-            <span className="rounded-lg bg-slate-100 px-3 py-1.5 text-xs text-slate-500">
-              共享课程资料由管理员统一维护，你可自由阅读原版 PDF 与提取文字
-            </span>
-          )}
+                <option value="course_shared">可见范围：课程共享</option>
+                <option value="private">可见范围：仅自己私有</option>
+              </select>
+            ) : (
+              <span className="rounded-lg bg-slate-100 px-2.5 py-1.5 text-[11px] text-slate-600">
+                普通成员上传默认仅自己可见（私有资料）
+              </span>
+            )}
+            <button
+              onClick={() => setPasteOpen(true)}
+              data-testid="materials-paste-btn"
+              className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <ClipboardPaste className="h-4 w-4" />
+              直接粘贴文本
+            </button>
+            <label
+              data-ai-target="upload-material-btn"
+              className="cursor-pointer inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
+            >
+              {uploading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
+              上传文件 (可多选)
+              <input
+                type="file"
+                multiple
+                accept=".pdf,.docx,.pptx,.md,.markdown,.txt,.tex,.png,.jpg,.jpeg,.webp"
+                className="hidden"
+                disabled={uploading}
+                onChange={(e) => {
+                  handleFileUpload(e.target.files);
+                  e.target.value = '';
+                }}
+              />
+            </label>
+          </div>
         </div>
 
         {/* File List */}
@@ -374,6 +428,15 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({ course, isAdmin = 
                           {m.file_type}
                         </span>
                         <span className="text-sm font-semibold text-slate-800 truncate">{m.title}</span>
+                        {m.visibility === 'private' ? (
+                          <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600">
+                            仅自己可见
+                          </span>
+                        ) : (
+                          <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700">
+                            课程共享
+                          </span>
+                        )}
                         {isOcrActive && (
                           <span className="inline-flex items-center gap-1 rounded-md bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-[11px] font-semibold text-indigo-700">
                             <Loader2 className="h-3 w-3 animate-spin" />
@@ -399,7 +462,7 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({ course, isAdmin = 
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      {isAdmin && m.category === 'past_exam' && (
+                      {canManageResources && m.category === 'past_exam' && (
                         <button
                           onClick={() => handleExtractQuestions(m.id)}
                           disabled={extractingId === m.id || isOcrActive}
@@ -436,7 +499,7 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({ course, isAdmin = 
                           )}
                         </>
                       )}
-                      {isAdmin && isOcrActive && (
+                      {canManageResources && isOcrActive && (
                         <button
                           onClick={async () => {
                             await api.post(`/api/materials/${m.id}/stop-ocr`, {});
@@ -453,7 +516,7 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({ course, isAdmin = 
                       >
                         <Eye className="h-3.5 w-3.5" /> 查看文字
                       </button>
-                      {isAdmin && (
+                      {(canManageResources || m.canManage) && (
                         <button
                           onClick={() => handleDeleteMaterial(m.id)}
                           className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"

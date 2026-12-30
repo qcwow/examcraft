@@ -42,11 +42,22 @@ interface UpstreamAttemptResult {
   attemptStarted: number;
 }
 
+function isSignalTimeout(signal?: AbortSignal): boolean {
+  const reason = signal?.reason as { name?: string } | undefined;
+  return Boolean(signal?.aborted && reason?.name === 'TimeoutError');
+}
+
+function createSignalError(signal?: AbortSignal, fallbackMessage = '任务已取消'): Error {
+  const reason = signal?.reason;
+  if (reason instanceof Error) return reason;
+  const err = new Error(fallbackMessage);
+  err.name = isSignalTimeout(signal) ? 'TimeoutError' : 'AbortError';
+  return err;
+}
+
 function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) {
-    const err = new Error('用户已停止生成');
-    err.name = 'AbortError';
-    return Promise.reject(err);
+    return Promise.reject(createSignalError(signal, '用户已停止生成'));
   }
   return new Promise<void>((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -55,9 +66,7 @@ function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
     }, ms);
     const onAbort = () => {
       clearTimeout(timer);
-      const err = new Error('用户已停止生成');
-      err.name = 'AbortError';
-      reject(err);
+      reject(createSignalError(signal, '用户已停止生成'));
     };
     signal?.addEventListener('abort', onAbort, { once: true });
   });
@@ -83,9 +92,7 @@ async function fetchWithRetry(
     const attemptNo = attempt + 1;
     const attemptStarted = Date.now();
     if (options?.externalSignal?.aborted) {
-      const abortErr = new Error('用户已停止生成');
-      abortErr.name = 'AbortError';
-      throw abortErr;
+      throw createSignalError(options.externalSignal, '用户已停止生成');
     }
 
     try {
@@ -168,9 +175,7 @@ export async function chatCompletion(
   }
 
   if (options?.signal?.aborted) {
-    const abortErr = new Error('任务已取消');
-    abortErr.name = 'AbortError';
-    throw abortErr;
+    throw createSignalError(options.signal);
   }
 
   const cfg = assertAIConfigured(options?.overrideSettings);
@@ -265,8 +270,9 @@ async function chatCompletionInner(
     );
   } catch (err) {
     const e = err as Error;
-    const isAborted = Boolean(options?.signal?.aborted) || e.name === 'AbortError';
-    const isTimeout = !isAborted && (e.name === 'TimeoutError' || /timeout/i.test(e.message));
+    const signalTimedOut = isSignalTimeout(options?.signal);
+    const isAborted = !signalTimedOut && (Boolean(options?.signal?.aborted) || e.name === 'AbortError');
+    const isTimeout = signalTimedOut || (!isAborted && (e.name === 'TimeoutError' || /timeout/i.test(e.message)));
     recordAiUsageLog({
       requestId: uid(),
       userId: ctx.userId,
@@ -279,7 +285,7 @@ async function chatCompletionInner(
       isStream: false,
       attemptNo: 1,
       status: isAborted ? 'aborted' : isTimeout ? 'timeout' : 'error',
-      errorMessage: e.message,
+      errorMessage: signalTimedOut ? createSignalError(options?.signal).message : e.message,
       durationMs: Date.now() - started,
     });
     if (isAborted) {
@@ -289,7 +295,13 @@ async function chatCompletionInner(
     }
     console.error(`[AI] Fetch failed after ${Date.now() - started}ms:`, e.message);
     if (isTimeout) {
-      throw new Error(`请求上游 AI 接口超时（超过 ${Math.round(timeoutMs / 1000)} 秒无响应），可能是当前模型排队拥堵或接口地址不可达，请稍后重试或检查模型名/Base URL。`);
+      const timeoutErr = new Error(
+        signalTimedOut
+          ? createSignalError(options?.signal).message
+          : `请求上游 AI 接口超时（超过 ${Math.round(timeoutMs / 1000)} 秒无响应），可能是当前模型排队拥堵或接口地址不可达，请稍后重试或检查模型名/Base URL。`
+      );
+      timeoutErr.name = 'TimeoutError';
+      throw timeoutErr;
     }
     throw new Error(`无法连接 AI 接口 (${endpoint}): ${e.message}`);
   }
@@ -334,8 +346,9 @@ async function chatCompletionInner(
         attemptStarted = retryRes.attemptStarted;
       } catch (retryErr) {
         const e = retryErr as Error;
-        const isAborted = Boolean(options?.signal?.aborted) || e.name === 'AbortError';
-        const isTimeout = !isAborted && (e.name === 'TimeoutError' || /timeout/i.test(e.message));
+        const signalTimedOut = isSignalTimeout(options?.signal);
+        const isAborted = !signalTimedOut && (Boolean(options?.signal?.aborted) || e.name === 'AbortError');
+        const isTimeout = signalTimedOut || (!isAborted && (e.name === 'TimeoutError' || /timeout/i.test(e.message)));
         recordAiUsageLog({
           requestId: uid(),
           userId: ctx.userId,
@@ -348,13 +361,16 @@ async function chatCompletionInner(
           isStream: false,
           attemptNo: attemptNo + 1,
           status: isAborted ? 'aborted' : isTimeout ? 'timeout' : 'error',
-          errorMessage: e.message,
+          errorMessage: signalTimedOut ? createSignalError(options?.signal).message : e.message,
           durationMs: Date.now() - attemptStarted,
         });
         if (isAborted) {
           const abortErr = new Error('任务已取消');
           abortErr.name = 'AbortError';
           throw abortErr;
+        }
+        if (isTimeout) {
+          throw createSignalError(options?.signal, e.message);
         }
         throw retryErr;
       }
@@ -404,8 +420,9 @@ async function chatCompletionInner(
     rawBody = await response.text();
   } catch (err) {
     const e = err as Error;
-    const isAborted = Boolean(options?.signal?.aborted) || e.name === 'AbortError';
-    const isTimeout = !isAborted && (e.name === 'TimeoutError' || /timeout/i.test(e.message));
+    const signalTimedOut = isSignalTimeout(options?.signal);
+    const isAborted = !signalTimedOut && (Boolean(options?.signal?.aborted) || e.name === 'AbortError');
+    const isTimeout = signalTimedOut || (!isAborted && (e.name === 'TimeoutError' || /timeout/i.test(e.message)));
     recordAiUsageLog({
       requestId: uid(),
       userId: ctx.userId,
@@ -418,7 +435,7 @@ async function chatCompletionInner(
       isStream: false,
       attemptNo,
       status: isAborted ? 'aborted' : isTimeout ? 'timeout' : 'error',
-      errorMessage: e.message,
+      errorMessage: signalTimedOut ? createSignalError(options?.signal).message : e.message,
       durationMs: Date.now() - attemptStarted,
     });
     if (isAborted) {
@@ -427,7 +444,13 @@ async function chatCompletionInner(
       throw abortErr;
     }
     if (isTimeout) {
-      throw new Error(`上游 AI 服务器已接收请求，但等待模型生成超时（>${Math.round(timeoutMs / 1000)}s），请稍后重试。`);
+      const timeoutErr = new Error(
+        signalTimedOut
+          ? createSignalError(options?.signal).message
+          : `上游 AI 服务器已接收请求，但等待模型生成超时（>${Math.round(timeoutMs / 1000)}s），请稍后重试。`
+      );
+      timeoutErr.name = 'TimeoutError';
+      throw timeoutErr;
     }
     throw err;
   }
@@ -516,9 +539,7 @@ export async function streamChatCompletion(
   options?: StreamChatOptions
 ): Promise<string> {
   if (options?.signal?.aborted) {
-    const abortErr = new Error('任务已取消');
-    abortErr.name = 'AbortError';
-    throw abortErr;
+    throw createSignalError(options.signal);
   }
 
   const cfg = assertAIConfigured(options?.overrideSettings);
@@ -924,6 +945,7 @@ export const QUESTION_TYPE_LABELS: Record<string, string> = {
   material_analysis: '材料分析题（多问）',
   code_reading: '程序阅读写结果题',
   code_fill: '程序填空题',
+  proof: '证明题',
 };
 
 export const STEM_SYSTEM_PROMPT = `你是一位顶尖高校理工科与计算机科学金牌教授兼期末复习总教练。

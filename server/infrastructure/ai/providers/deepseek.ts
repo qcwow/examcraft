@@ -106,6 +106,34 @@ function normalizeOpenAIUsage(rawUsage: unknown): NormalizedProviderUsage {
   };
 }
 
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    const reason = signal.reason;
+    if (reason instanceof Error) return Promise.reject(reason);
+    const err = new Error('用户已停止生成');
+    err.name = 'AbortError';
+    return Promise.reject(err);
+  }
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      const reason = signal?.reason;
+      if (reason instanceof Error) {
+        reject(reason);
+        return;
+      }
+      const err = new Error('用户已停止生成');
+      err.name = 'AbortError';
+      reject(err);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 async function fetchOpenAIWithRetry(
   url: string,
   buildInit: () => RequestInit,
@@ -120,6 +148,8 @@ async function fetchOpenAIWithRetry(
     const attemptNo = attempt + 1;
     const attemptStarted = Date.now();
     if (externalSignal?.aborted) {
+      const reason = externalSignal.reason;
+      if (reason instanceof Error) throw reason;
       const err = new Error('用户已停止生成');
       err.name = 'AbortError';
       throw err;
@@ -135,7 +165,7 @@ async function fetchOpenAIWithRetry(
           errorMessage: sanitizeProviderError(`HTTP ${resp.status}: ${errBody}`, secretKey),
         });
         const delayMs = 800 * Math.pow(2, attempt) + Math.floor(Math.random() * 300);
-        await new Promise((r) => setTimeout(r, delayMs));
+        await sleepWithAbort(delayMs, externalSignal);
         continue;
       }
       return { response: resp, attemptNo, attemptStarted };
@@ -152,7 +182,7 @@ async function fetchOpenAIWithRetry(
           errorMessage: sanitizeProviderError(e.message, secretKey),
         });
         const delayMs = 800 * Math.pow(2, attempt) + Math.floor(Math.random() * 300);
-        await new Promise((r) => setTimeout(r, delayMs));
+        await sleepWithAbort(delayMs, externalSignal);
         continue;
       }
       throw err;

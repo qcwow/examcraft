@@ -51,8 +51,17 @@ export async function gradeSingleAnswer(params: {
   userImageData?: string;
   userDiagramCode?: string;
   subAnswers?: Record<string, string>;
+  signal?: AbortSignal;
+  timeoutMs?: number;
 }): Promise<GradeOutcome> {
-  const { question, userAnswer, maxScore, courseName, userImageData, userDiagramCode, subAnswers } = params;
+  const { question, userAnswer, maxScore, courseName, userImageData, userDiagramCode, subAnswers, signal, timeoutMs } = params;
+  if (signal?.aborted) {
+    const reason = signal.reason;
+    if (reason instanceof Error) throw reason;
+    const err = new Error('阅卷任务已取消');
+    err.name = 'AbortError';
+    throw err;
+  }
   const safeMax = Math.max(0.5, Number(maxScore) || 10);
   const trimmedAns = (userAnswer || '').trim();
   const hasDiagramOrImage = Boolean(userImageData?.trim() || userDiagramCode?.trim());
@@ -191,7 +200,7 @@ ${subAnswerText}
 }`),
         },
       ],
-      { usageContext: { feature: 'subjective_grade', courseId: question.courseId, questionId: question.id } }
+      { signal, timeoutMs, usageContext: { feature: 'subjective_grade', courseId: question.courseId, questionId: question.id } }
     );
 
     return validateMaterialAnalysisGradePayload({
@@ -245,13 +254,65 @@ ${userDiagramCode || '（无）'}
         { role: 'system', content: STEM_SYSTEM_PROMPT },
         { role: 'user', content: withPhoto(textPrompt) },
       ],
-      { usageContext: { feature: 'subjective_grade', courseId: question.courseId, questionId: question.id } }
+      { signal, timeoutMs, usageContext: { feature: 'subjective_grade', courseId: question.courseId, questionId: question.id } }
     );
 
     return validateSubjectiveGradePayload({
       raw: graded,
       maxScore: safeMax,
       passThresholdRatio: 0.75,
+      fallbackReview: question.explanation,
+      hasPhoto: Boolean(userImageData),
+    });
+  }
+
+  if (question.type === 'proof') {
+    const textPrompt = `请作为《${courseName}》期末数学与理论证明阅卷教授，严格且公正地按采分点批改学生的证明过程。
+【满分】${safeMax} 分
+【证明题干】
+${question.stem}
+
+【标准参考证明】
+${question.answer}
+
+【预设采分点】
+${question.rubric.length > 0 ? question.rubric.map((r, i) => `${i + 1}. ${r}`).join('\n') : '按前提条件/符号设定、核心不等式或引理应用、关键代数/逻辑推演、结论闭合与边界情况讨论分配满分'}
+
+【涉及知识点】
+${question.knowledgePoints.join('、') || '见题干'}
+
+【学生证明作答】
+${trimmedAns || '（无文字作答，请结合手写图片批改）'}
+
+评分原则：
+- 数学证明允许任何逻辑等价且严密的正确证法（例如反证法、数学归纳法、配方法、一阶/二阶判据等价转化等），不必与参考答案逐字相同。
+- 重点核查逻辑严密性：前提假设是否缺失（如凸性/光滑性/对称正定/独立同分布/权重非负且和为1）、不等号方向是否正确、归纳奠基与边界情形（如 $s=0$）是否遗漏、是否存在循环论证或跳步。
+- 过程分：方向与核心引理正确但中间细节有小瑕疵或略去边界讨论的，应按采分点给予合理过程分。
+- earnedScore 必须在 [0, ${safeMax}] 之间，保留最多 0.5 分粒度；若 earnedScore >= ${safeMax * 0.8} 则 isCorrect 为 true，否则为 false。
+
+严格返回 JSON：
+{
+  "earnedScore": 0,
+  "isCorrect": false,
+  "feedbackMarkdown": "逐项点评证明思路正确处、逻辑漏洞、跳步或遗漏的前提/边界条件（支持 Markdown 与 LaTeX）",
+  "rubricBreakdown": [
+    { "point": "采分点描述", "earned": 2, "max": 3, "comment": "得分/扣分原因" }
+  ],
+  "knowledgeReviewMarkdown": "本题核心定理/证明套路与高频反例/易错前提总结"
+}`;
+
+    const graded = await chatJSON<unknown>(
+      [
+        { role: 'system', content: STEM_SYSTEM_PROMPT },
+        { role: 'user', content: withPhoto(textPrompt) },
+      ],
+      { signal, timeoutMs, usageContext: { feature: 'subjective_grade', courseId: question.courseId, questionId: question.id } }
+    );
+
+    return validateSubjectiveGradePayload({
+      raw: graded,
+      maxScore: safeMax,
+      passThresholdRatio: 0.8,
       fallbackReview: question.explanation,
       hasPhoto: Boolean(userImageData),
     });
@@ -315,7 +376,7 @@ ${trimmedAns}
 }`),
       },
     ],
-    { usageContext: { feature: 'subjective_grade', courseId: question.courseId, questionId: question.id } }
+    { signal, timeoutMs, usageContext: { feature: 'subjective_grade', courseId: question.courseId, questionId: question.id } }
   );
 
   return validateSubjectiveGradePayload({

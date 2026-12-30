@@ -63,7 +63,7 @@ async function parsePptxBuffer(buffer: Buffer): Promise<{ text: string; slides: 
     const paragraphs = xml.match(/<a:p\b[^>]*>[\s\S]*?<\/a:p>/g) || [];
     const lines: string[] = [];
     for (const p of paragraphs) {
-      const runs = p.match(/<a:t[^>]*>([\s\S]*?)<\/a:t>/g) || [];
+      const runs = p.match(/<(?:a:t|m:t)[^>]*>([\s\S]*?)<\/(?:a:t|m:t)>/g) || [];
       const line = runs
         .map((r) => decodeXmlEntities(r.replace(/<[^>]+>/g, '')))
         .join('')

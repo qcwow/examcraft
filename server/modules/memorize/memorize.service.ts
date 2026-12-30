@@ -229,7 +229,7 @@ export function reviewFlashcardForUser(
     ease = Math.min(3.0, ease + 0.1);
   }
 
-  const examDate = findCourseExamDate(String(card.course_id));
+  const examDate = findCourseExamDate(String(card.course_id), userId);
   const nowMs = Date.now();
   let nextMs = nowMs + intervalDays * 86400000;
   if (examDate) {

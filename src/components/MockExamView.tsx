@@ -18,6 +18,10 @@ import {
   Eye,
   MessageSquareText,
   AlertTriangle,
+  Share2,
+  Library,
+  ShieldCheck,
+  Coins,
 } from 'lucide-react';
 import {
   examApi,
@@ -31,12 +35,15 @@ import {
   type ExamSnapshotData,
   type LatestServerDraft,
   type MockPreflightResult,
+  type ExamPublishPreflightResult,
 } from '../features/exam';
 import {
   QUESTION_TYPE_META,
   type Course,
   type ExamDetail,
   type ExamListItem,
+  type ExamTemplateItemSummary,
+  type QuestionSharePolicy,
 } from '../types';
 import { RichContent } from './RichContent';
 import { AnswerPhoto, ReferenceDiagram } from './AnswerMedia';
@@ -65,15 +72,26 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
   onGoMaterials,
 }) => {
   const [exams, setExams] = useState<ExamListItem[]>([]);
+  const [templates, setTemplates] = useState<ExamTemplateItemSummary[]>([]);
   const [activeExam, setActiveExam] = useState<ExamDetail | null>(null);
 
   // Generator options
   const [customTitle, setCustomTitle] = useState('');
   const [sourceMode, setSourceMode] = useState<'ai_fresh' | 'hybrid' | 'bank_only'>('hybrid');
+  const [sharePolicy, setSharePolicy] = useState<QuestionSharePolicy>('course_shared');
   const [timingMode, setTimingMode] = useState<'timed' | 'untimed'>('timed');
   const [preferUnpracticed, setPreferUnpracticed] = useState(true);
   const [preflight, setPreflight] = useState<MockPreflightResult | null>(null);
   const [generating, setGenerating] = useState(false);
+  const [startingTemplateId, setStartingTemplateId] = useState<string | null>(null);
+  const [publishingExamId, setPublishingExamId] = useState<string | null>(null);
+  const [publishGuard, setPublishGuard] = useState<{
+    examId: string;
+    title?: string;
+    preflight: ExamPublishPreflightResult;
+    authorizeChecked: boolean;
+  } | null>(null);
+  const [templateNotice, setTemplateNotice] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [regrading, setRegrading] = useState(false);
   const [savingDraft, setSavingDraft] = useState(false);
@@ -126,6 +144,10 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
     examApi.listByCourse(course.id).then(setExams).catch(() => {});
   };
 
+  const loadTemplates = () => {
+    examApi.listTemplates(course.id).then(setTemplates).catch(() => setTemplates([]));
+  };
+
   const activeExamSessionKey = userId ? `ec_mock_active_${userId}_${course.id}` : null;
 
   const rememberActiveExam = (examId: string | null) => {
@@ -142,6 +164,7 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
     disposeCoordinator();
     setActiveExam(null);
     loadExams();
+    loadTemplates();
     examApi
       .preflight(course.id)
       .then(setPreflight)
@@ -422,14 +445,21 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
   const handleGenerateMock = async () => {
     setGenerating(true);
     setError('');
+    setTemplateNotice('');
     try {
       const res = await examApi.generateMock(course.id, {
         title: customTitle.trim() || undefined,
         sourceMode,
+        sharePolicy,
         timingMode,
         preferUnpracticed,
       });
       setCustomTitle('');
+      if (res.reusedQuestionCount !== undefined || res.generatedQuestionCount !== undefined) {
+        setTemplateNotice(
+          `组卷完成：复用题库 ${res.reusedQuestionCount ?? 0} 题 · AI 新增 ${res.generatedQuestionCount ?? 0} 题 · 本次出题消耗 ${(res.generationTokens ?? 0).toLocaleString()} Tokens`
+        );
+      }
       loadExams();
       onRefreshCourse();
       await openExam(res.id);
@@ -437,6 +467,93 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
       setError((err as Error).message);
     } finally {
       setGenerating(false);
+    }
+  };
+
+  const handlePublishTemplate = async (examId: string, title?: string) => {
+    setPublishingExamId(examId);
+    setError('');
+    setTemplateNotice('');
+    try {
+      const pf = await examApi.publishPreflight(examId);
+      if (!pf.canPublishDirectly) {
+        setPublishGuard({ examId, title, preflight: pf, authorizeChecked: false });
+        return;
+      }
+      const res = await examApi.publishTemplate(examId, title ? { title } : undefined);
+      setTemplateNotice(`已发布至课程模拟试卷库（共 ${res.questionCount} 题 · ${res.totalScore} 分），同课程同学可直接独立开考！`);
+      loadTemplates();
+      onRefreshCourse();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setPublishingExamId(null);
+    }
+  };
+
+  const handleConfirmPublishGuard = async (action: 'replace_with_public' | 'submit_for_review') => {
+    if (!publishGuard) return;
+    if (action === 'submit_for_review' && !publishGuard.authorizeChecked) {
+      setError('请先勾选明确授权确认，再提交私人题目进入超级管理员审核。');
+      return;
+    }
+    setPublishingExamId(publishGuard.examId);
+    setError('');
+    setTemplateNotice('');
+    try {
+      const res = await examApi.publishTemplate(publishGuard.examId, {
+        ...(publishGuard.title ? { title: publishGuard.title } : {}),
+        privateQuestionAction: action,
+        ...(action === 'submit_for_review' ? { authorizePrivateShare: true } : {}),
+      });
+      setPublishGuard(null);
+      if (res.published) {
+        const replacedNote =
+          res.replacedPrivateCount && res.replacedPrivateCount > 0
+            ? `（已用 ${res.replacedPrivateCount} 道同题型公共题替换私人题，原个人试卷与成绩不受影响）`
+            : '';
+        setTemplateNotice(
+          `已发布至课程模拟试卷库（共 ${res.questionCount} 题 · ${res.totalScore} 分）${replacedNote}！`
+        );
+        loadTemplates();
+        onRefreshCourse();
+      } else {
+        setTemplateNotice(
+          res.message ||
+            `已提交 ${res.pendingQuestionCount || 0} 道私人题目至超级管理员审核；审核通过前仍保持私有，通过后即可发布本共享试卷。`
+        );
+      }
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setPublishingExamId(null);
+    }
+  };
+
+  const handleStartFromTemplate = async (tpl: ExamTemplateItemSummary) => {
+    setStartingTemplateId(tpl.id);
+    setError('');
+    setTemplateNotice('');
+    try {
+      const res = await examApi.startFromTemplate(tpl.id, { timingMode });
+      setTemplateNotice(`已从课程试卷库创建独立考试实例《${res.title}》（复用 ${res.reusedQuestionCount} 题 · 0 出题 Token）`);
+      loadExams();
+      loadTemplates();
+      await openExam(res.id);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setStartingTemplateId(null);
+    }
+  };
+
+  const handleToggleTemplateVerify = async (tpl: ExamTemplateItemSummary) => {
+    const next = tpl.verifiedStatus === 'human_verified' ? 'unverified' : 'human_verified';
+    try {
+      await examApi.updateTemplateStatus(tpl.id, next);
+      loadTemplates();
+    } catch (err) {
+      setError((err as Error).message);
     }
   };
 
@@ -632,6 +749,104 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
       : '模拟考试列表与组卷',
   });
 
+  const publishGuardModal = publishGuard ? (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs">
+      <div className="w-full max-w-xl rounded-2xl border border-slate-200 bg-white shadow-2xl overflow-hidden">
+        <div className="border-b border-amber-200 bg-amber-50 px-5 py-4">
+          <div className="flex items-center gap-2 text-amber-900">
+            <AlertTriangle className="h-5 w-5 shrink-0 text-amber-600" />
+            <h3 className="text-sm font-extrabold">
+              检测到本试卷包含 {publishGuard.preflight.unauthorizedPrivateCount} 道私人题目
+            </h3>
+          </div>
+          <p className="mt-1.5 text-xs text-amber-800 leading-relaxed">
+            {publishGuard.preflight.impactSummary}
+          </p>
+        </div>
+
+        <div className="p-5 space-y-4 max-h-[65vh] overflow-y-auto">
+          <div className="rounded-xl border border-slate-200 divide-y divide-slate-100 text-xs">
+            {publishGuard.preflight.privateQuestions.map((pq) => (
+              <div key={pq.examItemId} className="p-3 flex items-start justify-between gap-3">
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-bold text-slate-800">第 {pq.idx + 1} 题</span>
+                    <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600">
+                      {pq.typeLabel}
+                    </span>
+                    <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-800">
+                      {pq.shareStatus === 'pending'
+                        ? '审核中'
+                        : pq.approvedPublicQuestionId
+                          ? '已有已审公共副本'
+                          : '私人题目'}
+                    </span>
+                  </div>
+                  <div className="text-slate-600 truncate">{pq.stemPreview}</div>
+                </div>
+                <span
+                  className={`shrink-0 text-[10px] font-semibold ${
+                    pq.canReplaceWithPublic ? 'text-emerald-700' : 'text-rose-600'
+                  }`}
+                >
+                  {pq.canReplaceWithPublic ? '有公共题可替换' : '暂无同型公共题'}
+                </span>
+              </div>
+            ))}
+          </div>
+
+          <div className="rounded-xl border border-indigo-100 bg-indigo-50/50 p-3.5 space-y-2 text-xs text-slate-700">
+            <div className="font-bold text-indigo-950">可选发布方式（原私人题目、个人历史作答与成绩均完整保留）：</div>
+            <label className="flex items-start gap-2 cursor-pointer pt-1">
+              <input
+                type="checkbox"
+                checked={publishGuard.authorizeChecked}
+                onChange={(e) =>
+                  setPublishGuard((prev) => (prev ? { ...prev, authorizeChecked: e.target.checked } : null))
+                }
+                className="mt-0.5 rounded border-slate-300"
+              />
+              <span>
+                我明确授权将上述私人题目（仅题目本身，不含个人作答、照片、笔记与对话）提交至<strong>超级管理员审核</strong>，审核通过前保持私有。
+              </span>
+            </label>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-end gap-2 border-t border-slate-100 bg-slate-50 px-5 py-3.5 text-xs">
+          <button
+            type="button"
+            onClick={() => setPublishGuard(null)}
+            className="rounded-xl border border-slate-200 bg-white px-3.5 py-2 font-semibold text-slate-600 hover:bg-slate-100"
+          >
+            取消发布
+          </button>
+          <button
+            type="button"
+            disabled={!publishGuard.preflight.canReplaceAllWithPublic || publishingExamId === publishGuard.examId}
+            onClick={() => void handleConfirmPublishGuard('replace_with_public')}
+            className="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2 font-bold text-emerald-800 hover:bg-emerald-100 disabled:opacity-40"
+            title={
+              publishGuard.preflight.canReplaceAllWithPublic
+                ? '使用同题型公共题目替换私人题并发布共享模板'
+                : '当前公共题库缺少足够的同题型替换题'
+            }
+          >
+            用同题型公共题替换并发布
+          </button>
+          <button
+            type="button"
+            disabled={!publishGuard.authorizeChecked || publishingExamId === publishGuard.examId}
+            onClick={() => void handleConfirmPublishGuard('submit_for_review')}
+            className="rounded-xl bg-indigo-600 px-3.5 py-2 font-bold text-white hover:bg-indigo-700 disabled:opacity-40"
+          >
+            授权并提交超管审核
+          </button>
+        </div>
+      </div>
+    </div>
+  ) : null;
+
   // === VIEW 1: Active Exam Paper (Taking, Read-Only Grading, or Graded Report) ===
   if (activeExam) {
     const isSubmitted = activeExam.status === 'submitted';
@@ -658,8 +873,16 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
             </button>
             <div>
               <h2 className="text-sm font-bold text-slate-900">{activeExam.title}</h2>
-              <div className="text-xs text-slate-500">
-                共 {activeExam.items.length} 题 · 总分 {activeExam.totalScore} 分 · 已答 {answeredCount}/{activeExam.items.length}
+              <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                <span>
+                  共 {activeExam.items.length} 题 · 总分 {activeExam.totalScore} 分 · 已答 {answeredCount}/{activeExam.items.length}
+                </span>
+                {(activeExam.reusedQuestionCount !== undefined || activeExam.generatedQuestionCount !== undefined) && (
+                  <span className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 text-[11px] text-slate-600">
+                    复用 {activeExam.reusedQuestionCount ?? 0} 题 · AI 新增 {activeExam.generatedQuestionCount ?? 0} 题
+                    {(activeExam.generationTokens ?? 0) > 0 && ` · ${(activeExam.generationTokens ?? 0).toLocaleString()} Tokens`}
+                  </span>
+                )}
               </div>
             </div>
           </div>
@@ -734,6 +957,16 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
               </>
             ) : (
               <>
+                <button
+                  type="button"
+                  onClick={() => void handlePublishTemplate(activeExam.id, activeExam.title)}
+                  disabled={publishingExamId === activeExam.id}
+                  data-testid="publish-active-exam-template-btn"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 disabled:opacity-50"
+                >
+                  {publishingExamId === activeExam.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Share2 className="h-3.5 w-3.5" />}
+                  发布到课程试卷库
+                </button>
                 <a
                   href={`/api/exams/${activeExam.id}/export?answers=1`}
                   download={`${activeExam.title}-含解析.md`}
@@ -751,6 +984,15 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
             )}
           </div>
         </div>
+
+        {templateNotice && (
+          <div className="no-print rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-800 flex items-center justify-between gap-2">
+            <span>{templateNotice}</span>
+            <button onClick={() => setTemplateNotice('')} className="text-emerald-600 hover:text-emerald-900 font-semibold">
+              关闭
+            </button>
+          </div>
+        )}
 
         {saveNotice && (
           <div className="no-print rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-2.5 text-xs text-indigo-800 flex items-center justify-between gap-2">
@@ -1380,6 +1622,7 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
             onClearPendingSelection={() => setPendingSelection(null)}
           />
         )}
+        {publishGuardModal}
       </div>
     );
   }
@@ -1460,7 +1703,7 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
-          <div className="md:col-span-4">
+          <div className="md:col-span-3">
             <label className="block text-xs font-medium text-slate-600 mb-1">试卷名称（可选）</label>
             <input
               type="text"
@@ -1471,15 +1714,29 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
             />
           </div>
           <div className="md:col-span-3">
-            <label className="block text-xs font-medium text-slate-600 mb-1">组卷策略</label>
+            <label className="block text-xs font-medium text-slate-600 mb-1">智能组卷模式</label>
             <select
+              data-testid="mock-source-mode-select"
               value={sourceMode}
               onChange={(e) => setSourceMode(e.target.value as typeof sourceMode)}
               className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm bg-white"
             >
-              <option value="hybrid">智能混合组卷（复用题库 + AI补齐）</option>
-              <option value="ai_fresh">AI 全新命制原创模拟卷</option>
-              <option value="bank_only">仅从本地已有题库抽题（免费）</option>
+              <option value="hybrid">智能混合组卷（推荐默认：复用题库 + AI补齐）</option>
+              <option value="bank_only">共享题库组卷（0 出题 Token）</option>
+              <option value="ai_fresh">AI 全新原创组卷</option>
+            </select>
+          </div>
+          <div className="md:col-span-2">
+            <label className="block text-xs font-medium text-slate-600 mb-1">AI 补题归属</label>
+            <select
+              data-testid="mock-share-policy-select"
+              value={sharePolicy}
+              onChange={(e) => setSharePolicy(e.target.value as QuestionSharePolicy)}
+              disabled={sourceMode === 'bank_only'}
+              className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm bg-white disabled:opacity-50"
+            >
+              <option value="course_shared">同课程共享（默认省 Token）</option>
+              <option value="private">仅自己使用（私人题库）</option>
             </select>
           </div>
           <div className="md:col-span-2">
@@ -1489,21 +1746,38 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
               onChange={(e) => setTimingMode(e.target.value as 'timed' | 'untimed')}
               className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm bg-white"
             >
-              <option value="timed">限时模考（持久倒计时）</option>
-              <option value="untimed">自由练习（不限时）</option>
+              <option value="timed">限时模考</option>
+              <option value="untimed">不限时练习</option>
             </select>
           </div>
-          <div className="md:col-span-3">
+          <div className="md:col-span-2">
             <button
               onClick={handleGenerateMock}
               disabled={generating}
-              className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-violet-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-violet-700 disabled:opacity-50"
+              data-testid="mock-generate-btn"
+              className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-violet-600 px-3.5 py-2.5 text-sm font-semibold text-white hover:bg-violet-700 disabled:opacity-50"
             >
               {generating ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
-              {generating ? '正在生成整套试卷...' : '生成并开始模拟考'}
+              {generating ? '组卷中...' : '生成并开考'}
             </button>
           </div>
         </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-indigo-50/60 border border-indigo-100 px-3.5 py-2 text-[11px] text-indigo-800">
+          <span>
+            💡 <strong>AI 费用与共享说明：</strong>
+            优先复用同课程未做过的高质量题库（0 出题 Token），仅缺口部分调用 AI 补题并向发起人计费；默认进入本课程共享候选题库，其他同学复用免重复出题。
+          </span>
+        </div>
+
+        {templateNotice && (
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-800 flex items-center justify-between gap-2">
+            <span>{templateNotice}</span>
+            <button onClick={() => setTemplateNotice('')} className="text-emerald-600 hover:text-emerald-900 font-semibold">
+              关闭
+            </button>
+          </div>
+        )}
 
         {generating && (
           <div className="rounded-xl bg-violet-50 border border-violet-200 px-4 py-3 text-xs text-violet-800">
@@ -1516,10 +1790,103 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
         )}
       </div>
 
+      {/* Shared Course Mock Exam Paper Library */}
+      <div data-testid="course-exam-template-library" className="rounded-2xl border border-slate-200 bg-white overflow-hidden">
+        <div className="border-b border-slate-100 px-6 py-4 flex flex-wrap items-center justify-between gap-2 bg-slate-50/60">
+          <div className="flex items-center gap-2">
+            <Library className="h-4 w-4 text-indigo-600" />
+            <h2 className="text-base font-bold text-slate-900">课程模拟试卷库 ({templates.length})</h2>
+            <span className="rounded-full bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
+              同课程共享 · 独立作答 · 0 出题 Token
+            </span>
+          </div>
+          <span className="text-xs text-slate-500">
+            所有作答、照片、计时与成绩完全个人隔离，正式开考前绝不泄露答案
+          </span>
+        </div>
+
+        {templates.length === 0 ? (
+          <div className="p-8 text-center text-xs text-slate-400">
+            本课程试卷库暂无共享试卷模板。你可以先生成一套模拟卷，点击下方历史记录中的「发布到试卷库」分享给同课程同学复用。
+          </div>
+        ) : (
+          <div className="divide-y divide-slate-100">
+            {templates.map((tpl) => {
+              const diffLabel = tpl.difficultyLabel === 'easy' ? '基础' : tpl.difficultyLabel === 'hard' ? '拔高' : '中等';
+              const srcLabel =
+                tpl.sourceMode === 'bank_only' ? '题库组卷' : tpl.sourceMode === 'ai_fresh' ? 'AI 原创' : '智能混合';
+              const isVerified = tpl.verifiedStatus === 'human_verified' || tpl.verifiedStatus === 'ai_reviewed';
+              return (
+                <div
+                  key={tpl.id}
+                  data-testid={`exam-template-row-${tpl.id}`}
+                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-6 py-4 hover:bg-slate-50/70"
+                >
+                  <div className="space-y-1 min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-sm font-bold text-slate-900">{tpl.title}</span>
+                      {isVerified ? (
+                        <span className="inline-flex items-center gap-0.5 rounded-md bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[10px] font-bold text-emerald-700">
+                          <ShieldCheck className="h-3 w-3" /> {tpl.verifiedStatus === 'human_verified' ? '人工已核验' : 'AI 已复核'}
+                        </span>
+                      ) : (
+                        <span className="rounded-md bg-amber-50 border border-amber-200 px-2 py-0.5 text-[10px] font-semibold text-amber-700">
+                          待核验
+                        </span>
+                      )}
+                      <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
+                        {srcLabel} · {diffLabel}
+                      </span>
+                      {tpl.myAttemptCount > 0 && (
+                        <span className="rounded-md bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
+                          我已考 {tpl.myAttemptCount} 次{tpl.myBestScore !== null ? ` · 最高 ${tpl.myBestScore}/${tpl.totalScore}` : ''}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500">
+                      <span>共 {tpl.questionCount} 题 · 满分 {tpl.totalScore} 分 · 限时 {tpl.durationMinutes} 分钟</span>
+                      <span>已有 {tpl.usageCount} 人次开考</span>
+                      <span>发布者：{tpl.creatorName || '同学共享'}</span>
+                    </div>
+                    {tpl.scopeCoverage && (
+                      <div className="text-[11px] text-slate-400">
+                        考纲覆盖：考纲内 {tpl.scopeCoverage.inScopeCount} 题 · 已核验 {tpl.scopeCoverage.verifiedCount} 题 · 覆盖 {tpl.scopeCoverage.kpCount} 个考点
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    {isAdmin && (
+                      <button
+                        type="button"
+                        onClick={() => void handleToggleTemplateVerify(tpl)}
+                        className="rounded-xl border border-slate-200 px-2.5 py-1.5 text-[11px] font-medium text-slate-600 hover:bg-slate-100"
+                      >
+                        {tpl.verifiedStatus === 'human_verified' ? '取消核验' : '标为已核验'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={startingTemplateId === tpl.id}
+                      data-testid={`start-template-btn-${tpl.id}`}
+                      onClick={() => void handleStartFromTemplate(tpl)}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+                    >
+                      {startingTemplateId === tpl.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+                      开始独立模考
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
       {/* History List */}
       <div className="rounded-2xl border border-slate-200 bg-white overflow-hidden">
         <div className="border-b border-slate-100 px-6 py-4 flex items-center justify-between">
-          <h2 className="text-base font-bold text-slate-900">历史模拟试卷 ({exams.length})</h2>
+          <h2 className="text-base font-bold text-slate-900">我的历史模拟试卷 ({exams.length})</h2>
         </div>
 
         {exams.length === 0 ? (
@@ -1548,13 +1915,40 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
                       </span>
                     )}
                   </div>
-                  <div className="mt-1 text-xs text-slate-400">
-                    共 {ex.question_count} 题 · 限时 {ex.duration_minutes} 分钟 · 创建于{' '}
-                    {new Date(ex.started_at).toLocaleString('zh-CN')}
+                  <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-400">
+                    <span>
+                      共 {ex.question_count} 题 · 限时 {ex.duration_minutes} 分钟 · 创建于{' '}
+                      {new Date(ex.started_at).toLocaleString('zh-CN')}
+                    </span>
+                    {(ex.reused_question_count !== undefined || ex.generated_question_count !== undefined) && (
+                      <span className="inline-flex items-center gap-1 text-[11px] text-slate-500">
+                        <Coins className="h-3 w-3 text-indigo-400" />
+                        复用 {ex.reused_question_count ?? 0} 题 · AI 新增 {ex.generated_question_count ?? 0} 题
+                        {(ex.generation_tokens ?? 0) > 0 ? ` · 出题 ${(ex.generation_tokens ?? 0).toLocaleString()} Tokens` : ' · 0 出题 Token'}
+                      </span>
+                    )}
+                    {ex.template_id && (
+                      <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-600">
+                        来自共享试卷库
+                      </span>
+                    )}
                   </div>
                 </div>
 
                 <div className="flex items-center gap-2">
+                  {!ex.template_id && (
+                    <button
+                      type="button"
+                      disabled={publishingExamId === ex.id}
+                      data-testid={`publish-exam-template-${ex.id}`}
+                      onClick={() => void handlePublishTemplate(ex.id, ex.title)}
+                      className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:border-indigo-300 hover:text-indigo-700 disabled:opacity-50"
+                      title="发布为课程共享试卷模板（不泄露你的个人作答与成绩）"
+                    >
+                      {publishingExamId === ex.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <Share2 className="h-3 w-3" />}
+                      发布到试卷库
+                    </button>
+                  )}
                   <button
                     onClick={() => openExam(ex.id)}
                     className="rounded-xl bg-indigo-50 border border-indigo-200 px-3.5 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-100"
@@ -1585,6 +1979,7 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
           </div>
         )}
       </div>
+      {publishGuardModal}
     </div>
   );
 };

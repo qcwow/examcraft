@@ -1,4 +1,6 @@
+import type { AuthUser } from '../../shared/contracts/index.ts';
 import { db, safeJsonParse, DEFAULT_BLUEPRINT, type ExamBlueprint } from '../db.ts';
+import { assertCourseAccess, getEffectiveCourseConfigForUser, materialVisibilitySql, type CourseRow } from './coursePermissions.ts';
 import { retrieveTopChunks, splitTextIntoChunks, truncateText, type TextChunk } from './retrieval.ts';
 
 export interface CourseContextBundle {
@@ -14,6 +16,8 @@ export interface CourseContextBundle {
 export function buildCourseContext(
   courseId: string,
   options?: {
+    user?: AuthUser;
+    userId?: string;
     chapterIds?: string[];
     query?: string;
     maxTextbookChars?: number;
@@ -21,19 +25,30 @@ export function buildCourseContext(
     maxPastExamChars?: number;
   }
 ): CourseContextBundle {
-  const course = db
-    .prepare('SELECT name, exam_blueprint FROM courses WHERE id = ?')
-    .get(courseId) as { name: string; exam_blueprint: string } | undefined;
+  const course = options?.user
+    ? assertCourseAccess(options.user, courseId)
+    : (db.prepare('SELECT * FROM courses WHERE id = ?').get(courseId) as CourseRow | undefined);
 
   if (!course) {
     throw new Error('课程不存在');
   }
 
-  const blueprint = safeJsonParse<ExamBlueprint>(course.exam_blueprint, DEFAULT_BLUEPRINT);
+  const effectiveUserId = options?.user?.id || options?.userId || '';
+  const blueprint = effectiveUserId
+    ? getEffectiveCourseConfigForUser(effectiveUserId, course).examBlueprint
+    : safeJsonParse<ExamBlueprint>(course.exam_blueprint, DEFAULT_BLUEPRINT);
 
-  const materials = db
-    .prepare('SELECT category, title, raw_text FROM materials WHERE course_id = ? ORDER BY created_at DESC')
-    .all(courseId) as Array<{ category: string; title: string; raw_text: string }>;
+  let materials: Array<{ category: string; title: string; raw_text: string }>;
+  if (effectiveUserId) {
+    const vis = materialVisibilitySql('', effectiveUserId);
+    materials = db
+      .prepare(`SELECT category, title, raw_text FROM materials WHERE course_id = ? AND ${vis.clause} ORDER BY created_at DESC`)
+      .all(courseId, ...vis.params) as Array<{ category: string; title: string; raw_text: string }>;
+  } else {
+    materials = db
+      .prepare("SELECT category, title, raw_text FROM materials WHERE course_id = ? AND (owner_user_id IS NULL OR visibility = 'course_shared') ORDER BY created_at DESC")
+      .all(courseId) as Array<{ category: string; title: string; raw_text: string }>;
+  }
 
   const keyPointsRaw = materials
     .filter((m) => m.category === 'key_points')

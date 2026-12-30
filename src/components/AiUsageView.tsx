@@ -18,6 +18,7 @@ import {
   ChevronRight,
 } from 'lucide-react';
 import { api } from '../lib/api';
+import { formatCurrencyAmount, formatMultiCurrencyText } from '../shared/utils/currency';
 
 interface AiUsageViewProps {
   isAdmin: boolean;
@@ -29,6 +30,8 @@ interface QuotaConfig {
   monthlyTokenLimit: number | null;
   dailyCostLimit: number | null;
   monthlyCostLimit: number | null;
+  dailyCostLimitUsd?: number | null;
+  monthlyCostLimitUsd?: number | null;
   allowBatchGenerate: boolean;
   allowFullMockAi: boolean;
   allowHighCostModel: boolean;
@@ -61,16 +64,44 @@ interface QuotaWarning {
   message: string;
 }
 
+interface ProviderCostMatrixRow {
+  provider: string;
+  label: string;
+  currency: string;
+  todayCost: number;
+  monthCost: number;
+  allTimeCost: number;
+  todayTokens: number;
+  monthTokens: number;
+  allTimeTokens: number;
+  todayCalls: number;
+  monthCalls: number;
+  allTimeCalls: number;
+  todayUnknownCalls: number;
+  monthUnknownCalls: number;
+  allTimeUnknownCalls: number;
+}
+
 interface QuotaStatus {
   quota: QuotaConfig;
   todayTokens: number;
   todayCost: number;
+  todayCostUsd?: number;
+  todayCostByCurrency?: Record<string, number>;
   monthTokens: number;
   monthCost: number;
+  monthCostUsd?: number;
+  monthCostByCurrency?: Record<string, number>;
   remainingDailyTokens: number | null;
   remainingMonthlyTokens: number | null;
   remainingDailyCost: number | null;
   remainingMonthlyCost: number | null;
+  remainingDailyCostUsd?: number | null;
+  remainingMonthlyCostUsd?: number | null;
+  remainingCostByCurrency?: {
+    CNY: { daily: number | null; monthly: number | null };
+    USD: { daily: number | null; monthly: number | null };
+  };
   warnings: QuotaWarning[];
   isBlocked: boolean;
 }
@@ -133,6 +164,7 @@ interface AdminOverviewData {
     allTimeCost: number;
     allTimeCostByCurrency?: Record<string, number>;
     allTimeCalls: number;
+    providerCostMatrix?: ProviderCostMatrixRow[];
   };
   filteredSummary: {
     totalCalls: number;
@@ -231,8 +263,17 @@ interface PersonalUsageData {
     estimatedCost: number;
     costByCurrency?: Record<string, number>;
   };
+  providerCostMatrix?: ProviderCostMatrixRow[];
   quotaStatus: QuotaStatus;
-  byFeature: Array<{ feature: string; label: string; calls: number; totalTokens: number; estimatedCost: number }>;
+  byFeature: Array<{
+    feature: string;
+    label: string;
+    calls: number;
+    unknownCalls?: number;
+    totalTokens: number;
+    estimatedCost: number;
+    costByCurrency?: Record<string, number>;
+  }>;
   dailyTrend: Array<{ date: string; calls: number; totalTokens: number; estimatedCost: number }>;
   recentLogs: UsageLogItem[];
 }
@@ -264,23 +305,83 @@ function fmtNum(n: number | null | undefined): string {
 }
 
 function fmtCost(c: number | null | undefined, currency = 'CNY'): string {
-  if (c === null || c === undefined) return '未知';
-  const sym = currency === 'USD' ? '$' : '¥';
-  if (c === 0) return `${sym}0.0000`;
-  if (c < 0.01) return `${sym}${c.toFixed(5)}`;
-  return `${sym}${c.toFixed(4)}`;
+  return formatCurrencyAmount(c, currency, { precision: 4, unknownLabel: '费用未知' });
 }
 
 /** Formats multi-currency costs separately (CNY & USD are NEVER naively summed). */
-function fmtMultiCurrency(map?: Record<string, number>, fallbackCost?: number): string {
+function fmtMultiCurrency(map?: Record<string, number>, fallbackCost?: number, unknownCalls = 0): string {
   if (map && Object.keys(map).length > 0) {
-    const entries = Object.entries(map).filter(([, v]) => Number.isFinite(v));
-    if (entries.length > 0) {
-      return entries.map(([cur, val]) => fmtCost(val, cur)).join(' + ');
-    }
+    return formatMultiCurrencyText(map, { precision: 4, unknownCalls });
   }
+  if (unknownCalls > 0 && (!fallbackCost || fallbackCost === 0)) return '费用未知';
   return fmtCost(fallbackCost ?? 0, 'CNY');
 }
+
+const ProviderCostTable: React.FC<{
+  title: string;
+  rows: ProviderCostMatrixRow[];
+  showAllTime?: boolean;
+}> = ({ title, rows, showAllTime = true }) => {
+  const renderCell = (amount: number, currency: string, unknownCalls: number) => {
+    if (amount === 0 && unknownCalls > 0) {
+      return <span className="text-amber-700 font-semibold">费用未知</span>;
+    }
+    return (
+      <span className="font-mono font-bold text-slate-900">
+        {formatCurrencyAmount(amount, currency, { precision: 4 })}
+        {unknownCalls > 0 && (
+          <span className="ml-1 text-[10px] font-normal text-amber-600" title={`含 ${unknownCalls} 次用量未知请求`}>
+            (+{unknownCalls}未知)
+          </span>
+        )}
+      </span>
+    );
+  };
+
+  return (
+    <div className="rounded-2xl border border-slate-200 bg-white p-4">
+      <div className="mb-2.5 flex items-center justify-between gap-2">
+        <span className="text-xs font-extrabold text-slate-800">{title}</span>
+        <span className="text-[10px] font-semibold text-slate-400">按供应商独立币种计费</span>
+      </div>
+      <div className="overflow-x-auto">
+        <table className="w-full text-xs">
+          <thead>
+            <tr className="border-b border-slate-100 text-[11px] text-slate-500">
+              <th className="py-1.5 pr-3 text-left font-semibold">模型供应商</th>
+              <th className="py-1.5 px-2 text-right font-semibold">今日费用</th>
+              <th className="py-1.5 px-2 text-right font-semibold">本月费用</th>
+              {showAllTime && <th className="py-1.5 pl-2 text-right font-semibold">累计费用</th>}
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100">
+            {rows.map((r) => (
+              <tr key={`${r.provider}-${r.currency}`}>
+                <td className="py-2 pr-3 font-bold text-slate-800 whitespace-nowrap">
+                  <span>{r.label}</span>
+                  <span className="ml-1.5 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-mono font-semibold text-slate-500">
+                    {r.currency}
+                  </span>
+                </td>
+                <td className="py-2 px-2 text-right whitespace-nowrap">
+                  {renderCell(r.todayCost, r.currency, r.todayUnknownCalls)}
+                </td>
+                <td className="py-2 px-2 text-right whitespace-nowrap">
+                  {renderCell(r.monthCost, r.currency, r.monthUnknownCalls)}
+                </td>
+                {showAllTime && (
+                  <td className="py-2 pl-2 text-right whitespace-nowrap">
+                    {renderCell(r.allTimeCost, r.currency, r.allTimeUnknownCalls)}
+                  </td>
+                )}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+};
 
 const MiniTrendSvg: React.FC<{
   data: Array<{ date: string; value: number; secondary?: number }>;
@@ -462,6 +563,14 @@ export const AiUsageView: React.FC<AiUsageViewProps> = ({ isAdmin }) => {
           monthlyTokenLimit: item.quota.monthlyTokenLimit !== null ? String(item.quota.monthlyTokenLimit) : '',
           dailyCostLimit: item.quota.dailyCostLimit !== null ? String(item.quota.dailyCostLimit) : '',
           monthlyCostLimit: item.quota.monthlyCostLimit !== null ? String(item.quota.monthlyCostLimit) : '',
+          dailyCostLimitUsd:
+            item.quota.dailyCostLimitUsd !== null && item.quota.dailyCostLimitUsd !== undefined
+              ? String(item.quota.dailyCostLimitUsd)
+              : '',
+          monthlyCostLimitUsd:
+            item.quota.monthlyCostLimitUsd !== null && item.quota.monthlyCostLimitUsd !== undefined
+              ? String(item.quota.monthlyCostLimitUsd)
+              : '',
           allowBatchGenerate: item.quota.allowBatchGenerate,
           allowFullMockAi: item.quota.allowFullMockAi,
           allowHighCostModel: item.quota.allowHighCostModel,
@@ -556,6 +665,8 @@ export const AiUsageView: React.FC<AiUsageViewProps> = ({ isAdmin }) => {
         monthlyTokenLimit: d.monthlyTokenLimit === '' ? null : Number(d.monthlyTokenLimit),
         dailyCostLimit: d.dailyCostLimit === '' ? null : Number(d.dailyCostLimit),
         monthlyCostLimit: d.monthlyCostLimit === '' ? null : Number(d.monthlyCostLimit),
+        dailyCostLimitUsd: d.dailyCostLimitUsd === '' ? null : Number(d.dailyCostLimitUsd),
+        monthlyCostLimitUsd: d.monthlyCostLimitUsd === '' ? null : Number(d.monthlyCostLimitUsd),
         allowBatchGenerate: Boolean(d.allowBatchGenerate),
         allowFullMockAi: Boolean(d.allowFullMockAi),
         allowHighCostModel: Boolean(d.allowHighCostModel),
@@ -602,7 +713,7 @@ export const AiUsageView: React.FC<AiUsageViewProps> = ({ isAdmin }) => {
           </div>
         )}
 
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           <div className="rounded-2xl border border-slate-200 bg-white p-4">
             <div className="text-xs font-semibold text-slate-500">今日已用 Token（{personal.todayDate}）</div>
             <div className="mt-1.5 text-2xl font-extrabold text-slate-900">{fmtNum(personal.today.totalTokens)}</div>
@@ -622,34 +733,30 @@ export const AiUsageView: React.FC<AiUsageViewProps> = ({ isAdmin }) => {
           </div>
 
           <div className="rounded-2xl border border-slate-200 bg-white p-4">
-            <div className="text-xs font-semibold text-slate-500">今日 / 本月预估费用（分币种）</div>
-            <div className="mt-1.5 text-base font-extrabold text-emerald-700">
-              {fmtMultiCurrency(personal.today.costByCurrency, personal.today.estimatedCost)}{' '}
-              <span className="text-xs font-normal text-slate-400">/</span>{' '}
-              {fmtMultiCurrency(personal.month.costByCurrency, personal.month.estimatedCost)}
-            </div>
-            <div className="mt-1 text-[11px] text-slate-500">
-              {qs.remainingDailyCost !== null ? `今日剩余 ${fmtCost(qs.remainingDailyCost)}` : '人民币与美元分别展示，不混加'}
-            </div>
-          </div>
-
-          <div className="rounded-2xl border border-slate-200 bg-white p-4">
-            <div className="text-xs font-semibold text-slate-500">今日分服务商消耗</div>
-            <div className="mt-1.5 space-y-1 text-xs">
-              {(['deepseek', 'gemini'] as const).map((pid) => {
-                const hit = personal.today.byProvider?.find((x) => x.provider === pid);
-                return (
-                  <div key={pid} className="flex items-center justify-between">
-                    <span className="font-bold text-slate-700">{pid === 'gemini' ? 'Gemini' : 'DeepSeek'}</span>
-                    <span className="font-mono text-slate-600">
-                      {fmtNum(hit?.totalTokens || 0)} Tok · {fmtMultiCurrency(hit?.costByCurrency, 0)}
-                    </span>
-                  </div>
-                );
-              })}
+            <div className="text-xs font-semibold text-slate-500">个人费用剩余额度（分币种）</div>
+            <div className="mt-2 space-y-1.5 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-slate-600">人民币 (CNY)</span>
+                <span className="font-mono text-slate-800">
+                  日余 {qs.remainingDailyCost !== null ? fmtCost(qs.remainingDailyCost, 'CNY') : '不限'} · 月余{' '}
+                  {qs.remainingMonthlyCost !== null ? fmtCost(qs.remainingMonthlyCost, 'CNY') : '不限'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-slate-600">美元 (USD)</span>
+                <span className="font-mono text-slate-800">
+                  日余 {qs.remainingDailyCostUsd !== null && qs.remainingDailyCostUsd !== undefined ? fmtCost(qs.remainingDailyCostUsd, 'USD') : '不限'} · 月余{' '}
+                  {qs.remainingMonthlyCostUsd !== null && qs.remainingMonthlyCostUsd !== undefined ? fmtCost(qs.remainingMonthlyCostUsd, 'USD') : '不限'}
+                </span>
+              </div>
             </div>
           </div>
         </div>
+
+        <ProviderCostTable
+          title="我的预估费用明细（分供应商 · 分周期）"
+          rows={personal.providerCostMatrix || []}
+        />
 
         <div className="grid gap-4 lg:grid-cols-2">
           <div className="rounded-2xl border border-slate-200 bg-white p-4">
@@ -675,7 +782,7 @@ export const AiUsageView: React.FC<AiUsageViewProps> = ({ isAdmin }) => {
                       <div className="flex items-center justify-between text-xs">
                         <span className="font-semibold text-slate-700">{f.label}</span>
                         <span className="text-slate-500">
-                          {fmtNum(f.totalTokens)} Tokens · {fmtCost(f.estimatedCost)} ({f.calls}次)
+                          {fmtNum(f.totalTokens)} Tokens · {fmtMultiCurrency(f.costByCurrency, f.estimatedCost, f.unknownCalls || 0)} ({f.calls}次)
                         </span>
                       </div>
                       <div className="h-2 rounded-full bg-slate-100 overflow-hidden">
@@ -839,32 +946,19 @@ export const AiUsageView: React.FC<AiUsageViewProps> = ({ isAdmin }) => {
       {isAdmin && (subTab === 'overview' || subTab === 'users') && overview && (
         <>
           {/* Global KPI Row */}
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
             <div className="rounded-2xl border border-slate-200 bg-white p-4">
-              <div className="text-[11px] font-semibold text-slate-500">今日 Token / 分币种预估</div>
+              <div className="text-[11px] font-semibold text-slate-500">今日 Token 消耗</div>
               <div className="mt-1 text-xl font-extrabold text-slate-900">{fmtNum(overview.kpi.todayTokens)}</div>
-              <div className="mt-0.5 text-xs font-bold text-emerald-700">
-                {fmtMultiCurrency(overview.kpi.todayCostByCurrency, overview.kpi.todayCost)}
-              </div>
-              <div className="text-[11px] text-slate-400">{overview.kpi.todayCalls} 次上游调用</div>
+              <div className="text-[11px] text-slate-400">{overview.kpi.todayCalls} 次调用</div>
             </div>
 
             <div className="rounded-2xl border border-slate-200 bg-white p-4">
-              <div className="text-[11px] font-semibold text-slate-500">本月 Token / 分币种预估</div>
+              <div className="text-[11px] font-semibold text-slate-500">本月 Token 消耗</div>
               <div className="mt-1 text-xl font-extrabold text-indigo-700">{fmtNum(overview.kpi.monthTokens)}</div>
-              <div className="mt-0.5 text-xs font-bold text-emerald-700">
-                {fmtMultiCurrency(overview.kpi.monthCostByCurrency, overview.kpi.monthCost)}
+              <div className="text-[11px] text-slate-400">
+                {overview.kpi.monthCalls} 次调用 · 累计 {fmtNum(overview.kpi.allTimeTokens)}
               </div>
-              <div className="text-[11px] text-slate-400">{overview.kpi.monthCalls} 次上游调用</div>
-            </div>
-
-            <div className="rounded-2xl border border-slate-200 bg-white p-4">
-              <div className="text-[11px] font-semibold text-slate-500">累计 Token / 分币种预估</div>
-              <div className="mt-1 text-xl font-extrabold text-slate-900">{fmtNum(overview.kpi.allTimeTokens)}</div>
-              <div className="mt-0.5 text-xs font-bold text-emerald-700">
-                {fmtMultiCurrency(overview.kpi.allTimeCostByCurrency, overview.kpi.allTimeCost)}
-              </div>
-              <div className="text-[11px] text-slate-400">{overview.kpi.allTimeCalls} 次上游调用</div>
             </div>
 
             <div className="rounded-2xl border border-slate-200 bg-white p-4">
@@ -875,18 +969,23 @@ export const AiUsageView: React.FC<AiUsageViewProps> = ({ isAdmin }) => {
               <div className="mt-0.5 text-xs font-semibold text-sky-700">
                 活跃账号 {overview.filteredSummary.activeUsers} 人 · 失败 {overview.filteredSummary.failedCalls} 次
               </div>
-              <div className="text-[11px] text-slate-400">已确认用量 {overview.filteredSummary.confirmedCalls} 次</div>
             </div>
 
             <div className="rounded-2xl border border-slate-200 bg-white p-4">
               <div className="text-[11px] font-semibold text-slate-500">缓存命中率 / 用量未知</div>
               <div className="mt-1 text-xl font-extrabold text-emerald-700">{overview.filteredSummary.cacheHitRate}%</div>
-              <div className="mt-0.5 text-xs text-slate-600">命中 {fmtNum(overview.filteredSummary.cacheHitTokens)} 输入</div>
               <div className="text-[11px] text-amber-700 font-semibold">
-                用量未知请求：{overview.filteredSummary.unknownUsageCalls} 次
+                用量未知：{overview.filteredSummary.unknownUsageCalls} 次
               </div>
             </div>
           </div>
+
+          {overview.kpi.providerCostMatrix && (
+            <ProviderCostTable
+              title="全站预估费用统计（分供应商 · 分周期）"
+              rows={overview.kpi.providerCostMatrix}
+            />
+          )}
 
           {/* Filters */}
           <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-slate-200 bg-white p-3.5 text-xs">
@@ -1632,7 +1731,7 @@ export const AiUsageView: React.FC<AiUsageViewProps> = ({ isAdmin }) => {
                       )}
                     </div>
                     <div className="text-xs text-slate-500">
-                      今日：{fmtNum(q.todayTokens)} Tokens ({fmtCost(q.todayCost)}) ｜ 本月：{fmtNum(q.monthTokens)} Tokens ({fmtCost(q.monthCost)})
+                      今日：{fmtNum(q.todayTokens)} Tokens ({fmtMultiCurrency(q.todayCostByCurrency, q.todayCost)}) ｜ 本月：{fmtNum(q.monthTokens)} Tokens ({fmtMultiCurrency(q.monthCostByCurrency, q.monthCost)})
                     </div>
                   </div>
 
@@ -1664,7 +1763,7 @@ export const AiUsageView: React.FC<AiUsageViewProps> = ({ isAdmin }) => {
                       />
                     </div>
                     <div>
-                      <label className="mb-1 block text-slate-500">每日预估费用上限 (¥)</label>
+                      <label className="mb-1 block text-slate-500">每日人民币上限 (¥)</label>
                       <input
                         type="number"
                         step="0.01"
@@ -1678,7 +1777,7 @@ export const AiUsageView: React.FC<AiUsageViewProps> = ({ isAdmin }) => {
                       />
                     </div>
                     <div>
-                      <label className="mb-1 block text-slate-500">每月预估费用上限 (¥)</label>
+                      <label className="mb-1 block text-slate-500">每月人民币上限 (¥)</label>
                       <input
                         type="number"
                         step="0.01"
@@ -1689,6 +1788,37 @@ export const AiUsageView: React.FC<AiUsageViewProps> = ({ isAdmin }) => {
                           setQuotaDrafts((prev) => ({ ...prev, [q.userId]: { ...prev[q.userId], monthlyCostLimit: e.target.value } }))
                         }
                         className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid gap-2.5 sm:grid-cols-2 text-xs">
+                    <div>
+                      <label className="mb-1 block text-sky-700">每日美元上限 ($ USD)</label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        placeholder="不限制"
+                        value={String(d.dailyCostLimitUsd ?? '')}
+                        onChange={(e) =>
+                          setQuotaDrafts((prev) => ({ ...prev, [q.userId]: { ...prev[q.userId], dailyCostLimitUsd: e.target.value } }))
+                        }
+                        className="w-full rounded-lg border border-sky-200 px-2.5 py-1.5"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-sky-700">每月美元上限 ($ USD)</label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        placeholder="不限制"
+                        value={String(d.monthlyCostLimitUsd ?? '')}
+                        onChange={(e) =>
+                          setQuotaDrafts((prev) => ({ ...prev, [q.userId]: { ...prev[q.userId], monthlyCostLimitUsd: e.target.value } }))
+                        }
+                        className="w-full rounded-lg border border-sky-200 px-2.5 py-1.5"
                       />
                     </div>
                   </div>

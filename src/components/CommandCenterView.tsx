@@ -116,6 +116,8 @@ interface CommandCenterData {
     totalMinutes: number;
     todayTokens?: number;
     todayCost?: number;
+    todayCostByCurrency?: Record<string, number>;
+    todayUnknownCalls?: number;
   };
   lastActivity?: {
     courseId: string;
@@ -252,7 +254,7 @@ function stripDuplicateCoursePrefix(title: string, courseName: string): string {
 
 export const CommandCenterView: React.FC<CommandCenterViewProps> = ({
   activeCourseId,
-  isAdmin = true,
+  isAdmin = false,
   onSelectCourse,
   onJump,
   onRefreshCourses,
@@ -381,7 +383,7 @@ export const CommandCenterView: React.FC<CommandCenterViewProps> = ({
   if (loading && !data) {
     return (
       <div className="flex items-center justify-center py-24 text-slate-400 text-sm">
-        <Loader2 className="h-5 w-5 animate-spin mr-2" /> 正在聚合四科考情与真实作答数据...
+        <Loader2 className="h-5 w-5 animate-spin mr-2" /> 正在聚合我的复习书架考情与真实作答数据...
       </div>
     );
   }

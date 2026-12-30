@@ -96,6 +96,8 @@ export interface UserAiQuota {
   monthlyTokenLimit: number | null;
   dailyCostLimit: number | null;
   monthlyCostLimit: number | null;
+  dailyCostLimitUsd: number | null;
+  monthlyCostLimitUsd: number | null;
   allowBatchGenerate: boolean;
   allowFullMockAi: boolean;
   allowHighCostModel: boolean;
@@ -425,6 +427,7 @@ interface InFlightReservation {
   providerId: string;
   reservedTokens: number;
   reservedCostCny: number;
+  reservedCostUsd: number;
   createdAt: number;
 }
 
@@ -441,6 +444,8 @@ export function getUserQuotaConfig(userId: string): UserAiQuota {
       monthlyTokenLimit: null,
       dailyCostLimit: null,
       monthlyCostLimit: null,
+      dailyCostLimitUsd: null,
+      monthlyCostLimitUsd: null,
       allowBatchGenerate: true,
       allowFullMockAi: true,
       allowHighCostModel: true,
@@ -463,6 +468,8 @@ export function getUserQuotaConfig(userId: string): UserAiQuota {
     monthlyTokenLimit: toNullNum(row.monthly_token_limit),
     dailyCostLimit: toNullNum(row.daily_cost_limit),
     monthlyCostLimit: toNullNum(row.monthly_cost_limit),
+    dailyCostLimitUsd: toNullNum(row.daily_cost_limit_usd),
+    monthlyCostLimitUsd: toNullNum(row.monthly_cost_limit_usd),
     allowBatchGenerate: Boolean(row.allow_batch_generate),
     allowFullMockAi: Boolean(row.allow_full_mock_ai),
     allowHighCostModel: Boolean(row.allow_high_cost_model),
@@ -509,8 +516,10 @@ export function getUserQuotaStatus(userId: string) {
 
   let todayTokens = 0;
   let monthTokens = 0;
-  let todayCost = 0;
-  let monthCost = 0;
+  let todayCost = 0; // CNY only (never mixes USD!)
+  let monthCost = 0; // CNY only (never mixes USD!)
+  let todayCostUsd = 0;
+  let monthCostUsd = 0;
   const todayCostByCurrency: Record<string, number> = {};
   const monthCostByCurrency: Record<string, number> = {};
   const byProvider: Record<
@@ -528,6 +537,7 @@ export function getUserQuotaStatus(userId: string) {
     const c = Number(r.cost || 0);
     todayTokens += t;
     if (cur === 'CNY') todayCost += c;
+    if (cur === 'USD') todayCostUsd += c;
     todayCostByCurrency[cur] = (todayCostByCurrency[cur] || 0) + c;
     if (!byProvider[p]) byProvider[p] = { todayTokens: 0, monthTokens: 0, todayCostByCurrency: {}, monthCostByCurrency: {} };
     byProvider[p].todayTokens += t;
@@ -541,6 +551,7 @@ export function getUserQuotaStatus(userId: string) {
     const c = Number(r.cost || 0);
     monthTokens += t;
     if (cur === 'CNY') monthCost += c;
+    if (cur === 'USD') monthCostUsd += c;
     monthCostByCurrency[cur] = (monthCostByCurrency[cur] || 0) + c;
     if (!byProvider[p]) byProvider[p] = { todayTokens: 0, monthTokens: 0, todayCostByCurrency: {}, monthCostByCurrency: {} };
     byProvider[p].monthTokens += t;
@@ -549,6 +560,7 @@ export function getUserQuotaStatus(userId: string) {
 
   let reservedTokens = 0;
   let reservedCost = 0;
+  let reservedCostUsd = 0;
   const reservedByProvider: Record<string, number> = {};
   const now = Date.now();
   for (const [id, r] of activeReservations.entries()) {
@@ -559,31 +571,39 @@ export function getUserQuotaStatus(userId: string) {
     if (r.userId === userId) {
       reservedTokens += r.reservedTokens;
       reservedCost += r.reservedCostCny;
+      reservedCostUsd += r.reservedCostUsd;
       reservedByProvider[r.providerId] = (reservedByProvider[r.providerId] || 0) + r.reservedTokens;
     }
   }
 
-  const warnings: Array<{ metric: string; level: 80 | 90 | 100; percent: number; message: string }> = [];
-  const checkMetric = (label: string, used: number, limit: number | null, unit: string) => {
+  const warnings: Array<{ metric: string; level: 80 | 90 | 100; percent: number; message: string; currency?: string }> = [];
+  const checkMetric = (label: string, used: number, limit: number | null, unit: string, currency?: string) => {
     if (limit === null || limit <= 0) return;
     const pct = Math.round((used / limit) * 100);
     if (pct >= 100) {
-      warnings.push({ metric: label, level: 100, percent: pct, message: `${label}已达上限 (${pct}%)，已暂停新的 AI 请求` });
+      warnings.push({ metric: label, level: 100, percent: pct, message: `${label}已达上限 (${pct}%)，已暂停对应新的 AI 请求`, currency });
     } else if (pct >= 90) {
-      warnings.push({ metric: label, level: 90, percent: pct, message: `${label}已使用 ${pct}%，即将达到上限 (${limit}${unit})` });
+      warnings.push({ metric: label, level: 90, percent: pct, message: `${label}已使用 ${pct}%，即将达到上限 (${limit}${unit})`, currency });
     } else if (pct >= 80) {
-      warnings.push({ metric: label, level: 80, percent: pct, message: `${label}已使用 ${pct}%` });
+      warnings.push({ metric: label, level: 80, percent: pct, message: `${label}已使用 ${pct}%`, currency });
     }
   };
 
   checkMetric('今日总 Token 额度', todayTokens, quota.dailyTokenLimit, ' Tokens');
   checkMetric('本月总 Token 额度', monthTokens, quota.monthlyTokenLimit, ' Tokens');
-  checkMetric('DeepSeek 今日 Token', byProvider.deepseek.todayTokens, quota.deepseekDailyTokenLimit, ' Tokens');
-  checkMetric('DeepSeek 本月 Token', byProvider.deepseek.monthTokens, quota.deepseekMonthlyTokenLimit, ' Tokens');
-  checkMetric('Gemini 今日 Token', byProvider.gemini.todayTokens, quota.geminiDailyTokenLimit, ' Tokens');
-  checkMetric('Gemini 本月 Token', byProvider.gemini.monthTokens, quota.geminiMonthlyTokenLimit, ' Tokens');
-  checkMetric('今日人民币预估费用额度', todayCost, quota.dailyCostLimit, ' 元');
-  checkMetric('本月人民币预估费用额度', monthCost, quota.monthlyCostLimit, ' 元');
+  checkMetric('DeepSeek 今日 Token', byProvider.deepseek.todayTokens, quota.deepseekDailyTokenLimit, ' Tokens', 'CNY');
+  checkMetric('DeepSeek 本月 Token', byProvider.deepseek.monthTokens, quota.deepseekMonthlyTokenLimit, ' Tokens', 'CNY');
+  checkMetric('Gemini 今日 Token', byProvider.gemini.todayTokens, quota.geminiDailyTokenLimit, ' Tokens', 'USD');
+  checkMetric('Gemini 本月 Token', byProvider.gemini.monthTokens, quota.geminiMonthlyTokenLimit, ' Tokens', 'USD');
+  checkMetric('今日人民币预估费用额度', todayCost, quota.dailyCostLimit, ' 元 (¥)', 'CNY');
+  checkMetric('本月人民币预估费用额度', monthCost, quota.monthlyCostLimit, ' 元 (¥)', 'CNY');
+  checkMetric('今日美元预估费用额度', todayCostUsd, quota.dailyCostLimitUsd, ' 美元 ($)', 'USD');
+  checkMetric('本月美元预估费用额度', monthCostUsd, quota.monthlyCostLimitUsd, ' 美元 ($)', 'USD');
+
+  const remainingDailyCostCny = quota.dailyCostLimit !== null ? Math.max(0, quota.dailyCostLimit - todayCost) : null;
+  const remainingMonthlyCostCny = quota.monthlyCostLimit !== null ? Math.max(0, quota.monthlyCostLimit - monthCost) : null;
+  const remainingDailyCostUsd = quota.dailyCostLimitUsd !== null ? Math.max(0, quota.dailyCostLimitUsd - todayCostUsd) : null;
+  const remainingMonthlyCostUsd = quota.monthlyCostLimitUsd !== null ? Math.max(0, quota.monthlyCostLimitUsd - monthCostUsd) : null;
 
   return {
     quota,
@@ -591,18 +611,27 @@ export function getUserQuotaStatus(userId: string) {
     thisMonth,
     todayTokens,
     todayCost,
+    todayCostUsd,
     todayCostByCurrency,
     monthTokens,
     monthCost,
+    monthCostUsd,
     monthCostByCurrency,
     byProvider,
     reservedTokens,
     reservedCost,
+    reservedCostUsd,
     reservedByProvider,
     remainingDailyTokens: quota.dailyTokenLimit !== null ? Math.max(0, quota.dailyTokenLimit - todayTokens) : null,
     remainingMonthlyTokens: quota.monthlyTokenLimit !== null ? Math.max(0, quota.monthlyTokenLimit - monthTokens) : null,
-    remainingDailyCost: quota.dailyCostLimit !== null ? Math.max(0, quota.dailyCostLimit - todayCost) : null,
-    remainingMonthlyCost: quota.monthlyCostLimit !== null ? Math.max(0, quota.monthlyCostLimit - monthCost) : null,
+    remainingDailyCost: remainingDailyCostCny,
+    remainingMonthlyCost: remainingMonthlyCostCny,
+    remainingDailyCostUsd,
+    remainingMonthlyCostUsd,
+    remainingCostByCurrency: {
+      CNY: { daily: remainingDailyCostCny, monthly: remainingMonthlyCostCny },
+      USD: { daily: remainingDailyCostUsd, monthly: remainingMonthlyCostUsd },
+    },
     warnings,
     isBlocked: warnings.some((w) => w.level === 100),
   };
@@ -654,11 +683,16 @@ export function reserveUserQuota(params: {
     }
   }
 
-  // Global hard quota checks
+  // Global hard quota checks (Token global + strict per-currency CNY/USD cost isolation)
   const effectiveTodayTokens = status.todayTokens + status.reservedTokens;
   const effectiveMonthTokens = status.monthTokens + status.reservedTokens;
-  const effectiveTodayCost = status.todayCost + status.reservedCost;
-  const effectiveMonthCost = status.monthCost + status.reservedCost;
+  const effectiveTodayCostCny = status.todayCost + status.reservedCost;
+  const effectiveMonthCostCny = status.monthCost + status.reservedCost;
+  const effectiveTodayCostUsd = status.todayCostUsd + status.reservedCostUsd;
+  const effectiveMonthCostUsd = status.monthCostUsd + status.reservedCostUsd;
+
+  const pricing = findModelPricing(modelName, prov);
+  const activeCurrency = (pricing?.currency || (prov === 'gemini' ? 'USD' : 'CNY')).toUpperCase();
 
   if (q.dailyTokenLimit !== null && effectiveTodayTokens >= q.dailyTokenLimit) {
     throw new AiQuotaExceededError(
@@ -670,20 +704,33 @@ export function reserveUserQuota(params: {
       `本月 AI Token 额度已用完（已用 ${status.monthTokens} / 上限 ${q.monthlyTokenLimit}）。你仍可继续使用离线复习功能。`
     );
   }
-  if (q.dailyCostLimit !== null && effectiveTodayCost >= q.dailyCostLimit) {
-    throw new AiQuotaExceededError(
-      `今日 AI 预估费用已达上限（已用 ¥${status.todayCost.toFixed(4)} / 上限 ¥${q.dailyCostLimit}），已暂停新的 AI 请求。`
-    );
-  }
-  if (q.monthlyCostLimit !== null && effectiveMonthCost >= q.monthlyCostLimit) {
-    throw new AiQuotaExceededError(
-      `本月 AI 预估费用已达上限（已用 ¥${status.monthCost.toFixed(4)} / 上限 ¥${q.monthlyCostLimit}），已暂停新的 AI 请求。`
-    );
+  if (activeCurrency === 'CNY') {
+    if (q.dailyCostLimit !== null && effectiveTodayCostCny >= q.dailyCostLimit) {
+      throw new AiQuotaExceededError(
+        `今日人民币 (CNY) AI 预估费用已达上限（已用 ¥${status.todayCost.toFixed(4)} / 上限 ¥${q.dailyCostLimit.toFixed(4)}），已暂停人民币计费模型请求。`
+      );
+    }
+    if (q.monthlyCostLimit !== null && effectiveMonthCostCny >= q.monthlyCostLimit) {
+      throw new AiQuotaExceededError(
+        `本月人民币 (CNY) AI 预估费用已达上限（已用 ¥${status.monthCost.toFixed(4)} / 上限 ¥${q.monthlyCostLimit.toFixed(4)}），已暂停人民币计费模型请求。`
+      );
+    }
+  } else if (activeCurrency === 'USD') {
+    if (q.dailyCostLimitUsd !== null && effectiveTodayCostUsd >= q.dailyCostLimitUsd) {
+      throw new AiQuotaExceededError(
+        `今日美元 (USD) AI 预估费用已达上限（已用 $${status.todayCostUsd.toFixed(4)} / 上限 $${q.dailyCostLimitUsd.toFixed(4)}），已暂停美元计费模型请求。`
+      );
+    }
+    if (q.monthlyCostLimitUsd !== null && effectiveMonthCostUsd >= q.monthlyCostLimitUsd) {
+      throw new AiQuotaExceededError(
+        `本月美元 (USD) AI 预估费用已达上限（已用 $${status.monthCostUsd.toFixed(4)} / 上限 $${q.monthlyCostLimitUsd.toFixed(4)}），已暂停美元计费模型请求。`
+      );
+    }
   }
 
   const reserveTokens = Math.max(256, Math.min(4096, params.estimatedReserveTokens || 1024));
-  const pricing = findModelPricing(modelName, prov);
   const reserveCostCny = pricing && pricing.currency === 'CNY' ? (reserveTokens * pricing.outputPer1M) / 1_000_000 : 0;
+  const reserveCostUsd = pricing && pricing.currency === 'USD' ? (reserveTokens * pricing.outputPer1M) / 1_000_000 : 0;
 
   const reservationId = uid();
   activeReservations.set(reservationId, {
@@ -692,6 +739,7 @@ export function reserveUserQuota(params: {
     providerId: prov,
     reservedTokens: reserveTokens,
     reservedCostCny: reserveCostCny,
+    reservedCostUsd: reserveCostUsd,
     createdAt: Date.now(),
   });
 

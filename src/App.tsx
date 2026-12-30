@@ -18,8 +18,17 @@ import {
   Coins,
   PanelLeftClose,
   PanelLeftOpen,
+  Library,
+  Pin,
+  SlidersHorizontal,
+  GripVertical,
 } from 'lucide-react';
-import { resetAuthSessionEpoch, setAuthExpiredListener, StaleSessionError } from './shared/api/client';
+import {
+  resetAuthSessionEpoch,
+  setAdminMismatchListener,
+  setAuthExpiredListener,
+  StaleSessionError,
+} from './shared/api/client';
 import {
   broadcastAuthUser,
   clearLegacyUnscopedKeys,
@@ -31,12 +40,16 @@ import type { AISettings, AuthUser, ControlledUiAction, Course } from './shared/
 import { COURSE_DOT_COLORS, NAV_GROUPS, NAV_ITEMS, type NavTab } from './app/navigation';
 import { useTheme } from './app/hooks/useTheme';
 import { useStudyHeartbeat } from './app/hooks/useStudyHeartbeat';
-import { authApi, ChangePasswordModal, LoginView } from './features/auth';
-import { courseApi, CourseModal } from './features/course';
+import { authApi, AccountSecurityModal, ChangePasswordModal, LoginView } from './features/auth';
+import { courseApi, CourseModal, ShelfCourseSettingsModal } from './features/course';
 import { adminApi, AdminUsersModal, SettingsModal } from './features/admin';
 import { CommandCenterView, studyPlanApi } from './features/study-plan';
 import { GlobalAiTeacher, GlobalSelectionPopover, PageContextProvider } from './features/ai-agent';
+import { formatMultiCurrencyText } from './shared/utils/currency';
 
+const CourseLibraryView = lazy(() => import('./features/course').then((m) => ({ default: m.CourseLibraryView })));
+const QuestionBankView = lazy(() => import('./features/drill').then((m) => ({ default: m.QuestionBankView })));
+const AdminHubView = lazy(() => import('./features/admin').then((m) => ({ default: m.AdminHubView })));
 const MaterialsView = lazy(() => import('./features/materials').then((m) => ({ default: m.MaterialsView })));
 const TextbookView = lazy(() => import('./features/textbook').then((m) => ({ default: m.TextbookView })));
 const DrillView = lazy(() => import('./features/drill').then((m) => ({ default: m.DrillView })));
@@ -51,6 +64,8 @@ const AiUsageView = lazy(() => import('./features/admin').then((m) => ({ default
 interface SidebarLiveMeta {
   todayTokens: number;
   todayCost: number;
+  todayCostByCurrency: Record<string, number>;
+  todayUnknownCalls: number;
   courseBadges: Record<string, { daysLeft: number | null; dueRetestMistakes: number; activeMistakes: number; profileKey: string }>;
 }
 
@@ -60,7 +75,13 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('command');
   const { theme, cycleTheme } = useTheme();
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => localStorage.getItem('ec_sidebar_collapsed') === '1');
-  const [sidebarMeta, setSidebarMeta] = useState<SidebarLiveMeta>({ todayTokens: 0, todayCost: 0, courseBadges: {} });
+  const [sidebarMeta, setSidebarMeta] = useState<SidebarLiveMeta>({
+    todayTokens: 0,
+    todayCost: 0,
+    todayCostByCurrency: {},
+    todayUnknownCalls: 0,
+    courseBadges: {},
+  });
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [aiSettings, setAiSettings] = useState<AISettings | null>(null);
   const [bootstrapping, setBootstrapping] = useState(false);
@@ -73,8 +94,13 @@ export default function App() {
   // Modals
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [courseModalOpen, setCourseModalOpen] = useState(false);
+  const [shelfSettingsCourse, setShelfSettingsCourse] = useState<Course | null>(null);
+  const [dragCourseId, setDragCourseId] = useState<string | null>(null);
   const [usersModalOpen, setUsersModalOpen] = useState(false);
   const [changePwdOpen, setChangePwdOpen] = useState(false);
+  const [securityModalOpen, setSecurityModalOpen] = useState(false);
+  const [logoutError, setLogoutError] = useState<string | null>(null);
+  const [newDeviceNotice, setNewDeviceNotice] = useState(false);
   const [loadingDemo, setLoadingDemo] = useState(false);
 
   // Cross-view deep links
@@ -91,7 +117,13 @@ export default function App() {
     setCourses([]);
     setActiveCourseId(null);
     setActiveTab('command');
-    setSidebarMeta({ todayTokens: 0, todayCost: 0, courseBadges: {} });
+    setSidebarMeta({
+      todayTokens: 0,
+      todayCost: 0,
+      todayCostByCurrency: {},
+      todayUnknownCalls: 0,
+      courseBadges: {},
+    });
     setAiSettings(null);
     setOpenExamId(null);
     setDrillChapterId(null);
@@ -101,8 +133,13 @@ export default function App() {
     setMemorizeMode(undefined);
     setSettingsOpen(false);
     setCourseModalOpen(false);
+    setShelfSettingsCourse(null);
+    setDragCourseId(null);
     setUsersModalOpen(false);
     setChangePwdOpen(false);
+    setSecurityModalOpen(false);
+    setLogoutError(null);
+    setNewDeviceNotice(false);
     setMobileMenuOpen(false);
   };
 
@@ -125,7 +162,12 @@ export default function App() {
   const loadSidebarMeta = () => {
     studyPlanApi
       .getCommandCenter<{
-        studySummary?: { todayTokens?: number; todayCost?: number };
+        studySummary?: {
+          todayTokens?: number;
+          todayCost?: number;
+          todayCostByCurrency?: Record<string, number>;
+          todayUnknownCalls?: number;
+        };
         courses?: Array<{ courseId: string; daysLeft: number | null; dueRetestMistakes: number; activeMistakes: number; profileKey: string }>;
       }>()
       .then((res) => {
@@ -141,6 +183,8 @@ export default function App() {
         setSidebarMeta({
           todayTokens: Number(res.studySummary?.todayTokens || 0),
           todayCost: Number(res.studySummary?.todayCost || 0),
+          todayCostByCurrency: res.studySummary?.todayCostByCurrency || {},
+          todayUnknownCalls: Number(res.studySummary?.todayUnknownCalls || 0),
           courseBadges,
         });
       })
@@ -220,6 +264,12 @@ export default function App() {
       broadcastAuthUser(null);
     });
 
+    setAdminMismatchListener(() => {
+      if (currentUser?.role === 'admin') {
+        void syncAuthStatus();
+      }
+    });
+
     const onStorage = (e: StorageEvent) => {
       if (e.key !== getBroadcastAuthUserKey()) return;
       const incomingUserId = e.newValue;
@@ -233,9 +283,10 @@ export default function App() {
     window.addEventListener('storage', onStorage);
     return () => {
       setAuthExpiredListener(null);
+      setAdminMismatchListener(null);
       window.removeEventListener('storage', onStorage);
     };
-  }, [currentUser?.id]);
+  }, [currentUser?.id, currentUser?.role]);
 
   useStudyHeartbeat({ authenticated, userId: currentUser?.id, courseId: activeCourseId });
 
@@ -245,20 +296,24 @@ export default function App() {
     clearLegacyUnscopedKeys();
   };
 
-  const handleLoginSuccess = async (user: AuthUser) => {
+  const handleLoginSuccess = async (user: AuthUser, meta?: { newDeviceLogin?: boolean }) => {
     setCurrentUser(user);
     setAuthenticated(true);
+    setLogoutError(null);
+    setNewDeviceNotice(Boolean(meta?.newDeviceLogin));
     broadcastAuthUser(user.id);
     await bootstrapData(user);
   };
 
   const handleLogout = async () => {
-    resetAuthSessionEpoch();
+    setLogoutError(null);
     try {
       await authApi.logout();
-    } catch {
-      // ignore network error on logout
+    } catch (err) {
+      setLogoutError(`退出登录失败（服务端会话可能仍有效）：${(err as Error).message || '网络异常'}`);
+      return;
     }
+    resetAuthSessionEpoch();
     clearPersonalUiState();
     clearLegacyUnscopedKeys();
     broadcastAuthUser(null);
@@ -302,6 +357,35 @@ export default function App() {
     if (!confirm('确定删除该科目及其所有资料、题库、精讲与模拟卷记录吗？')) return;
     await courseApi.delete(id);
     await loadCourses();
+  };
+
+  const handleTogglePinCourse = async (course: Course) => {
+    await courseApi.updateShelf(course.id, { isPinned: !course.isPinned });
+    await loadCourses(activeCourseId || undefined);
+  };
+
+  const handleShelfDrop = async (targetId: string) => {
+    if (!dragCourseId || dragCourseId === targetId) {
+      setDragCourseId(null);
+      return;
+    }
+    const ids = courses.map((c) => c.id);
+    const fromIdx = ids.indexOf(dragCourseId);
+    const toIdx = ids.indexOf(targetId);
+    if (fromIdx === -1 || toIdx === -1) {
+      setDragCourseId(null);
+      return;
+    }
+    const reordered = [...courses];
+    const [moved] = reordered.splice(fromIdx, 1);
+    reordered.splice(toIdx, 0, moved);
+    setCourses(reordered);
+    setDragCourseId(null);
+    try {
+      await courseApi.reorderShelf(reordered.map((c) => c.id));
+    } catch {
+      await loadCourses(activeCourseId || undefined);
+    }
   };
 
   const isAiReady = Boolean(
@@ -416,42 +500,64 @@ export default function App() {
                     }`}
                   >
                     {isAdmin && <Shield className="h-2.5 w-2.5" />}
-                    {isAdmin ? '管理员' : '学习者'}
+                    {isAdmin ? '超级管理员' : '学生'}
                   </span>
                 </div>
                 <div className="text-[10px] text-slate-400 font-mono truncate">@{currentUser.username} · 个人数据独立</div>
               </div>
-              <button
-                onClick={() => {
-                  setChangePwdOpen(true);
-                }}
-                className="rounded-lg p-1.5 text-slate-400 hover:bg-white hover:text-indigo-600"
-                title="修改个人密码"
-              >
-                <KeyRound className="h-3.5 w-3.5" />
-              </button>
+              <div className="flex items-center gap-0.5 shrink-0">
+                <button
+                  onClick={() => setSecurityModalOpen(true)}
+                  className="rounded-lg p-1.5 text-slate-400 hover:bg-white hover:text-indigo-600"
+                  title="活跃设备会话与双因素认证"
+                >
+                  <Shield className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  onClick={() => {
+                    setChangePwdOpen(true);
+                  }}
+                  className="rounded-lg p-1.5 text-slate-400 hover:bg-white hover:text-indigo-600"
+                  title="修改个人密码"
+                >
+                  <KeyRound className="h-3.5 w-3.5" />
+                </button>
+              </div>
             </div>
           </div>
         )}
 
-        {/* Course Switcher with Countdown & Mistake Badges */}
+        {/* Personal Study Shelf ("我的复习科目") with Pin, Drag-Sort & Settings */}
         <div className={`${collapsed ? 'px-1.5 py-2' : 'px-3 py-2.5'} border-b border-slate-100`}>
           {!collapsed && (
             <div className="flex items-center justify-between mb-1.5 px-0.5">
-              <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">共享复习科目 ({courses.length})</span>
-              {isAdmin && (
+              <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">我的复习科目 ({courses.length})</span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  onClick={() => {
+                    setActiveTab('library');
+                    setMobileMenuOpen(false);
+                  }}
+                  data-testid="sidebar-library-btn"
+                  className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-slate-500 hover:text-indigo-600"
+                  title="打开课程图书馆"
+                >
+                  <Library className="h-3 w-3" /> 图书馆
+                </button>
                 <button
                   onClick={() => setCourseModalOpen(true)}
+                  data-testid="sidebar-create-course-btn"
                   className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-indigo-600 hover:text-indigo-700"
+                  title="新建我的课程"
                 >
-                  <Plus className="h-3 w-3" /> 新建
+                  <Plus className="h-3 w-3" /> 添加
                 </button>
-              )}
+              </div>
             </div>
           )}
 
           {courses.length > 0 ? (
-            <div className="space-y-1 max-h-40 overflow-y-auto">
+            <div className="space-y-1 max-h-44 overflow-y-auto">
               {courses.map((c) => {
                 const selected = c.id === activeCourseId;
                 const badge = sidebarMeta.courseBadges[c.id];
@@ -484,18 +590,26 @@ export default function App() {
                 return (
                   <div
                     key={c.id}
+                    draggable
+                    onDragStart={() => setDragCourseId(c.id)}
+                    onDragOver={(e) => e.preventDefault()}
+                    onDrop={() => handleShelfDrop(c.id)}
+                    onDragEnd={() => setDragCourseId(null)}
+                    data-testid={`shelf-course-item-${c.id}`}
                     onClick={() => {
                       setActiveCourseId(c.id);
                       setOpenExamId(null);
                       setDrillKpId(null);
                       setSpecialtyId(null);
                     }}
-                    className={`group flex items-center justify-between gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-semibold cursor-pointer transition ${
+                    className={`group flex items-center justify-between gap-1 rounded-xl px-2 py-1.5 text-xs font-semibold cursor-pointer transition ${
                       selected ? 'bg-indigo-50 text-indigo-700 ring-1 ring-indigo-200/80' : 'text-slate-600 hover:bg-slate-100'
-                    }`}
+                    } ${dragCourseId === c.id ? 'opacity-50' : ''}`}
                   >
-                    <div className="flex items-center gap-1.5 min-w-0">
+                    <div className="flex items-center gap-1 min-w-0">
+                      <GripVertical className="h-3 w-3 shrink-0 text-slate-300 opacity-0 group-hover:opacity-100 cursor-grab" />
                       <span className={`h-2 w-2 shrink-0 rounded-full ${dotColor}`} />
+                      {c.isPinned && <Pin className="h-2.5 w-2.5 shrink-0 text-amber-500" />}
                       <span className="truncate">{c.name}</span>
                     </div>
                     <div className="flex items-center gap-1 shrink-0">
@@ -518,6 +632,27 @@ export default function App() {
                           {daysLeft}天
                         </span>
                       )}
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleTogglePinCourse(c);
+                        }}
+                        className="opacity-0 group-hover:opacity-100 text-slate-400 hover:text-amber-600 transition"
+                        title={c.isPinned ? '取消置顶' : '置顶课程'}
+                      >
+                        <Pin className="h-3 w-3" />
+                      </button>
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setShelfSettingsCourse(c);
+                        }}
+                        data-testid={`shelf-course-settings-${c.id}`}
+                        className="opacity-0 group-hover:opacity-100 text-slate-400 hover:text-indigo-600 transition"
+                        title="个人考试日期 / 目标分 / 归档 / 移出书架"
+                      >
+                        <SlidersHorizontal className="h-3 w-3" />
+                      </button>
                       {isAdmin && (
                         <button
                           onClick={(e) => {
@@ -525,7 +660,7 @@ export default function App() {
                             handleDeleteCourse(c.id);
                           }}
                           className="opacity-0 group-hover:opacity-100 text-slate-400 hover:text-rose-600 transition"
-                          title="删除科目"
+                          title="管理员永久删除课程"
                         >
                           <Trash2 className="h-3 w-3" />
                         </button>
@@ -536,14 +671,22 @@ export default function App() {
               })}
             </div>
           ) : (
-            !collapsed && <div className="text-xs text-slate-400 py-1">暂无科目</div>
+            !collapsed && (
+              <button
+                onClick={() => setActiveTab('library')}
+                className="w-full rounded-xl border border-dashed border-indigo-200 bg-indigo-50/50 py-2 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-50"
+              >
+                + 从课程图书馆加入课程
+              </button>
+            )
           )}
         </div>
 
         {/* Grouped Navigation Menu */}
         <nav className={`flex-1 overflow-y-auto ${collapsed ? 'px-1.5' : 'px-2.5'} py-2 space-y-2.5`}>
           {NAV_GROUPS.map((group) => {
-            const items = NAV_ITEMS.filter((it) => it.group === group.id);
+            const items = NAV_ITEMS.filter((it) => it.group === group.id && (!it.adminOnly || isAdmin));
+            if (items.length === 0) return null;
             return (
               <div key={group.id} className="space-y-0.5">
                 {!collapsed ? (
@@ -624,10 +767,14 @@ export default function App() {
             <span className="inline-flex items-center gap-1.5 text-slate-600 font-semibold">
               <Coins className="h-3.5 w-3.5 text-indigo-500" /> 今日 Token
             </span>
-            <span className="font-mono font-bold text-slate-800">
+            <span className="font-mono font-bold text-slate-800 text-right">
               {sidebarMeta.todayTokens.toLocaleString('zh-CN')}
               <span className="ml-1 text-[10px] font-normal text-emerald-700">
-                ¥{sidebarMeta.todayCost.toFixed(3)}
+                {formatMultiCurrencyText(sidebarMeta.todayCostByCurrency, {
+                  precision: 3,
+                  separator: ' · ',
+                  unknownCalls: sidebarMeta.todayUnknownCalls,
+                })}
               </span>
             </span>
           </button>
@@ -684,6 +831,38 @@ export default function App() {
               <span>管理员托管</span>
             </div>
           )
+        )}
+
+        {logoutError && !collapsed && (
+          <div className="rounded-xl border border-rose-200 bg-rose-50 px-2.5 py-2 text-[11px] text-rose-700 space-y-1">
+            <div>{logoutError}</div>
+            <button
+              onClick={handleLogout}
+              className="rounded-md bg-rose-600 px-2 py-0.5 text-[10px] font-bold text-white hover:bg-rose-700"
+            >
+              重新注销
+            </button>
+          </div>
+        )}
+
+        {newDeviceNotice && !collapsed && (
+          <div className="rounded-xl border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-800 space-y-1">
+            <div className="font-semibold">检测到新设备/新网络登录</div>
+            <div className="flex items-center justify-between gap-1">
+              <button
+                onClick={() => setSecurityModalOpen(true)}
+                className="text-[10px] font-bold text-indigo-700 hover:underline"
+              >
+                查看活跃设备
+              </button>
+              <button
+                onClick={() => setNewDeviceNotice(false)}
+                className="text-[10px] text-amber-700 hover:underline"
+              >
+                知道了
+              </button>
+            </div>
+          </div>
         )}
 
         <button
@@ -749,38 +928,44 @@ export default function App() {
           <div className="min-h-[70vh] flex items-center justify-center text-slate-400 text-sm">
             <Loader2 className="h-5 w-5 animate-spin mr-2" /> 正在加载 {currentUser.displayName} 的个人学习空间...
           </div>
-        ) : courses.length === 0 ? (
+        ) : courses.length === 0 && !['library', 'question_bank', 'ai_usage', 'admin_hub'].includes(activeTab) ? (
           <div className="min-h-[80vh] flex items-center justify-center">
             <div className="max-w-xl w-full rounded-3xl border border-slate-200 bg-white p-10 text-center shadow-xs space-y-6">
               <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl bg-indigo-600 text-white shadow-md">
                 <GraduationCap className="h-9 w-9" />
               </div>
               <div className="space-y-2">
-                <h1 className="text-2xl font-extrabold text-slate-900">欢迎来到期末突击舱</h1>
+                <h1 className="text-2xl font-extrabold text-slate-900">欢迎来到期末突击舱 · 个人复习书架</h1>
                 <p className="text-sm text-slate-500 leading-relaxed">
-                  {isAdmin
-                    ? '导入课本、往年真题与老师重点，供所有学习成员共享，每个人独立记录刷题、错题与掌握率。'
-                    : '管理员尚未创建复习课程，请稍候或联系管理员导入课程资料。'}
+                  你的复习书架目前还没有课程。你可以从「课程图书馆」一键加入共享课程（保留独立考试日期与进度），或创建属于自己的私人课程并上传本校教材与考纲。
                 </p>
               </div>
-              {isAdmin && (
-                <div className="flex flex-col sm:flex-row items-center justify-center gap-3 pt-2">
-                  <button
-                    onClick={() => setCourseModalOpen(true)}
-                    className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 px-6 py-3 text-sm font-semibold text-white hover:bg-indigo-700"
-                  >
-                    <Plus className="h-4 w-4" /> 新建复习科目
-                  </button>
+              <div className="flex flex-col sm:flex-row items-center justify-center gap-3 pt-2">
+                <button
+                  onClick={() => setActiveTab('library')}
+                  data-testid="onboarding-open-library-btn"
+                  className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 px-6 py-3 text-sm font-semibold text-white hover:bg-indigo-700"
+                >
+                  <Library className="h-4 w-4" /> 去课程图书馆选课
+                </button>
+                <button
+                  onClick={() => setCourseModalOpen(true)}
+                  data-testid="onboarding-create-course-btn"
+                  className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-5 py-3 text-sm font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  <Plus className="h-4 w-4 text-indigo-600" /> 创建我的私人课程
+                </button>
+                {isAdmin && (
                   <button
                     onClick={handleLoadDemo}
                     disabled={loadingDemo}
-                    className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-5 py-3 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                    className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs font-semibold text-slate-600 hover:bg-slate-100 disabled:opacity-50"
                   >
                     {loadingDemo ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4 text-indigo-600" />}
                     加载示例课
                   </button>
-                </div>
-              )}
+                )}
+              </div>
             </div>
           </div>
         ) : (
@@ -791,6 +976,44 @@ export default function App() {
               </div>
             }
           >
+            {activeTab === 'library' && (
+              <CourseLibraryView
+                key={`lib-${currentUser.id}`}
+                currentUser={currentUser}
+                onRefreshShelf={(cid) => loadCourses(cid)}
+                onOpenCreateCourse={() => setCourseModalOpen(true)}
+                onOpenCourse={(cid) => {
+                  setActiveCourseId(cid);
+                  setActiveTab('command');
+                }}
+              />
+            )}
+
+            {activeTab === 'question_bank' && (
+              <QuestionBankView
+                key={`qbank-${currentUser.id}`}
+                currentUser={currentUser}
+                courses={courses}
+                activeCourseId={activeCourseId}
+                onPracticeQuestion={(cid, q) => {
+                  setActiveCourseId(cid);
+                  setDrillChapterId(q.chapterId || null);
+                  setDrillKpId(null);
+                  setActiveTab('drill');
+                }}
+              />
+            )}
+
+            {activeTab === 'admin_hub' && isAdmin && (
+              <AdminHubView
+                key={`admin-hub-${currentUser.id}`}
+                onOpenSettings={() => setSettingsOpen(true)}
+                onOpenUsersModal={() => setUsersModalOpen(true)}
+                onOpenAiUsage={() => setActiveTab('ai_usage')}
+                onRefreshShelf={() => loadCourses(activeCourseId || undefined)}
+              />
+            )}
+
             {activeTab === 'command' && (
               <CommandCenterView
                 key={currentUser.id}
@@ -836,6 +1059,7 @@ export default function App() {
                 key={`${currentUser.id}-${activeCourse.id}`}
                 course={activeCourse}
                 isAdmin={isAdmin}
+                canManageCourse={Boolean(activeCourse.canManage)}
                 onCourseUpdated={(updated) => {
                   setCourses((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
                 }}
@@ -916,21 +1140,32 @@ export default function App() {
         )}
       </main>
 
+      <CourseModal
+        open={courseModalOpen}
+        isAdmin={isAdmin}
+        defaultSchool={currentUser.school || ''}
+        defaultMajor={currentUser.major || ''}
+        onClose={() => setCourseModalOpen(false)}
+        onCreated={async (created) => {
+          await loadCourses(created.id);
+          setActiveTab('materials');
+        }}
+      />
+
+      <ShelfCourseSettingsModal
+        course={shelfSettingsCourse}
+        onClose={() => setShelfSettingsCourse(null)}
+        onUpdated={async (cid) => {
+          await loadCourses(cid);
+        }}
+      />
+
       {isAdmin && (
         <>
           <SettingsModal
             open={settingsOpen}
             onClose={() => setSettingsOpen(false)}
             onSaved={(s) => setAiSettings({ ...s, hasApiKey: Boolean(s.apiKey), isAdmin: true })}
-          />
-          <CourseModal
-            open={courseModalOpen}
-            onClose={() => setCourseModalOpen(false)}
-            onCreated={(created) => {
-              setCourses((prev) => [created, ...prev]);
-              setActiveCourseId(created.id);
-              setActiveTab('materials');
-            }}
           />
           <AdminUsersModal
             open={usersModalOpen}
@@ -941,6 +1176,23 @@ export default function App() {
       )}
 
       <ChangePasswordModal open={changePwdOpen} onClose={() => setChangePwdOpen(false)} />
+
+      <AccountSecurityModal
+        open={securityModalOpen}
+        user={currentUser}
+        onClose={() => setSecurityModalOpen(false)}
+        onSignedOutAll={() => {
+          resetAuthSessionEpoch();
+          clearPersonalUiState();
+          clearLegacyUnscopedKeys();
+          broadcastAuthUser(null);
+          setAuthenticated(false);
+          setCurrentUser(null);
+        }}
+        onUserUpdated={(patch) => {
+          setCurrentUser((prev) => (prev ? { ...prev, ...patch } : prev));
+        }}
+      />
 
       {/* Unified Global Floating AI Private Teacher + Selection Ask (1 instance per signed-in user) */}
       <GlobalAiTeacher key={`global-ai-${currentUser.id}`} userId={currentUser.id} isAdmin={isAdmin} onUsageUpdated={loadSidebarMeta} />

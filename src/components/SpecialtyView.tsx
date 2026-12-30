@@ -75,13 +75,27 @@ export const SpecialtyView: React.FC<SpecialtyViewProps> = ({ course, isAdmin = 
   const [seconds, setSeconds] = useState(0);
   const [banner, setBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
+  const [hasCuratedPack, setHasCuratedPack] = useState<boolean>(false);
+  const [canManageCustom, setCanManageCustom] = useState<boolean>(isAdmin);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [newSpecTitle, setNewSpecTitle] = useState('');
+  const [newSpecGroup, setNewSpecGroup] = useState('自定义专项');
+  const [newSpecKeywords, setNewSpecKeywords] = useState('');
+  const [newSpecTypes, setNewSpecTypes] = useState<string[]>([]);
+  const [newSpecSteps, setNewSpecSteps] = useState('');
+  const [savingSpec, setSavingSpec] = useState(false);
+
   const loadModules = async () => {
     const res = await api.get<{
       profileKey: string;
+      hasCuratedPack?: boolean;
+      canManage?: boolean;
       visionSupported: boolean;
       modules: SpecialtyModule[];
     }>(`/api/specialties/course/${course.id}`);
     setProfileKey(res.profileKey);
+    setHasCuratedPack(Boolean(res.hasCuratedPack ?? res.profileKey !== 'generic'));
+    setCanManageCustom(Boolean(res.canManage ?? isAdmin));
     setVisionSupported(res.visionSupported);
     setModules(res.modules);
     setModulesCourseId(course.id);
@@ -89,6 +103,44 @@ export const SpecialtyView: React.FC<SpecialtyViewProps> = ({ course, isAdmin = 
       setSelectedId(initialSpecialtyId);
     } else if (!selectedId || !res.modules.some((m) => m.id === selectedId)) {
       setSelectedId(res.modules[0]?.id || null);
+    }
+  };
+
+  const handleCreateCustomSpecialty = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newSpecTitle.trim()) return;
+    setSavingSpec(true);
+    setBanner(null);
+    try {
+      const res = await api.post<{ ok: boolean; id: string }>(`/api/specialties/course/${course.id}/custom`, {
+        title: newSpecTitle.trim(),
+        group: newSpecGroup.trim() || '自定义专项',
+        allowedTypes: newSpecTypes,
+        matchKeywords: newSpecKeywords.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean),
+        solvingSteps: newSpecSteps.split('\n').map((s) => s.trim()).filter(Boolean),
+      });
+      setNewSpecTitle('');
+      setNewSpecKeywords('');
+      setNewSpecTypes([]);
+      setNewSpecSteps('');
+      setCreateOpen(false);
+      setBanner({ type: 'ok', text: '已创建自定义课程专项！' });
+      await loadModules();
+      if (res.id) setSelectedId(res.id);
+    } catch (err) {
+      setBanner({ type: 'err', text: (err as Error).message });
+    } finally {
+      setSavingSpec(false);
+    }
+  };
+
+  const handleDeleteCustomSpecialty = async (specId: string) => {
+    if (!confirm('确定删除这个自定义专项？')) return;
+    try {
+      await api.delete(`/api/specialties/course/${course.id}/custom/${specId}`);
+      await loadModules();
+    } catch (err) {
+      setBanner({ type: 'err', text: (err as Error).message });
     }
   };
 
@@ -160,7 +212,7 @@ export const SpecialtyView: React.FC<SpecialtyViewProps> = ({ course, isAdmin = 
         ? q.subQuestions.reduce((s, sq) => s + (sq.score || 15), 0)
         : 30;
     }
-    if (['modeling', 'calculation', 'programming'].includes(q.type)) return 10;
+    if (['modeling', 'calculation', 'programming', 'proof'].includes(q.type)) return 10;
     if (['code_reading', 'code_fill'].includes(q.type)) return 8;
     return 2;
   };
@@ -250,21 +302,98 @@ export const SpecialtyView: React.FC<SpecialtyViewProps> = ({ course, isAdmin = 
             {profileKey === 'uml' && '前10章范围：第1～7章核心分析建模（手绘图/Mermaid/PlantUML/参考图对照）；第8～10章严格限客观题'}
             {profileKey === 'stl' && '第2～8章重点：程序阅读写结果（40分）、程序填空、traits/迭代器/容器/算法专项与C++标准核验'}
             {profileKey === 'xisixiang' && '最早开考冲刺：导论+第1～12章高频简答背诵、材料分析多问专项（30分）、关键词与易混表述'}
-            {profileKey === 'generic' && '通用课程专项训练视图'}
+            {profileKey === 'generic' && '动态专项训练：自动结合本课程章节、高频知识点、题型蓝图与个人错题生成，支持课程创建者自定义专项'}
           </p>
         </div>
 
-        {isAdmin && (
-          <button
-            onClick={handleImportCurated}
-            disabled={importing}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 shrink-0"
-          >
-            {importing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
-            一键加载考纲校核精选例题（免费）
-          </button>
-        )}
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {canManageCustom && (
+            <button
+              onClick={() => setCreateOpen((v) => !v)}
+              data-testid="create-custom-specialty-btn"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
+            >
+              + 新建自定义专项
+            </button>
+          )}
+          {canManageCustom && hasCuratedPack && (
+            <button
+              onClick={handleImportCurated}
+              disabled={importing}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+            >
+              {importing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+              一键加载考纲校核精选例题（免费）
+            </button>
+          )}
+        </div>
       </div>
+
+      {createOpen && canManageCustom && (
+        <form onSubmit={handleCreateCustomSpecialty} className="rounded-2xl border border-indigo-200 bg-indigo-50/40 p-4 space-y-3">
+          <div className="text-xs font-bold text-indigo-900">为《{course.name}》新建自定义提分专项</div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <input
+              type="text"
+              required
+              value={newSpecTitle}
+              onChange={(e) => setNewSpecTitle(e.target.value)}
+              placeholder="专项名称，如：动态规划专题"
+              className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs"
+            />
+            <input
+              type="text"
+              value={newSpecGroup}
+              onChange={(e) => setNewSpecGroup(e.target.value)}
+              placeholder="分组名，如：核心大题专项"
+              className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs"
+            />
+            <input
+              type="text"
+              value={newSpecKeywords}
+              onChange={(e) => setNewSpecKeywords(e.target.value)}
+              placeholder="匹配关键词（逗号分隔，如：背包,LCS,状态转移）"
+              className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs"
+            />
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {(['single_choice', 'fill_blank', 'short_answer', 'calculation', 'proof', 'analysis', 'programming'] as const).map((t) => {
+              const checked = newSpecTypes.includes(t);
+              return (
+                <button
+                  type="button"
+                  key={t}
+                  onClick={() => setNewSpecTypes((prev) => (checked ? prev.filter((x) => x !== t) : [...prev, t]))}
+                  className={`rounded-lg border px-2 py-1 text-[11px] ${
+                    checked ? 'border-indigo-500 bg-indigo-600 text-white' : 'border-slate-200 bg-white text-slate-600'
+                  }`}
+                >
+                  {QUESTION_TYPE_META[t].label}
+                </button>
+              );
+            })}
+          </div>
+          <textarea
+            rows={2}
+            value={newSpecSteps}
+            onChange={(e) => setNewSpecSteps(e.target.value)}
+            placeholder="解题步骤/复习指南（每行一条，选填）"
+            className="w-full rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs"
+          />
+          <div className="flex justify-end gap-2">
+            <button type="button" onClick={() => setCreateOpen(false)} className="rounded-lg px-3 py-1 text-xs text-slate-600 hover:bg-slate-200">
+              取消
+            </button>
+            <button
+              type="submit"
+              disabled={savingSpec}
+              className="rounded-lg bg-indigo-600 px-3.5 py-1 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+            >
+              {savingSpec ? '保存中...' : '保存专项'}
+            </button>
+          </div>
+        </form>
+      )}
 
       {banner && (
         <div
@@ -313,7 +442,20 @@ export const SpecialtyView: React.FC<SpecialtyViewProps> = ({ course, isAdmin = 
                         </div>
                         <div className="mt-1 flex items-center justify-between text-[11px] text-slate-500">
                           <span>可用训练题：{m.availableCount} 题</span>
-                          <span>目标 {m.targetCount}+</span>
+                          <span className="flex items-center gap-1.5">
+                            <span>目标 {m.targetCount}+</span>
+                            {canManageCustom && m.id.startsWith('custom_spec_') && (
+                              <span
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleDeleteCustomSpecialty(m.id);
+                                }}
+                                className="text-rose-500 hover:underline text-[10px]"
+                              >
+                                删除
+                              </span>
+                            )}
+                          </span>
                         </div>
                       </button>
                     );
@@ -620,7 +762,9 @@ export const SpecialtyView: React.FC<SpecialtyViewProps> = ({ course, isAdmin = 
                                   ? '逐行写出程序的准确运行输出结果（与 cout 输出一致）...'
                                   : currentQ.type === 'code_fill'
                                     ? '按 (1) ... (2) ... 写出每处代码填空...'
-                                    : '写出你的推导步骤、公式或分点答案...'
+                                    : currentQ.type === 'proof'
+                                      ? '写出严谨的证明过程（也可在下方上传手写公式照片让 AI 逐行批改）...'
+                                      : '写出你的推导步骤、公式或分点答案...'
                               }
                               className="w-full rounded-xl border border-slate-300 p-3 text-sm font-mono"
                             />

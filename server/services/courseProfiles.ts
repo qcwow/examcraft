@@ -1,6 +1,6 @@
 import type { ExamBlueprint } from '../db.ts';
 
-export type CourseProfileKey = 'network' | 'uml' | 'stl' | 'xisixiang' | 'generic';
+export type CourseProfileKey = 'network' | 'uml' | 'stl' | 'xisixiang' | 'optimization' | 'generic';
 
 export interface CanonicalKP {
   code: string;
@@ -44,6 +44,7 @@ export function detectCourseProfile(courseName: string): CourseProfileKey {
   if (/uml|统一建模|面向对象分析|建模/.test(n)) return 'uml';
   if (/stl|c\+\+|面向对象2|模板库/.test(n)) return 'stl';
   if (/习思想|习概|中国特色社会主义|习近平/.test(n)) return 'xisixiang';
+  if (/最优化|凸优化|optimization|机器学习优化/.test(n)) return 'optimization';
   return 'generic';
 }
 
@@ -232,6 +233,55 @@ export const COURSE_PROFILES: Record<Exclude<CourseProfileKey, 'generic'>, Cours
       { code: 'XI-15', name: '民生建设与社会治理体系', chapterHint: '第11章', importance: 'medium', scopeStatus: 'high_freq', category: 'concept', aliases: ['民生', '民生和发展', '获得感幸福感安全感', '社会治理', '共建共治共享', '三共', '自治法治德治', '脱贫攻坚', '社会保障'], summary: '增进民生福祉是发展的根本目的；理解民生与发展的辩证关系，完善共建共治共享的社会治理制度', textbookRef: '第11章 P228-P237' },
       { code: 'XI-16', name: '社会主义生态文明与绿水青山就是金山银山', chapterHint: '第12章', importance: 'high', scopeStatus: 'high_freq', category: 'concept', aliases: ['生态文明', '绿水青山就是金山银山', '两山论', '人与自然和谐共生', '山水林田湖草沙', '生命共同体', '美丽中国', '碳达峰', '碳中和', '双碳'], summary: '理解“绿水青山就是金山银山”的深刻内涵（经济发展与生态保护的辩证统一）与美丽中国建设路径', textbookRef: '第12章 P244' },
       { code: 'XI-17', name: '总体国家安全观、国防军队、一国两制、人类命运共同体与全面从严治党【仅客观题】', chapterHint: '第13-17章', importance: 'medium', scopeStatus: 'objective_only', allowedTypes: ['single_choice', 'multiple_choice', 'true_false'], category: 'concept', aliases: ['总体国家安全观', '人民安全', '政治安全', '强军目标', '听党指挥', '能打胜仗', '作风优良', '一国两制', '人类命运共同体', '全球发展倡议', '全球安全倡议', '全球文明倡议', '三大倡议', '全面从严治党', '自我革命', '跳出历史周期率'], summary: '【13-17章不出大题，仅考客观题】掌握总体国家安全观宗旨/根本/基础、强军目标、人类命运共同体内涵与三大全球倡议、自我革命是跳出历史周期率第二个答案', textbookRef: '第13-17章 P262-P362' },
+    ],
+  },
+
+  optimization: {
+    key: 'optimization',
+    displayName: '最优化理论与方法',
+    defaultExamDate: '2027-01-04',
+    scopeSummary: '紧扣26页复习课件与Lecture 01～08五大核心模块：01凸性与最优性、02梯度下降与光滑性、03约束与复合优化(投影/近端/Frank-Wolfe)、04随机梯度(无偏/小批量方差)、05二阶方法与预条件(牛顿/拟牛顿/变量替换)及Muon/动量/Adam概念；非凸优化与Adam收敛证明不考',
+    recommendedBlueprint: {
+      durationMinutes: 120,
+      sections: [
+        { type: 'short_answer', label: '简答题', count: 5, scorePerQuestion: 6, notes: '概念辨析、一阶/二阶判据、最优性条件、算法流程、假设检验与反例（每题6分，共30分）' },
+        { type: 'calculation', label: '计算题', count: 5, scorePerQuestion: 10, notes: '梯度下降步长与迭代、投影轨迹、次微分、Frank-Wolfe L1球LMO、牛顿/拟牛顿、预条件矩阵（每题10分，共50分）' },
+        { type: 'proof', label: '证明题', count: 2, scorePerQuestion: 10, notes: '局部极小即全局极小、Jensen不等式、凸性/凸集定义证明、充分下降引理、欧氏投影钝角不等式、小批量方差上界、二次型牛顿一步收敛（每题10分，共20分）' },
+      ],
+      difficultyDistribution: { easy: 25, medium: 50, hard: 25 },
+      extraInstructions: '严格紧扣《最优化复习课件（26页）》、老师逐页讲解稿、第1/2次作业与Lecture 01-08重点；所有数学公式使用标准 LaTeX，推导与证明必须交代前提条件（凸性/光滑性/对称正定/独立同分布等），不考非凸优化收敛证明与Adam收敛证明。',
+    },
+    defaultScopeRules: [
+      { targetType: 'chapter', targetLabel: 'Lecture 00 线性代数基础（工具预备）', matchPattern: 'lecture\\s*00|linear algebra|线性代数', scopeStatus: 'know_only', sourcePriority: 2, sourceLabel: '老师提供的重点资料', notes: '内积、范数、对称矩阵特征值、半正定/正定判定作为后续推导工具，不单独命题' },
+      { targetType: 'chapter', targetLabel: 'Lecture 01 导论与凸性（模块01）', matchPattern: 'lecture\\s*01|\\bconvex|凸性|凸函数|最优性', scopeStatus: 'must_exam', sourcePriority: 1, sourceLabel: '老师最新明确考纲', notes: '必考核心：凸集/凸函数定义、Jensen不等式、一阶/二阶判据、局部极小即全局极小、无约束与约束一阶最优性条件、作业1全部3题' },
+      { targetType: 'chapter', targetLabel: '教材 Ch6 非凸函数（不考）', matchPattern: 'nonconvex|非凸函数', scopeStatus: 'excluded', sourcePriority: 1, sourceLabel: '老师最新明确考纲', notes: '老师课堂复习明确说明非凸优化部分不作考试要求，默认排除在组卷与刷题之外' },
+      { targetType: 'chapter', targetLabel: 'Lecture 02 梯度下降与光滑性（模块02）', matchPattern: 'lecture\\s*02|gradient descent|梯度下降', scopeStatus: 'must_exam', sourcePriority: 1, sourceLabel: '老师最新明确考纲', notes: '必考核心：GD迭代计算、正定二次型稳定步长 0<γ<2/λ_max、L-光滑二次上界与梯度Lipschitz等价、充分下降引理与平均误差/梯度范数上界、作业2第1题' },
+      { targetType: 'chapter', targetLabel: 'Lecture 03 投影梯度下降（模块03上）', matchPattern: 'lecture\\s*03|projected|投影梯度', scopeStatus: 'must_exam', sourcePriority: 1, sourceLabel: '老师最新明确考纲', notes: '必考核心：欧氏投影优化定义、钝角不等式与强投影平方不等式证明、区间投影迭代轨迹与不可达判断、作业2第2题' },
+      { targetType: 'chapter', targetLabel: 'Lecture 04 近端梯度与次梯度（模块03中）', matchPattern: 'lecture\\s*04|proximal|subgradient|近端|次梯度', scopeStatus: 'must_exam', sourcePriority: 1, sourceLabel: '老师最新明确考纲', notes: '必考核心：复合优化f=g+h与近端算子定义、h=0与示性函数特例退化、次梯度与次微分定义、|x|次微分计算与0∈∂f(x*)最优性' },
+      { targetType: 'chapter', targetLabel: 'Lecture 05 随机梯度下降（模块04，非凸不考）', matchPattern: 'lecture\\s*05|stochastic|随机梯度|sgd', scopeStatus: 'must_exam', sourcePriority: 1, sourceLabel: '老师最新明确考纲', notes: '重点掌握均匀抽样无偏性、小批量i.i.d.均方误差上界B²/m；老师明确非凸优化部分不作考试要求' },
+      { targetType: 'chapter', targetLabel: 'Lecture 06 牛顿法与拟牛顿法（模块05）', matchPattern: 'lecture\\s*06|newton|牛顿', scopeStatus: 'must_exam', sourcePriority: 1, sourceLabel: '老师最新明确考纲', notes: '必考核心：二阶泰勒局部模型、牛顿方向Hd=-g、二次函数一步到达驻点及反例、一维牛顿法x³\/3-x与AM-GM收敛分析(作业2第3题)、拟牛顿割线条件Hs=y与By=s' },
+      { targetType: 'chapter', targetLabel: 'Lecture 07 Frank-Wolfe与Muon算法（模块03下）', matchPattern: 'lecture\\s*07|frank-wolfe|muon', scopeStatus: 'high_freq', sourcePriority: 1, sourceLabel: '老师最新明确考纲', notes: '掌握FW两步迭代(LMO+凸组合保可行)、L1单位球LMO求解、对偶间隔停机准则、Muon动量+SVD/Newton-Schulz正交化流程' },
+      { targetType: 'chapter', targetLabel: 'Lecture 08 零阶优化、预条件与自适应方法', matchPattern: 'lecture\\s*08|gradient-free|adaptive|预条件|自适应', scopeStatus: 'high_freq', sourcePriority: 1, sourceLabel: '老师最新明确考纲', notes: '重点：变量替换x=Ry推导预条件矩阵P=RRᵀ、零阶单点估计无偏性、Polyak vs Nesterov动量差异、Adam原理与优缺点（Adam收敛证明不考）' },
+    ],
+    canonicalKPs: [
+      { code: 'OPT-01', name: '凸集与凸函数定义及典型证明（一范数与二次型）', chapterHint: 'Lecture 01 / 模块01', importance: 'high', scopeStatus: 'must_exam', category: 'proof', aliases: ['凸集', '凸函数', '下水平集', '一范数', '二次型', '半正定', '正定', '作业1'], summary: '掌握凸集、凸函数定义，能用定义直接证明 ||x||_1 凸性及二次不等式解集（含超平面交集 A+λggᵀ⪰0）的凸性', formulas: '$$f(tx+(1-t)y) \\le t f(x)+(1-t)f(y),\\ \\forall t\\in[0,1]$$', textbookRef: 'Lecture 01 / 复习PPT P6 / 作业1(2,3)' },
+      { code: 'OPT-02', name: '凸函数的局部极小即全局极小（反证法）', chapterHint: 'Lecture 01 / 模块01', importance: 'high', scopeStatus: 'must_exam', category: 'proof', aliases: ['局部极小', '全局极小', '反证法', '邻域'], summary: '明确局部极小与全局极小的 ε-球定义，熟练用连线 z=(1-t)x*+ty 构造反证法证明', formulas: '$$f((1-t)x^*+ty) \\le (1-t)f(x^*)+tf(y) < f(x^*)$$', textbookRef: 'Lecture 01 / 复习PPT P2' },
+      { code: 'OPT-03', name: '凸函数的一阶与二阶判定条件', chapterHint: 'Lecture 01 / 模块01', importance: 'high', scopeStatus: 'must_exam', category: 'concept', aliases: ['一阶判据', '二阶判据', '切平面', '全局下界', 'Hessian', '黑森矩阵', '半正定'], summary: '开凸集上二阶连续可微函数：一阶等价于切平面为全局下界，二阶等价于每点 Hessian 半正定', formulas: '$$f(y)\\ge f(x)+\\nabla f(x)^\\top(y-x),\\quad \\nabla^2 f(x)\\succeq 0$$', textbookRef: 'Lecture 01 / 复习PPT P3' },
+      { code: 'OPT-04', name: '无约束与凸集约束一阶最优性条件', chapterHint: 'Lecture 01 / 模块01', importance: 'high', scopeStatus: 'must_exam', category: 'concept', aliases: ['最优性条件', '一阶最优性', '可行位移', '边界最优点', '驻点', '下降方向'], summary: '无约束可微凸函数 ∇f(x*)=0；约束于非空凸集 X 时 ∇f(x*)ᵀ(x-x*)≥0 (∀x∈X)，几何意义为梯度与可行位移夹角≤90°', formulas: '$$\\nabla f(x^*)^\\top(x-x^*)\\ge 0,\\ \\forall x\\in\\mathcal{X}$$', textbookRef: 'Lecture 01 / 复习PPT P4' },
+      { code: 'OPT-05', name: 'Jensen 不等式及其数学归纳法证明', chapterHint: 'Lecture 01 / 模块01', importance: 'high', scopeStatus: 'must_exam', category: 'proof', aliases: ['Jensen', '琴生不等式', '归纳法', '凸组合'], summary: '推广两点凸性到 m 点凸组合，归纳法合并前 m-1 项时须显式讨论 s=1-α=0 的边界情形', formulas: '$$f\\!\\left(\\sum_{i=1}^m \\lambda_i x_i\\right) \\le \\sum_{i=1}^m \\lambda_i f(x_i),\\ \\lambda_i\\ge 0,\\ \\sum\\lambda_i=1$$', textbookRef: 'Lecture 01 / 复习PPT P5 / 作业1(1)' },
+      { code: 'OPT-06', name: '次梯度、次微分与不可微最优性条件', chapterHint: 'Lecture 04 / 模块01', importance: 'high', scopeStatus: 'must_exam', category: 'formula', aliases: ['次梯度', '次微分', '不可微', '绝对值', '仿射下界', 'subgradient'], summary: 'g∈∂f(x) 当且仅当 f(y)≥f(x)+gᵀ(y-x)；会求 |x| 与 ||x||_1 的次微分；全局极小充要条件 0∈∂f(x*)', formulas: '$$f(y)\\ge f(x)+g^\\top(y-x)\\ (\\forall y),\\quad 0\\in\\partial f(x^*)$$', textbookRef: 'Lecture 04 / 复习PPT P7' },
+      { code: 'OPT-07', name: 'L-光滑性、二次上界与梯度 Lipschitz 连续', chapterHint: 'Lecture 02 / 模块02', importance: 'high', scopeStatus: 'must_exam', category: 'formula', aliases: ['光滑性', 'L-光滑', '二次上界', 'Lipschitz', '利普希茨'], summary: '理解光滑性给出全局二次上界（抛物线压在上方），在 ℝ^d 可微凸函数上与 ||∇f(y)-∇f(x)||≤L||y-x|| 等价', formulas: '$$f(y)\\le f(x)+\\nabla f(x)^\\top(y-x)+\\frac{L}{2}\\|y-x\\|^2$$', textbookRef: 'Lecture 02 / 复习PPT P8' },
+      { code: 'OPT-08', name: '梯度下降迭代计算与正定二次型步长稳定域', chapterHint: 'Lecture 02 / 模块02', importance: 'high', scopeStatus: 'must_exam', category: 'formula', aliases: ['梯度下降', '固定步长', '最大特征值', '压缩映射', '发散', '步长范围', '作业2'], summary: '对 f(x)=½xᵀQx (Q≻0)，特征方向放大因子为 1-γλ_i，全初值收敛充要条件 0<γ<2/λ_max；边界 γ=2/λ_max 振荡，γ>2/λ_max 发散', formulas: '$$x_{k+1}=(I-\\gamma Q)x_k,\\quad 0<\\gamma<\\frac{2}{\\lambda_{\\max}}$$', textbookRef: 'Lecture 02 / 复习PPT P9-10 / 作业2(1)' },
+      { code: 'OPT-09', name: '充分下降引理与梯度下降收敛界分析', chapterHint: 'Lecture 02 / 模块02', importance: 'high', scopeStatus: 'must_exam', category: 'proof', aliases: ['充分下降', '收敛界', '望远镜求和', '平均误差', '光滑收敛'], summary: '充分下降不要求凸性，仅需 L-光滑取 γ=1/L 得每步至少下降 ||∇f||²/(2L)；求和消项得前 T 步最小梯度范数平方界 O(1/T)', formulas: '$$f(x_{k+1})\\le f(x_k)-\\frac{1}{2L}\\|\\nabla f(x_k)\\|^2,\\quad \\sum_{k=0}^{T-1}\\|\\nabla f(x_k)\\|^2\\le 2L(f(x_0)-f(x^*))$$', textbookRef: 'Lecture 02 / 复习PPT P11' },
+      { code: 'OPT-10', name: '欧氏投影、钝角不等式与区间投影轨迹', chapterHint: 'Lecture 03 / 模块03', importance: 'high', scopeStatus: 'must_exam', category: 'proof', aliases: ['欧氏投影', '钝角不等式', '投影梯度下降', '区间投影', '不可达', '作业2'], summary: '掌握投影优化定义、由约束一阶最优性证 (x-p)ᵀ(y-p)≤0 与平方不等式 ||x-p||²+||y-p||²≤||x-y||²，会分析 [1,3] 上投影轨迹可行性', formulas: '$$(x-p)^\\top(y-p)\\le 0,\\quad \\|x-p\\|^2+\\|y-p\\|^2\\le\\|x-y\\|^2$$', textbookRef: 'Lecture 03 / 复习PPT P12,14-15 / 作业2(2)' },
+      { code: 'OPT-11', name: '复合优化与近端梯度下降（近端算子）', chapterHint: 'Lecture 04 / 模块03', importance: 'high', scopeStatus: 'must_exam', category: 'formula', aliases: ['近端映射', '近端算子', '近端梯度下降', '复合优化', '示性函数', 'prox'], summary: '求解 min g(x)+h(x)，先对光滑项做梯度步再做 prox_{γh}；掌握 h≡0 退化为 GD、h=I_X 退化为投影 GD', formulas: '$$\\operatorname{prox}_{\\gamma h}(z)=\\arg\\min_u\\left\\{h(u)+\\frac{1}{2\\gamma}\\|u-z\\|^2\\right\\}$$', textbookRef: 'Lecture 04 / 复习PPT P13' },
+      { code: 'OPT-12', name: 'Frank-Wolfe 算法、L1 球 LMO 与对偶间隔', chapterHint: 'Lecture 07 / 模块03', importance: 'high', scopeStatus: 'high_freq', category: 'formula', aliases: ['Frank-Wolfe', '条件梯度', 'LMO', '线性最小化', '一范数单位球', '对偶间隔', 'duality gap'], summary: '每步解线性子问题 s∈argmin gᵀu 再做凸组合 x+=(1-γ)x+γs 省去投影；必会 L1 球上 s*=-sign(g_j)e_j 与对偶间隔停机准则', formulas: '$$s_k\\in\\arg\\min_{u\\in\\mathcal{X}}\\nabla f(x_k)^\\top u,\\quad x_{k+1}=(1-\\gamma_k)x_k+\\gamma_k s_k$$', textbookRef: 'Lecture 07 / 复习PPT P16-17' },
+      { code: 'OPT-13', name: 'SGD 均匀抽样无偏性与小批量方差缩减', chapterHint: 'Lecture 05 / 模块04', importance: 'high', scopeStatus: 'must_exam', category: 'proof', aliases: ['随机梯度', 'SGD', '无偏估计', '小批量', 'mini-batch', '均方误差', '方差', '独立同分布'], summary: '掌握 E[g|x]=∇f(x) 证明（单步未必下降），掌握 i.i.d. 小批量平均展开交叉项为零并利用二阶矩证 E||G-μ||²≤B²/m', formulas: '$$\\mathbb{E}[\\nabla f_i(x)\\mid x]=\\nabla f(x),\\quad \\mathbb{E}\\|G-\\mu\\|^2 = \\frac{\\mathbb{E}\\|g_1\\|^2-\\|\\mu\\|^2}{m}\\le\\frac{B^2}{m}$$', textbookRef: 'Lecture 05 / 复习PPT P18-19' },
+      { code: 'OPT-14', name: '牛顿法局部二次模型与二次函数一步到达驻点', chapterHint: 'Lecture 06 / 模块05', importance: 'high', scopeStatus: 'must_exam', category: 'proof', aliases: ['牛顿法', '牛顿方向', '局部二次模型', '一步收敛', '驻点', 'Hessian'], summary: '二阶泰勒模型极小化得 Hd=-g；对可逆对称二次型任意初值一步到达唯一驻点 M⁻¹q（正定为极小，负定如 -x² 为极大）', formulas: '$$\\nabla^2 f(x_k) d_k = -\\nabla f(x_k),\\quad x_{k+1}=x_k-[\\nabla^2 f(x_k)]^{-1}\\nabla f(x_k)$$', textbookRef: 'Lecture 06 / 复习PPT P20-21' },
+      { code: 'OPT-15', name: '一维牛顿迭代极限分析（三次函数与开平方）', chapterHint: 'Lecture 06 / 模块05', importance: 'high', scopeStatus: 'must_exam', category: 'formula', aliases: ['一维牛顿', '三次函数', 'AM-GM', '算术几何平均', '收敛域', '作业2'], summary: '掌握 x³/3-rx 对应牛顿迭代 x+=(x+r/x)/2 的保号性、AM-GM 证 |x_1|≥√r 后单调递减收敛及至多一次落入 (-√r,√r)', formulas: '$$x_{k+1}=\\frac{1}{2}\\left(x_k+\\frac{r}{x_k}\\right),\\quad |x_{k+1}|\\ge\\sqrt{r}$$', textbookRef: 'Lecture 06 / 复习PPT P22 / 作业2(3)' },
+      { code: 'OPT-16', name: '拟牛顿法与割线条件', chapterHint: 'Lecture 06 / 模块05', importance: 'high', scopeStatus: 'must_exam', category: 'formula', aliases: ['拟牛顿法', '割线条件', 'BFGS', '差分', '逆Hessian'], summary: '用梯度差 y=∇f(x_k)-∇f(x_{k-1}) 与位移 s=x_k-x_{k-1} 近似曲率：近似 Hessian 为 Hs=y, Hd=-g；近似逆 Hessian 为 By=s, d=-Bg', formulas: '$$H_k s_k = y_k\\ (\\text{或 } B_k y_k = s_k),\\quad s_k=x_k-x_{k-1},\\ y_k=\\nabla f(x_k)-\\nabla f(x_{k-1})$$', textbookRef: 'Lecture 06 / 复习PPT P23' },
+      { code: 'OPT-17', name: '变量替换与预条件梯度下降', chapterHint: 'Lecture 08 / 模块05', importance: 'high', scopeStatus: 'must_exam', category: 'formula', aliases: ['变量替换', '预条件', '预条件矩阵', '条件数', '椭圆等高线'], summary: '令 x=Ry, g(y)=f(Ry)，在 y 空间做 GD 经链式法则与左乘 R 得 x+=x-η(RRᵀ)∇f(x)，预条件矩阵 P=RRᵀ 改善病态椭圆等高线', formulas: '$$\\nabla g(y)=R^\\top\\nabla f(Ry),\\quad x_{k+1}=x_k-\\eta P\\nabla f(x_k),\\ P=RR^\\top$$', textbookRef: 'Lecture 08 / 复习PPT P24' },
+      { code: 'OPT-18', name: '动量法、Adam、Muon 与零阶优化核心概念', chapterHint: 'Lecture 07-08', importance: 'medium', scopeStatus: 'high_freq', category: 'concept', aliases: ['动量', 'Polyak', 'Nesterov', 'NAG', 'Adam', 'Muon', '零阶优化', '梯度裁剪', 'SignSGD'], summary: '掌握 Polyak vs Nesterov 先外推再求梯度区别、Adam 一/二阶矩与偏差修正及优缺点、Muon 动量+正交化(仅2D权重)、零阶两点前向差分无偏估计', formulas: '$$g_\\alpha(x)=\\frac{f(x+\\alpha u)-f(x)}{\\alpha}u,\\quad M_t\\approx U V^\\top$$', textbookRef: 'Lecture 07-08 / 老师课堂复习语音稿' },
     ],
   },
 };

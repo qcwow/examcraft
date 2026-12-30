@@ -107,7 +107,7 @@ function getQuickPromptsForPage(ctx: AiPageContext): string[] {
     case 'ai_usage':
       return ['帮我查一下我今天和本月的 AI Token 消耗', 'DeepSeek 和 Gemini 怎么分别计费？', '如何切换 AI 老师？'];
     default:
-      return ['我今天应该先复习哪门课？', '帮我查一下四门课整体进度和薄弱点', '怎么切换成 Gemini 老师？', '带我去错题本'];
+      return ['我今天应该先复习哪门课？', '帮我查一下我的书架课程整体进度和薄弱点', '怎么切换成 Gemini 老师？', '带我去错题本'];
   }
 }
 

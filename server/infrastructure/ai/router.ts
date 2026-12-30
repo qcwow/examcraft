@@ -102,6 +102,14 @@ export async function invokeUnifiedChat(
   }
 
   const runWithRuntime = async (rt: ResolvedProviderRuntime): Promise<UnifiedInvokeResult> => {
+    if (options?.signal?.aborted) {
+      const reason = options.signal.reason;
+      if (reason instanceof Error) throw reason;
+      const err = new Error('任务已取消');
+      err.name = 'AbortError';
+      throw err;
+    }
+
     const adapter = getAdapterForType(rt.providerType);
     const ctx = resolveEffectiveUsageContext(options?.usageContext);
     const pricing = findModelPricing(rt.modelName, rt.providerId);
@@ -118,7 +126,12 @@ export async function invokeUnifiedChat(
           estimatedReserveTokens: options?.maxTokens ?? rt.maxTokens,
         });
 
-    await acquireAiSlot(options?.signal);
+    try {
+      await acquireAiSlot(options?.signal);
+    } catch (err) {
+      reservation.release();
+      throw err;
+    }
     const started = Date.now();
     let usageLogged = false;
     try {
@@ -193,8 +206,10 @@ export async function invokeUnifiedChat(
       };
     } catch (err) {
       const e = err as Error;
-      const isAborted = Boolean(options?.signal?.aborted) || e.name === 'AbortError';
-      const isTimeout = !isAborted && (e.name === 'TimeoutError' || /timeout/i.test(e.message));
+      const reason = options?.signal?.reason as { name?: string } | undefined;
+      const signalTimedOut = Boolean(options?.signal?.aborted && reason?.name === 'TimeoutError');
+      const isAborted = !signalTimedOut && (Boolean(options?.signal?.aborted) || e.name === 'AbortError');
+      const isTimeout = signalTimedOut || (!isAborted && (e.name === 'TimeoutError' || /timeout/i.test(e.message)));
       const cleanErr = sanitizeProviderError(e.message, rt.apiKey, [rt.gatewayToken]);
       if (!usageLogged) {
         recordAiUsageLog({
@@ -218,6 +233,11 @@ export async function invokeUnifiedChat(
         const abortErr = new Error('任务已取消');
         abortErr.name = 'AbortError';
         throw abortErr;
+      }
+      if (isTimeout) {
+        const timeoutErr = new Error(cleanErr);
+        timeoutErr.name = 'TimeoutError';
+        throw timeoutErr;
       }
       throw new Error(cleanErr);
     } finally {
@@ -251,6 +271,14 @@ export async function invokeUnifiedStream(
   });
 
   const runStreamWithRuntime = async (rt: ResolvedProviderRuntime): Promise<UnifiedInvokeResult> => {
+    if (options?.signal?.aborted) {
+      const reason = options.signal.reason;
+      if (reason instanceof Error) throw reason;
+      const err = new Error('任务已取消');
+      err.name = 'AbortError';
+      throw err;
+    }
+
     const adapter = getAdapterForType(rt.providerType);
     const ctx = resolveEffectiveUsageContext(options?.usageContext);
     const pricing = findModelPricing(rt.modelName, rt.providerId);
@@ -267,7 +295,12 @@ export async function invokeUnifiedStream(
           estimatedReserveTokens: options?.maxTokens ?? Math.max(rt.maxTokens, 4096),
         });
 
-    await acquireAiSlot(options?.signal);
+    try {
+      await acquireAiSlot(options?.signal);
+    } catch (err) {
+      reservation.release();
+      throw err;
+    }
     const started = Date.now();
     const requestId = uid();
 

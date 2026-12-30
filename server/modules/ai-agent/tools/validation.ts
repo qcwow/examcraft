@@ -13,6 +13,7 @@ const VALID_QUESTION_TYPES = new Set([
   'material_analysis',
   'code_reading',
   'code_fill',
+  'proof',
 ]);
 
 const VALID_MISTAKE_STATUSES = new Set(['active_or_reviewing', 'active', 'reviewing', 'graduated', 'all']);

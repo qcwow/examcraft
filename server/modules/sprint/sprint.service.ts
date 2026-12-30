@@ -1,19 +1,26 @@
 import type { AuthUser } from '../../../shared/contracts/index.ts';
 import { db } from '../../db.ts';
+import {
+  assertCourseAccess,
+  getEffectiveCourseConfigForUser,
+  getEffectiveExamDateForUser,
+  materialVisibilitySql,
+} from '../../services/coursePermissions.ts';
 import { detectCourseProfile } from '../../services/courseProfiles.ts';
 import { getMasteryDetailFromRow } from '../../services/mastery.ts';
-import { HttpError } from '../../services/permissions.ts';
 import { getSpecialtiesForProfile } from '../../services/specialtyPacks.ts';
 import { computeDaysUntilShanghai } from '../../services/time.ts';
 
 export function getSprintPackageForUser(user: AuthUser, courseId: string, requestedMode = 'auto') {
   const userId = user.id;
-  const course = db.prepare('SELECT * FROM courses WHERE id = ?').get(courseId) as Record<string, unknown> | undefined;
-  if (!course) {
-    throw new HttpError(404, '课程不存在', 'NOT_FOUND');
-  }
+  const courseRow = assertCourseAccess(user, courseId);
+  const course = courseRow as unknown as Record<string, unknown>;
+  const effectiveConfig = getEffectiveCourseConfigForUser(userId, courseRow);
+  const effectiveExamDate = getEffectiveExamDateForUser(userId, courseId) || effectiveConfig.examDate;
+  const effectiveScopeSummary = effectiveConfig.examScopeSummary;
+  const effectiveTargetScore = effectiveConfig.targetScore;
 
-  const daysLeft = computeDaysUntilShanghai(String(course.exam_date || ''));
+  const daysLeft = computeDaysUntilShanghai(effectiveExamDate);
   const effectiveMode: '7d' | '3d' | '1d' | '2h' =
     requestedMode === '7d' || requestedMode === '3d' || requestedMode === '1d' || requestedMode === '2h'
       ? requestedMode
@@ -73,18 +80,19 @@ export function getSprintPackageForUser(user: AuthUser, courseId: string, reques
       FROM questions
       WHERE course_id = ? AND scope_status != 'out_of_scope' AND source = 'extracted_past_exam'
         AND (owner_user_id IS NULL OR owner_user_id = ?)
-      ORDER BY CASE WHEN type IN ('calculation','modeling','material_analysis','code_reading','short_answer') THEN 1 ELSE 2 END
+      ORDER BY CASE WHEN type IN ('calculation','proof','modeling','material_analysis','code_reading','short_answer') THEN 1 ELSE 2 END
       LIMIT ?
     `)
     .all(courseId, userId, effectiveMode === '2h' ? 6 : effectiveMode === '1d' ? 12 : 20) as Array<
     Record<string, unknown>
   >;
 
+  const matVis = materialVisibilitySql('', userId);
   const keyPointMaterials = db
     .prepare(
-      "SELECT title, substr(raw_text, 1, 1500) AS excerpt FROM materials WHERE course_id = ? AND category = 'key_points' ORDER BY created_at DESC LIMIT 3"
+      `SELECT title, substr(raw_text, 1, 1500) AS excerpt FROM materials WHERE course_id = ? AND category = 'key_points' AND ${matVis.clause} ORDER BY created_at DESC LIMIT 3`
     )
-    .all(courseId) as Array<{ title: string; excerpt: string }>;
+    .all(courseId, ...matVis.params) as Array<{ title: string; excerpt: string }>;
 
   const modeMeta: Record<string, { title: string; focus: string; maxItems: number }> = {
     '7d': { title: '考前 7 天全面攻坚模式', focus: '补齐未掌握必考点 + 专题计算/建模/代码刷透 + 整套模拟卷检验', maxItems: 25 },
@@ -98,7 +106,7 @@ export function getSprintPackageForUser(user: AuthUser, courseId: string, reques
 
   const onePageLines: string[] = [
     `# 《${course.name}》${meta.title} · 一页纸速记版（${user.displayName || ''} 专属）`,
-    `> 考试日期：${course.exam_date || '未设置'}${daysLeft !== null ? `（距考试 ${daysLeft} 天）` : ''} ｜ 范围：${course.exam_scope_summary || '以已确认考纲为准'}`,
+    `> 考试日期：${effectiveExamDate || '未设置'}${daysLeft !== null ? `（距考试 ${daysLeft} 天）` : ''} ｜ 目标分：${effectiveTargetScore} 分 ｜ 范围：${effectiveScopeSummary || '以已确认考纲为准'}`,
     `> 冲刺策略：${meta.focus}`,
     '',
     '## 一、必考核心清单与个人未掌握预警',
@@ -140,12 +148,16 @@ export function getSprintPackageForUser(user: AuthUser, courseId: string, reques
   return {
     courseId,
     courseName: String(course.name),
-    examDate: String(course.exam_date || ''),
+    examDate: effectiveExamDate,
+    courseDefaultExamDate: String(course.exam_date || ''),
+    targetScore: effectiveTargetScore,
+    priority: effectiveConfig.priority,
+    isPinned: effectiveConfig.isPinned,
     daysLeft,
     mode: effectiveMode,
     modeTitle: meta.title,
     modeFocus: meta.focus,
-    examScopeSummary: String(course.exam_scope_summary || ''),
+    examScopeSummary: effectiveScopeSummary,
     mustKnowList: kpSlice.map((k) => ({
       id: String(k.id),
       name: String(k.name),

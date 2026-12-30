@@ -1,4 +1,5 @@
 import { nowIso, safeJsonParse, uid } from '../../db.ts';
+import { getEffectiveExamDateForUser } from '../../services/coursePermissions.ts';
 import { detectCourseProfile } from '../../services/courseProfiles.ts';
 import { assertPlanTaskOwned, HttpError } from '../../services/permissions.ts';
 import { getSpecialtiesForProfile } from '../../services/specialtyPacks.ts';
@@ -8,7 +9,7 @@ import {
   findStudyPlanRow,
   findStudyPlanTaskRows,
   findUserCourseTargetScore,
-  listAllCourseRows,
+  listActiveShelfCourseRowsForUser,
   listWeakOrReviewKpsForCourse,
   saveGeneratedStudyPlan,
   updateStudyPlanTaskStatusRow,
@@ -103,9 +104,9 @@ export function generateDailyPlanForUser(userId: string, input: GenerateDailyPla
   const usedMinutes = keepCompleted.reduce((s, t) => s + t.estimatedMinutes, 0);
   let remainingBudget = Math.max(20, totalBudgetMinutes - usedMinutes);
 
-  const courses = listAllCourseRows();
+  const courses = listActiveShelfCourseRowsForUser(userId);
   if (courses.length === 0) {
-    throw new HttpError(400, '暂无课程，无法生成今日复习计划', 'BAD_REQUEST');
+    throw new HttpError(400, '你的个人复习书架中暂无课程，请先从课程图书馆加入课程后再生成每日计划', 'BAD_REQUEST');
   }
 
   interface CandidateTask {
@@ -126,15 +127,19 @@ export function generateDailyPlanForUser(userId: string, input: GenerateDailyPla
     const courseId = String(c.id);
     const courseName = String(c.name);
     const profileKey = detectCourseProfile(courseName);
-    const daysLeft = computeDaysUntilShanghai(String(c.exam_date || ''));
+    const effectiveExamDate = getEffectiveExamDateForUser(userId, courseId) || String(c.effective_exam_date || c.exam_date || '');
+    const daysLeft = computeDaysUntilShanghai(effectiveExamDate);
     const goalScore = findUserCourseTargetScore(userId, courseId);
-    const targetScore = Number(targetScores[courseId] ?? goalScore ?? c.target_score ?? 88);
+    const targetScore = Number(targetScores[courseId] ?? goalScore ?? c.effective_target_score ?? c.target_score ?? 88);
+    const shelfPriority = Number(c.shelf_priority || 3);
+    const shelfPriorityBoost = shelfPriority === 1 ? 1.3 : shelfPriority === 2 ? 1.15 : shelfPriority >= 4 ? 0.85 : 1.0;
+    const pinnedBoost = Number(c.is_pinned || 0) ? 1.12 : 1.0;
 
     const urgencyWeight =
       daysLeft === null ? 1.0 : daysLeft <= 3 ? 2.6 : daysLeft <= 7 ? 2.0 : daysLeft <= 12 ? 1.5 : 1.1;
     const userBoost = priorityCourseId === courseId ? 1.45 : 1.0;
     const scoreGoalBoost = targetScore >= 90 ? 1.15 : 1.0;
-    const baseWeight = urgencyWeight * userBoost * scoreGoalBoost;
+    const baseWeight = urgencyWeight * userBoost * scoreGoalBoost * shelfPriorityBoost * pinnedBoost;
 
     const dueMistakes = countDueMistakesForCourse(userId, courseId, now);
     if (dueMistakes > 0) {
@@ -243,6 +248,23 @@ export function generateDailyPlanForUser(userId: string, input: GenerateDailyPla
         targetParams: { courseId, specialtyId: 'uml_class' },
         priorityScore: 88 * baseWeight * (yesterdayTitles.has(t1) ? 0.72 : 1),
       });
+    } else if (profileKey === 'optimization') {
+      const specs = getSpecialtiesForProfile('optimization');
+      const dayIdx = Math.floor(new Date(planDate).getTime() / 86400000) % Math.max(1, specs.length);
+      const picked = specs[dayIdx];
+      if (picked) {
+        candidates.push({
+          courseId,
+          courseName,
+          taskType: 'specialty',
+          title: `${courseName}：完成「${picked.title.replace(/^\d+\.\s*/, '')}」核心推导与计算训练`,
+          description: '计算占 50 分、证明占 20 分、简答占 30 分，手写推导并核对前提假设与反例。',
+          estimatedMinutes: 40,
+          targetTab: 'specialty',
+          targetParams: { courseId, specialtyId: picked.id },
+          priorityScore: 88 * baseWeight,
+        });
+      }
     }
 
     if (daysLeft !== null && daysLeft <= 10) {

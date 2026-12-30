@@ -16,7 +16,12 @@ const authRoutes = (await import('../routes/auth.ts')).default;
 const { authMiddleware } = await import('../shared/authContext.ts');
 const coursesRoutes = (await import('../routes/courses.ts')).default;
 const { questionRoutes } = await import('../modules/question/index.ts');
-const { examRoutes, recoverInterruptedExamGradingJobs } = await import('../modules/exam/index.ts');
+const {
+  examRoutes,
+  recoverInterruptedExamGradingJobs,
+  regradeExamPendingItemsForUser,
+  submitExamForUser,
+} = await import('../modules/exam/index.ts');
 const studyHubRoutes = (await import('../routes/studyHub.ts')).default;
 const { aiAgentRoutes, runAgentTool } = await import('../modules/ai-agent/index.ts');
 
@@ -1559,6 +1564,269 @@ describe('P1 #2: Mock Exam Auto-Save Race Condition & Dual-Key Draft Recovery', 
       );
     } finally {
       await new Promise<void>((resolve) => mockGradeServer.close(() => resolve()));
+    }
+  });
+
+  test('[Round 5] Slow AI model timeout genuinely aborts upstream HTTP for item grading & exam summary, stops retries, frees AI slots, keeps pending_grade (never 0), logs unknown cost, and regrades cleanly', async () => {
+    const loginA = await apiReq('POST', '/api/auth/login', { body: { username: 'agentUserA', password: 'passwordA1' } });
+    const userA = loginA.json.user as { id: string };
+    const tokenA = String(loginA.json.token);
+    const courses = (await apiReq('GET', '/api/courses', { token: tokenA })).json as unknown as Array<{ id: string }>;
+    const courseId = courses[0].id;
+    const now = nowIso();
+
+    const subjQId = 'arch-slow-subj-q';
+    db.prepare(`
+      INSERT OR IGNORE INTO questions (id, course_id, chapter_id, source, type, difficulty, stem, options_json, answer, rubric_json, explanation, knowledge_points_json, tags_json, verified_status, scope_status, is_ai_generated, owner_user_id, created_at)
+      VALUES (?, ?, NULL, 'textbook_bank', 'short_answer', 'medium', '简述TCP三次握手过程', '[]', 'SYN -> SYN+ACK -> ACK', '["三次握手报文(5分)"]', '标准解析', '[]', '[]', 'human_verified', 'in_scope', 0, NULL, ?)
+    `).run(subjQId, courseId, now);
+
+    type MockMode = 'slow_hang' | 'fast_ok' | 'transient_503';
+    let mode: MockMode = 'slow_hang';
+    let gradeRequests = 0;
+    let gradeAborted = 0;
+    let summaryRequests = 0;
+    let summaryAborted = 0;
+    const activeTimers = new Set<ReturnType<typeof setTimeout>>();
+
+    const slowMockServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as {
+          messages?: Array<{ content?: string }>;
+        };
+        const userText = String(body.messages?.[1]?.content || '');
+        const isSummary = userText.includes('考后诊断与提分处方');
+        if (isSummary) summaryRequests += 1;
+        else gradeRequests += 1;
+
+        req.on('close', () => {
+          if (!res.writableEnded) {
+            if (isSummary) summaryAborted += 1;
+            else gradeAborted += 1;
+          }
+        });
+
+        if (mode === 'transient_503') {
+          res.writeHead(503, { 'Content-Type': 'text/plain' });
+          res.end('Upstream overloaded');
+          return;
+        }
+
+        if (mode === 'fast_ok') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              id: `fast-${Date.now()}`,
+              model: 'deepseek-chat',
+              usage: { prompt_tokens: 80, completion_tokens: 40, total_tokens: 120 },
+              choices: [
+                {
+                  message: {
+                    content: isSummary
+                      ? '快速考后诊断报告'
+                      : JSON.stringify({
+                          earnedScore: 4,
+                          isCorrect: true,
+                          feedbackMarkdown: '三次握手描述准确',
+                          rubricBreakdown: [{ point: '三次握手', earned: 4, max: 5, comment: '清晰' }],
+                          knowledgeReviewMarkdown: '复习建议',
+                        }),
+                  },
+                },
+              ],
+            })
+          );
+          return;
+        }
+
+        // mode === 'slow_hang': stall 1500ms so 120ms timeout must genuinely abort socket before response
+        const timer = setTimeout(() => {
+          activeTimers.delete(timer);
+          if (!res.writableEnded) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                id: 'late-never-accepted',
+                model: 'deepseek-chat',
+                usage: { prompt_tokens: 99, completion_tokens: 99, total_tokens: 198 },
+                choices: [{ message: { content: JSON.stringify({ earnedScore: 5, isCorrect: true, feedbackMarkdown: 'late' }) } }],
+              })
+            );
+          }
+        }, 1500);
+        activeTimers.add(timer);
+        req.on('close', () => {
+          clearTimeout(timer);
+          activeTimers.delete(timer);
+        });
+      });
+    });
+
+    await new Promise<void>((resolve) => slowMockServer.listen(0, '127.0.0.1', () => resolve()));
+    const addr = slowMockServer.address();
+    assert.ok(addr && typeof addr === 'object');
+    setSetting('apiBaseUrl', `http://127.0.0.1:${addr.port}/v1`);
+    setSetting('apiKey', 'local-mock-key');
+    setSetting('modelName', 'deepseek-chat');
+
+    try {
+      // === Scenario A: Single-item subjective grading times out -> real TCP abort, pending_grade (NOT 0), slot=0, cost=null ===
+      const examSlowItemId = 'exam-slow-item-1';
+      const itemSlowId = 'item-slow-1';
+      db.prepare(`
+        INSERT INTO exams (id, user_id, course_id, title, mode, config_json, duration_minutes, total_score, earned_score, status, ai_summary_markdown, started_at, submitted_at, draft_version)
+        VALUES (?, ?, ?, '慢模型单题超时测试卷', 'mock_exam', '{}', 60, 5, NULL, 'in_progress', '', ?, NULL, 0)
+      `).run(examSlowItemId, userA.id, courseId, now);
+      db.prepare(`
+        INSERT INTO exam_items (id, exam_id, question_id, idx, max_score, user_answer, is_correct, earned_score, ai_feedback_markdown, rubric_breakdown_json, knowledge_review_markdown, flagged, mastered_mistake, grading_status, grading_error)
+        VALUES (?, ?, ?, 0, 5, 'SYN, SYN+ACK, ACK', NULL, NULL, '', '[]', '', 0, 0, 'not_graded', '')
+      `).run(itemSlowId, examSlowItemId, subjQId);
+
+      const timeoutLogsBefore = (
+        db.prepare("SELECT COUNT(*) AS c FROM ai_usage_logs WHERE user_id = ? AND status = 'timeout'").get(userA.id) as { c: number }
+      ).c;
+
+      mode = 'slow_hang';
+      const subRes = await submitExamForUser(
+        userA.id,
+        examSlowItemId,
+        [{ id: itemSlowId, userAnswer: 'SYN, SYN+ACK, ACK' }],
+        { draftVersion: 0, itemTimeoutMs: 120, summaryTimeoutMs: 120 }
+      );
+      await new Promise((r) => setTimeout(r, 40));
+
+      assert.equal(subRes.status, 'partially_graded');
+      assert.equal(subRes.pendingCount, 1);
+      assert.equal(gradeRequests, 1, 'Must NOT retry after timeout abort');
+      assert.equal(gradeAborted, 1, 'Underlying HTTP connection must be aborted on timeout');
+      assert.equal(getAiQueueStats().active, 0, 'AI concurrency slot must be released immediately after timeout');
+
+      // Item MUST be pending_grade with earnedScore=null (NEVER false 0!)
+      const itemRow = db
+        .prepare('SELECT grading_status, earned_score, grading_error FROM exam_items WHERE id = ?')
+        .get(itemSlowId) as { grading_status: string; earned_score: number | null; grading_error: string };
+      assert.equal(itemRow.grading_status, 'pending_grade');
+      assert.equal(itemRow.earned_score, null);
+      assert.ok(itemRow.grading_error.includes('超时'));
+
+      // Usage log records status='timeout' with unknown tokens & null cost
+      const timeoutLog = db
+        .prepare("SELECT status, feature, total_tokens, estimated_cost, usage_source FROM ai_usage_logs WHERE user_id = ? ORDER BY created_at DESC LIMIT 1")
+        .get(userA.id) as {
+        status: string;
+        feature: string;
+        total_tokens: number | null;
+        estimated_cost: number | null;
+        usage_source: string;
+      };
+      assert.equal(timeoutLog.status, 'timeout');
+      assert.equal(timeoutLog.feature, 'subjective_grade');
+      assert.equal(timeoutLog.total_tokens, null);
+      assert.equal(timeoutLog.estimated_cost, null);
+      assert.equal(timeoutLog.usage_source, 'unknown');
+      assert.equal(
+        (db.prepare("SELECT COUNT(*) AS c FROM ai_usage_logs WHERE user_id = ? AND status = 'timeout'").get(userA.id) as { c: number }).c,
+        timeoutLogsBefore + 1
+      );
+
+      // === Scenario B: Re-grade timed-out pending_grade item once model recovers -> clean score, zero duplicate attempts ===
+      mode = 'fast_ok';
+      const regradeRes = await regradeExamPendingItemsForUser(userA.id, examSlowItemId, itemSlowId, {
+        itemTimeoutMs: 2000,
+      });
+      assert.equal(regradeRes.regraded, 1);
+      assert.equal(regradeRes.stillPending, 0);
+      assert.equal(regradeRes.status, 'graded');
+      assert.equal(regradeRes.earnedScore, 4);
+
+      const attCountAfterRegrade = (
+        db.prepare('SELECT COUNT(*) AS c FROM question_attempts WHERE exam_item_id = ?').get(itemSlowId) as { c: number }
+      ).c;
+      assert.equal(attCountAfterRegrade, 1, 'Re-grading pending_grade item must update attempt in place without duplicates');
+
+      const successLog = db
+        .prepare("SELECT status, total_tokens, usage_source FROM ai_usage_logs WHERE user_id = ? AND feature = 'subjective_grade' ORDER BY created_at DESC LIMIT 1")
+        .get(userA.id) as { status: string; total_tokens: number | null; usage_source: string };
+      assert.equal(successLog.status, 'success');
+      assert.equal(successLog.total_tokens, 120);
+      assert.equal(successLog.usage_source, 'provider_usage');
+
+      // Calling regrade again without itemId (onlyPending=true) is a complete no-op (0 extra LLM calls!)
+      const callsBeforeNoop = gradeRequests;
+      const noopRegrade = await regradeExamPendingItemsForUser(userA.id, examSlowItemId);
+      assert.equal(noopRegrade.regraded, 0);
+      assert.equal(gradeRequests, callsBeforeNoop);
+
+      // === Scenario C: Whole-exam AI summary slow timeout -> aborts summary HTTP, keeps objective score & fallback summary ===
+      const examSlowSumId = 'exam-slow-summary-1';
+      const itemObjId = 'item-slow-sum-obj-1';
+      db.prepare(`
+        INSERT INTO exams (id, user_id, course_id, title, mode, config_json, duration_minutes, total_score, earned_score, status, ai_summary_markdown, started_at, submitted_at, draft_version)
+        VALUES (?, ?, ?, '慢模型整卷总结超时测试卷', 'mock_exam', '{}', 60, 5, NULL, 'in_progress', '', ?, NULL, 0)
+      `).run(examSlowSumId, userA.id, courseId, now);
+      db.prepare(`
+        INSERT INTO exam_items (id, exam_id, question_id, idx, max_score, user_answer, is_correct, earned_score, ai_feedback_markdown, rubric_breakdown_json, knowledge_review_markdown, flagged, mastered_mistake, grading_status, grading_error)
+        VALUES (?, ?, 'arch-q-1', 0, 5, 'A', NULL, NULL, '', '[]', '', 0, 0, 'not_graded', '')
+      `).run(itemObjId, examSlowSumId);
+
+      mode = 'slow_hang';
+      const sumTimeoutRes = await submitExamForUser(
+        userA.id,
+        examSlowSumId,
+        [{ id: itemObjId, userAnswer: 'A' }],
+        { draftVersion: 0, itemTimeoutMs: 1000, summaryTimeoutMs: 120 }
+      );
+      await new Promise((r) => setTimeout(r, 40));
+
+      assert.equal(sumTimeoutRes.status, 'graded');
+      assert.equal(sumTimeoutRes.earnedScore, 5);
+      assert.equal(summaryRequests, 1);
+      assert.equal(summaryAborted, 1, 'Slow exam AI summary request must be genuinely aborted on timeout');
+      assert.equal(getAiQueueStats().active, 0, 'AI slot must be released after summary timeout');
+
+      const sumLog = db
+        .prepare("SELECT status, feature, total_tokens, estimated_cost FROM ai_usage_logs WHERE user_id = ? AND feature = 'exam_grade' ORDER BY created_at DESC LIMIT 1")
+        .get(userA.id) as { status: string; feature: string; total_tokens: number | null; estimated_cost: number | null };
+      assert.equal(sumLog.status, 'timeout');
+      assert.equal(sumLog.total_tokens, null);
+      assert.equal(sumLog.estimated_cost, null);
+
+      const sumExamDetail = await apiReq('GET', `/api/exams/${examSlowSumId}`, { token: tokenA });
+      assert.ok(String(sumExamDetail.json.aiSummaryMarkdown).includes('5 / 5'), 'Deterministic fallback summary must be preserved');
+
+      // === Scenario D: Transient 503 retry backoff MUST abort immediately on timeout without sending retry #2 ===
+      const exam503Id = 'exam-503-backoff-abort';
+      const item503Id = 'item-503-1';
+      db.prepare(`
+        INSERT INTO exams (id, user_id, course_id, title, mode, config_json, duration_minutes, total_score, earned_score, status, ai_summary_markdown, started_at, submitted_at, draft_version)
+        VALUES (?, ?, ?, '503退避取消测试卷', 'mock_exam', '{}', 60, 5, NULL, 'in_progress', '', ?, NULL, 0)
+      `).run(exam503Id, userA.id, courseId, now);
+      db.prepare(`
+        INSERT INTO exam_items (id, exam_id, question_id, idx, max_score, user_answer, is_correct, earned_score, ai_feedback_markdown, rubric_breakdown_json, knowledge_review_markdown, flagged, mastered_mistake, grading_status, grading_error)
+        VALUES (?, ?, ?, 0, 5, 'TCP三次握手', NULL, NULL, '', '[]', '', 0, 0, 'not_graded', '')
+      `).run(item503Id, exam503Id, subjQId);
+
+      const reqsBefore503 = gradeRequests;
+      mode = 'transient_503';
+      const started503 = Date.now();
+      const res503 = await submitExamForUser(
+        userA.id,
+        exam503Id,
+        [{ id: item503Id, userAnswer: 'TCP三次握手' }],
+        { draftVersion: 0, itemTimeoutMs: 120 }
+      );
+      const elapsed503 = Date.now() - started503;
+
+      assert.equal(res503.status, 'partially_graded');
+      assert.equal(res503.pendingCount, 1);
+      assert.equal(gradeRequests, reqsBefore503 + 1, 'Timeout during 503 retry backoff must cancel retry #2 immediately');
+      assert.ok(elapsed503 < 600, `Expected immediate abort around 120ms (not 800ms+ retry sleep), took ${elapsed503}ms`);
+      assert.equal(getAiQueueStats().active, 0);
+    } finally {
+      for (const t of activeTimers) clearTimeout(t);
+      await new Promise<void>((resolve) => slowMockServer.close(() => resolve()));
     }
   });
 });

@@ -30,6 +30,7 @@ import {
   CloudOff,
   Clock,
   AlertTriangle,
+  Flag,
   X,
 } from 'lucide-react';
 import {
@@ -51,6 +52,7 @@ import {
   type GradeResult,
   type Question,
   type QuestionDifficulty,
+  type QuestionSharePolicy,
   type QuestionType,
 } from '../types';
 import { RichContent } from './RichContent';
@@ -82,6 +84,7 @@ const ALL_TYPES: Array<{ value: QuestionType | 'all'; label: string }> = [
   { value: 'code_reading', label: '程序阅读' },
   { value: 'code_fill', label: '程序填空' },
   { value: 'calculation', label: '计算/推导' },
+  { value: 'proof', label: '证明题' },
   { value: 'programming', label: '编程/算法' },
 ];
 
@@ -116,6 +119,7 @@ export const DrillView: React.FC<DrillViewProps> = ({
   const [filterChapter, setFilterChapter] = useState<string>(initialChapterId || 'all');
   const [filterKpId, setFilterKpId] = useState<string>(initialKpId || 'all');
   const [includeOutOfScope, setIncludeOutOfScope] = useState(false);
+  const [includeUnverified, setIncludeUnverified] = useState(true);
   const [filterSource, setFilterSource] = useState<string>('all');
   const [filterDifficulty, setFilterDifficulty] = useState<QuestionDifficulty | 'all'>('all');
   const [scopeFilter, setScopeFilter] = useState<DrillScopeFilter>('all');
@@ -157,9 +161,18 @@ export const DrillView: React.FC<DrillViewProps> = ({
   const [genType, setGenType] = useState<QuestionType>('single_choice');
   const [genCount, setGenCount] = useState(5);
   const [genDifficulty, setGenDifficulty] = useState<'mixed' | 'easy' | 'medium' | 'hard'>('mixed');
+  const [genSharePolicy, setGenSharePolicy] = useState<QuestionSharePolicy>('course_shared');
+  const [genVisibilityTarget, setGenVisibilityTarget] = useState<'public' | 'private' | 'pending_review'>('public');
   const [focusKeyPointsOnly, setFocusKeyPointsOnly] = useState(true);
   const [customTopic, setCustomTopic] = useState('');
   const [generating, setGenerating] = useState(false);
+
+  // Question feedback modal
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
+  const [feedbackReason, setFeedbackReason] = useState<'wrong_answer' | 'typo' | 'out_of_scope' | 'duplicate' | 'unclear' | 'other'>('wrong_answer');
+  const [feedbackDetail, setFeedbackDetail] = useState('');
+  const [feedbackSuggested, setFeedbackSuggested] = useState('');
+  const [submittingFeedback, setSubmittingFeedback] = useState(false);
 
   // Practice state per question ID
   const [answers, setAnswers] = useState<Record<string, string>>({});
@@ -348,10 +361,11 @@ export const DrillView: React.FC<DrillViewProps> = ({
     if (filterKpId !== 'all') qs.set('kpId', filterKpId);
     if (filterDifficulty !== 'all') qs.set('difficulty', filterDifficulty);
     if (includeOutOfScope) qs.set('includeOutOfScope', '1');
+    if (!includeUnverified) qs.set('includeUnverified', '0');
     const list = await drillApi.listQuestions(course.id, qs);
     setQuestions(list);
     setQuestionsLoaded(true);
-  }, [course.id, filterType, filterChapter, filterKpId, filterDifficulty, includeOutOfScope]);
+  }, [course.id, filterType, filterChapter, filterKpId, filterDifficulty, includeOutOfScope, includeUnverified]);
 
   useEffect(() => {
     if (!hydrated) return;
@@ -575,17 +589,45 @@ export const DrillView: React.FC<DrillViewProps> = ({
         chapterIds: filterChapter !== 'all' ? [filterChapter] : [],
         focusKeyPointsOnly,
         customTopic,
+        sharePolicy: genSharePolicy,
+        visibilityTarget: isAdmin && genSharePolicy === 'course_shared' ? genVisibilityTarget : undefined,
       });
       setFilterType(genType);
       setScopeFilter('all');
       if (res.questions[0]?.id) setCurrentQuestionId(res.questions[0].id);
-      setBanner({ type: 'ok', text: `AI 已生成 ${res.questions.length} 道【${QUESTION_TYPE_META[genType].label}】，立即开始刷题！` });
+      setBanner({
+        type: 'ok',
+        text: `AI 已生成 ${res.questions.length} 道【${QUESTION_TYPE_META[genType].label}】（${genSharePolicy === 'course_shared' ? '已入本课程共享候选题库' : '已存入你的个人题库'}），立即开始刷题！`,
+      });
       await loadQuestions();
       onRefreshCourse();
     } catch (err) {
       setBanner({ type: 'err', text: (err as Error).message });
     } finally {
       setGenerating(false);
+    }
+  };
+
+  const handleSubmitFeedback = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentQ) return;
+    setSubmittingFeedback(true);
+    setBanner(null);
+    try {
+      await drillApi.submitFeedback(currentQ.id, {
+        issueType: feedbackReason,
+        description: feedbackDetail.trim() || '题目存在质量或答案争议',
+        suggestedAnswer: feedbackSuggested.trim(),
+      });
+      setFeedbackOpen(false);
+      setFeedbackDetail('');
+      setFeedbackSuggested('');
+      setBanner({ type: 'ok', text: '报错反馈已提交！该题已标记为「存在争议」并进入管理员纠错审核队列。' });
+      await loadQuestions();
+    } catch (err) {
+      setBanner({ type: 'err', text: (err as Error).message });
+    } finally {
+      setSubmittingFeedback(false);
     }
   };
 
@@ -1078,6 +1120,15 @@ export const DrillView: React.FC<DrillViewProps> = ({
                       />
                       答对自动下一题
                     </label>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer" title="普通练习默认包含待核验题目，取消勾选可仅刷已核验/已纠正题">
+                      <input
+                        type="checkbox"
+                        checked={includeUnverified}
+                        onChange={(e) => setIncludeUnverified(e.target.checked)}
+                        className="rounded border-slate-300 text-indigo-600"
+                      />
+                      含待核验题
+                    </label>
                     <label className="inline-flex items-center gap-1.5 cursor-pointer" title="默认仅显示考纲范围内有效题目">
                       <input
                         type="checkbox"
@@ -1142,14 +1193,39 @@ export const DrillView: React.FC<DrillViewProps> = ({
                 </div>
 
                 <div className="col-span-2 md:col-span-5">
-                  <label className="block text-[10px] font-semibold text-slate-500 mb-1">指定出题考点关键词（可选）</label>
-                  <input
-                    type="text"
-                    value={customTopic}
-                    onChange={(e) => setCustomTopic(e.target.value)}
-                    placeholder={`输入《${course.name}》想专项巩固的考点关键词...`}
-                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs focus:border-indigo-400 focus:outline-none"
-                  />
+                  <label className="block text-[10px] font-semibold text-slate-500 mb-1">
+                    指定出题考点 & 共享归属（默认同课程共享，降低重复出题 Token）
+                  </label>
+                  <div className="flex gap-1.5">
+                    <input
+                      type="text"
+                      value={customTopic}
+                      onChange={(e) => setCustomTopic(e.target.value)}
+                      placeholder={`输入《${course.name}》想专项巩固的考点关键词...`}
+                      className="flex-1 min-w-0 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs focus:border-indigo-400 focus:outline-none"
+                    />
+                    <select
+                      data-testid="drill-share-policy-select"
+                      value={genSharePolicy}
+                      onChange={(e) => setGenSharePolicy(e.target.value as QuestionSharePolicy)}
+                      className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs text-slate-700"
+                      title="选择 AI 生成题目的可见归属"
+                    >
+                      <option value="course_shared">同课程共享</option>
+                      <option value="private">仅自己使用</option>
+                    </select>
+                    {isAdmin && genSharePolicy === 'course_shared' && (
+                      <select
+                        value={genVisibilityTarget}
+                        onChange={(e) => setGenVisibilityTarget(e.target.value as 'public' | 'private' | 'pending_review')}
+                        className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs text-slate-700"
+                        title="管理员入库选项"
+                      >
+                        <option value="public">入共享候选库</option>
+                        <option value="pending_review">入待审核库</option>
+                      </select>
+                    )}
+                  </div>
                 </div>
 
                 <div className="col-span-2 md:col-span-2">
@@ -1250,6 +1326,26 @@ export const DrillView: React.FC<DrillViewProps> = ({
                         同类变式题
                       </span>
                     )}
+                    {currentQ.qualityStatus === 'disputed' && (
+                      <span className="rounded-md bg-rose-50 border border-rose-200 px-2 py-0.5 text-xs font-semibold text-rose-700">
+                        存在争议
+                      </span>
+                    )}
+                    {currentQ.qualityStatus === 'corrected' && (
+                      <span className="rounded-md bg-teal-50 border border-teal-200 px-2 py-0.5 text-xs font-semibold text-teal-700">
+                        已纠正
+                      </span>
+                    )}
+                    {currentQ.qualityStatus === 'human_verified' && (
+                      <span className="rounded-md bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-xs text-emerald-700">
+                        人工已核验
+                      </span>
+                    )}
+                    {currentQ.qualityStatus === 'ai_reviewed' && (
+                      <span className="rounded-md bg-sky-50 border border-sky-200 px-2 py-0.5 text-xs text-sky-700">
+                        AI已复核
+                      </span>
+                    )}
                     {currentRes?.attemptedAt && (
                       <span className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 text-[11px] text-slate-500">
                         <Clock className="h-3 w-3" /> 作答于 {formatAttemptTime(currentRes.attemptedAt)}
@@ -1299,6 +1395,15 @@ export const DrillView: React.FC<DrillViewProps> = ({
                       title="在右侧打开本题个人笔记（仅自己可见）"
                     >
                       ✎ 个人笔记
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="drill-report-feedback-btn"
+                      onClick={() => setFeedbackOpen(true)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2 py-1 text-xs text-slate-500 hover:border-amber-300 hover:bg-amber-50 hover:text-amber-700"
+                      title="反馈题目答案错误、题干歧义或超纲"
+                    >
+                      <Flag className="h-3 w-3" /> 报错
                     </button>
                     {isAdmin && (
                       <button
@@ -2170,6 +2275,80 @@ export const DrillView: React.FC<DrillViewProps> = ({
                 </>
               )}
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Question Error Feedback Modal */}
+      {feedbackOpen && currentQ && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white p-5 shadow-2xl border border-slate-200 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
+                <Flag className="h-4 w-4 text-amber-600" /> 题目纠错与质量反馈
+              </h3>
+              <button onClick={() => setFeedbackOpen(false)} className="rounded-lg p-1 text-slate-400 hover:bg-slate-100">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-500">
+              提交后本题将自动标记为「存在争议」并通知管理员统一审核纠正，帮助同课程同学提升题库准确度。
+            </p>
+            <form onSubmit={handleSubmitFeedback} className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">问题类型</label>
+                <select
+                  value={feedbackReason}
+                  onChange={(e) => setFeedbackReason(e.target.value as typeof feedbackReason)}
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs bg-white"
+                >
+                  <option value="wrong_answer">标准答案有误</option>
+                  <option value="unclear">题干/选项歧义或不完整</option>
+                  <option value="out_of_scope">超出本课程考试范围</option>
+                  <option value="duplicate">与题库已有题目重复</option>
+                  <option value="typo">公式/代码/排版错误</option>
+                  <option value="other">其他质量问题</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">问题描述</label>
+                <textarea
+                  rows={3}
+                  value={feedbackDetail}
+                  onChange={(e) => setFeedbackDetail(e.target.value)}
+                  placeholder="请简述错误原因或依据（如课本第几章公式）..."
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">建议修正答案（选填）</label>
+                <input
+                  type="text"
+                  value={feedbackSuggested}
+                  onChange={(e) => setFeedbackSuggested(e.target.value)}
+                  placeholder="如：正确选项应为 B"
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setFeedbackOpen(false)}
+                  className="rounded-xl px-3.5 py-1.5 text-xs text-slate-600 hover:bg-slate-100"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  disabled={submittingFeedback}
+                  data-testid="submit-question-feedback-btn"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-amber-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
+                >
+                  {submittingFeedback && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  提交报错反馈
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

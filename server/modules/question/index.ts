@@ -22,6 +22,8 @@ export {
   crossCheckQuestion,
   lookupExternalTiku,
   deleteQuestionForUser,
+  requestShareQuestionForUser,
+  reviewShareQuestionByAdmin,
 } from './question.service.ts';
 export {
   getDrillSessionStateForUser,

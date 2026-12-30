@@ -10,7 +10,8 @@ export type QuestionType =
   | 'modeling'
   | 'material_analysis'
   | 'code_reading'
-  | 'code_fill';
+  | 'code_fill'
+  | 'proof';
 
 export type QuestionDifficulty = 'easy' | 'medium' | 'hard';
 
@@ -32,9 +33,41 @@ export interface LinkedKnowledgePoint {
   status: string;
 }
 
+export type QuestionVisibility = 'public' | 'private' | 'pending_review';
+export type QuestionShareStatus = 'none' | 'pending_review' | 'approved' | 'rejected';
+export type QuestionQualityStatus =
+  | 'unverified'
+  | 'ai_reviewed'
+  | 'human_verified'
+  | 'disputed'
+  | 'corrected'
+  | 'disabled';
+export type QuestionSharePolicy = 'course_shared' | 'private';
+
+export interface QuestionFeedbackItem {
+  id: string;
+  questionId: string;
+  courseId: string;
+  courseName?: string;
+  questionStem?: string;
+  questionAnswer?: string;
+  questionType?: string;
+  qualityStatus?: QuestionQualityStatus;
+  userId: string;
+  reporterName?: string;
+  issueType: string;
+  description: string;
+  suggestedAnswer: string;
+  status: 'open' | 'resolved' | 'dismissed';
+  adminNote: string;
+  createdAt: string;
+  resolvedAt: string | null;
+}
+
 export interface Question {
   id: string;
   courseId: string;
+  courseName?: string;
   chapterId: string | null;
   source: string;
   type: QuestionType;
@@ -48,10 +81,26 @@ export interface Question {
   linkedKps?: LinkedKnowledgePoint[];
   tags?: string[];
   verifiedStatus?: VerifiedStatus;
+  qualityStatus?: QuestionQualityStatus;
   verifyNote?: string;
   scopeStatus?: string;
   isAiGenerated?: boolean;
+  isSharedCandidate?: boolean;
+  generationScope?: 'course_shared' | 'private_custom';
+  feedbackCount?: number;
   ownerUserId?: string | null;
+  creatorUserId?: string | null;
+  creatorName?: string;
+  visibility?: QuestionVisibility;
+  generationModel?: string;
+  originExamId?: string | null;
+  originExamTitle?: string;
+  originQuestionId?: string | null;
+  shareStatus?: QuestionShareStatus;
+  shareSubmittedAt?: string | null;
+  shareReviewNote?: string;
+  usageCount?: number;
+  isBookmarked?: boolean;
   sourceBasis?: string;
   commonMistake?: string;
   subQuestions?: SubQuestionDef[];
