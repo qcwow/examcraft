@@ -1,0 +1,1004 @@
+import React, { useEffect, useState } from 'react';
+import {
+  Layers,
+  ShieldCheck,
+  HeartPulse,
+  Link2,
+  Loader2,
+  CheckCircle2,
+  XCircle,
+  Sparkles,
+  BookOpen,
+  Target,
+  AlertTriangle,
+  Play,
+  Pause,
+  RefreshCw,
+  Wrench,
+  Plus,
+  Trash2,
+} from 'lucide-react';
+import { api } from '../lib/api';
+import {
+  MASTERY_STATUS_META,
+  QUESTION_TYPE_META,
+  SCOPE_STATUS_META,
+  type Course,
+  type MasteryStatus,
+  type QuestionType,
+  type ScopeStatus,
+} from '../types';
+import { RichContent } from './RichContent';
+
+interface MatrixItem {
+  id: string;
+  chapterId: string | null;
+  chapterTitle: string;
+  kpCode: string;
+  name: string;
+  aliases: string[];
+  importance: string;
+  scopeStatus: ScopeStatus;
+  scopeSource: string;
+  allowedTypes: string[];
+  summary: string;
+  formulas: string;
+  textbookRef: string;
+  linkedQuestionCount: number;
+  pastExamCount: number;
+  activeMistakeCount: number;
+  lastPracticedAt: string;
+  nextReviewAt: string;
+  mastery: {
+    masteryLevel: number;
+    masteryStatus: MasteryStatus;
+    coverageRate: number;
+    accuracyRate: number;
+    distinctQuestionsPracticed: number;
+    rawAttempts: number;
+    wrongCount: number;
+    explanation: string;
+  };
+  suggestedAction: string;
+}
+
+interface MatchReport {
+  totalQuestions: number;
+  inScopeQuestions: number;
+  linkedConfirmedQuestions: number;
+  pendingReviewQuestions: number;
+  unlinkedQuestions: number;
+  associationRate: number;
+  pendingLinks: Array<{
+    questionId: string;
+    stemPreview: string;
+    kpId: string;
+    kpName: string;
+    confidence: number;
+    matchMethod: string;
+    matchedTerm: string;
+  }>;
+  unlinkedSamples: Array<{
+    questionId: string;
+    type: string;
+    stemPreview: string;
+    rawKpNames: string[];
+  }>;
+}
+
+interface ScopeRule {
+  id: string;
+  targetType: 'chapter' | 'kp' | 'question_type' | 'question';
+  targetId: string;
+  targetLabel: string;
+  scopeStatus: ScopeStatus;
+  allowedTypes: string[];
+  sourcePriority: number;
+  sourceLabel: string;
+  conflictInfo: Array<{ sourceLabel: string; scopeStatus: string; note?: string }>;
+  confirmedByUser: boolean;
+  notes: string;
+}
+
+interface BankHealth {
+  totalQuestions: number;
+  inScopeQuestions: number;
+  outOfScopeQuestions: number;
+  verifiedCount: number;
+  pastExamCount: number;
+  aiGeneratedCount: number;
+  completenessScore: number;
+  typeGaps: Array<{
+    type: string;
+    label: string;
+    blueprintCount: number;
+    recommendedBankTarget: number;
+    availableInScope: number;
+    gapForOneMock: number;
+    gapForTarget: number;
+  }>;
+  emptyMustExamKPs: Array<{ kpId: string; name: string; scopeStatus: string }>;
+  overPopulatedKPs: Array<{ kpId: string; name: string; questionCount: number }>;
+  duplicateGroups: Array<{ stemHash: string; stemPreview: string; questionIds: string[]; count: number }>;
+  missingAnswerOrExplanation: Array<{ questionId: string; type: string; stemPreview: string; missingAnswer: boolean; missingExplanation: boolean }>;
+  misclassifiedQuestions: Array<{ questionId: string; currentType: string; suggestedType: string; reason: string; stemPreview: string }>;
+  missingImageQuestions: Array<{ questionId: string; type: string; stemPreview: string }>;
+  estimatedFillCost: { totalRecommendedNew: number; estimatedTokens: number; estimatedCostCny: number };
+}
+
+interface BatchJob {
+  id: string;
+  status: string;
+  totalItems: number;
+  completedItems: number;
+  failedItems: number;
+  estimatedTokens: number;
+  estimatedCostCny: number;
+  errorMessage: string;
+  progress: { cursor?: number; logs?: string[] };
+}
+
+interface KnowledgeMapViewProps {
+  course: Course;
+  isAdmin?: boolean;
+  onJumpToDrill: (params: { kpId?: string; chapterId?: string }) => void;
+  onJumpToChapter: (chapterId: string) => void;
+  onJumpToMistakes: () => void;
+  onRefreshCourse: () => void;
+}
+
+export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
+  course,
+  isAdmin = false,
+  onJumpToDrill,
+  onJumpToChapter,
+  onJumpToMistakes,
+  onRefreshCourse,
+}) => {
+  const [subTab, setSubTab] = useState<'matrix' | 'links' | 'scope' | 'health'>('matrix');
+  const [matrix, setMatrix] = useState<MatrixItem[]>([]);
+  const [matchReport, setMatchReport] = useState<MatchReport | null>(null);
+  const [scopeRules, setScopeRules] = useState<ScopeRule[]>([]);
+  const [health, setHealth] = useState<BankHealth | null>(null);
+  const [jobs, setJobs] = useState<BatchJob[]>([]);
+  const [filter, setFilter] = useState<string>('all');
+  const [busy, setBusy] = useState<string | null>(null);
+  const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  // Add custom scope rule form
+  const [newRuleLabel, setNewRuleLabel] = useState('');
+  const [newRuleScope, setNewRuleScope] = useState<ScopeStatus>('excluded');
+  const [newRuleNotes, setNewRuleNotes] = useState('');
+
+  // Manual link selector for unlinked questions
+  const [manualKpChoice, setManualKpChoice] = useState<Record<string, string>>({});
+
+  const loadAll = async () => {
+    const [mRes, rRes, hRes, jRes] = await Promise.all([
+      api.get<{ items: MatrixItem[]; matchReport: MatchReport }>(`/api/kp-engine/course/${course.id}/matrix`),
+      api.get<ScopeRule[]>(`/api/kp-engine/course/${course.id}/scope-rules`),
+      api.get<BankHealth>(`/api/kp-engine/course/${course.id}/bank-health`),
+      isAdmin ? api.get<BatchJob[]>(`/api/kp-engine/course/${course.id}/batch-jobs`).catch(() => []) : Promise.resolve([]),
+    ]);
+    setMatrix(mRes.items);
+    setMatchReport(mRes.matchReport);
+    setScopeRules(rRes);
+    setHealth(hRes);
+    setJobs(jRes);
+  };
+
+  useEffect(() => {
+    loadAll().catch(() => {});
+  }, [course.id]);
+
+  // Poll batch jobs while running
+  const hasRunningJob = jobs.some((j) => j.status === 'running' || j.status === 'pending');
+  useEffect(() => {
+    if (!hasRunningJob) return;
+    const t = setInterval(() => {
+      api.get<BatchJob[]>(`/api/kp-engine/course/${course.id}/batch-jobs`).then(setJobs).catch(() => {});
+    }, 3000);
+    return () => clearInterval(t);
+  }, [hasRunningJob, course.id]);
+
+  const handleRepairAll = async () => {
+    setBusy('repair');
+    setMsg(null);
+    try {
+      const res = await api.post<{ report: MatchReport; tax: { totalKPs: number }; outOfScope: number }>(
+        `/api/kp-engine/course/${course.id}/repair-all`
+      );
+      setMsg({
+        type: 'ok',
+        text: `一键检查与修复完成！当前共 ${res.tax.totalKPs} 个考点，有效题目知识点关联率 ${res.report.associationRate}%，已过滤超纲题 ${res.outOfScope} 道并重算掌握度。`,
+      });
+      await loadAll();
+      onRefreshCourse();
+    } catch (err) {
+      setMsg({ type: 'err', text: (err as Error).message });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleImportCurated = async () => {
+    setBusy('curated');
+    setMsg(null);
+    try {
+      const res = await api.post<{ imported: { inserted: number; skipped: number }; matched: { associationRate: number } }>(
+        `/api/specialties/course/${course.id}/import-curated`
+      );
+      setMsg({
+        type: 'ok',
+        text: `已导入考纲校核精选包：新增 ${res.imported.inserted} 题（跳过已有重复 ${res.imported.skipped} 题），零 AI 额度消耗，关联率 ${res.matched.associationRate}%！`,
+      });
+      await loadAll();
+      onRefreshCourse();
+    } catch (err) {
+      setMsg({ type: 'err', text: (err as Error).message });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleLinkAction = async (questionId: string, kpId: string, status: 'confirmed' | 'rejected') => {
+    await api.patch('/api/kp-engine/links', { questionId, kpId, status, courseId: course.id });
+    await loadAll();
+  };
+
+  const handleAiMatchUnlinked = async () => {
+    setBusy('ai-match');
+    setMsg(null);
+    try {
+      const res = await api.post<{ processed: number; matched: number }>(`/api/kp-engine/course/${course.id}/ai-match-unlinked`, {
+        limit: 15,
+      });
+      setMsg({ type: 'ok', text: `AI 辅助匹配完成：检查 ${res.processed} 题，新增 ${res.matched} 条关联（低置信度自动入待确认）。` });
+      await loadAll();
+    } catch (err) {
+      setMsg({ type: 'err', text: (err as Error).message });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleUpdateRule = async (rule: ScopeRule, nextScope: ScopeStatus) => {
+    await api.put(`/api/kp-engine/scope-rules/${rule.id}`, {
+      scopeStatus: nextScope,
+      confirmedByUser: true,
+    });
+    await loadAll();
+    setMsg({ type: 'ok', text: `已确认并应用考纲范围规则「${rule.targetLabel}」→ ${SCOPE_STATUS_META[nextScope].label}` });
+  };
+
+  const handleAddScopeRule = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newRuleLabel.trim()) return;
+    await api.post(`/api/kp-engine/course/${course.id}/scope-rules`, {
+      targetType: 'chapter',
+      targetLabel: newRuleLabel.trim(),
+      scopeStatus: newRuleScope,
+      notes: newRuleNotes.trim(),
+    });
+    setNewRuleLabel('');
+    setNewRuleNotes('');
+    await loadAll();
+  };
+
+  const handleDedupe = async () => {
+    setBusy('dedupe');
+    try {
+      const res = await api.post<{ removedCount: number }>(`/api/kp-engine/course/${course.id}/dedupe`);
+      setMsg({ type: 'ok', text: `批量去重完成：安全移除 ${res.removedCount} 道重复题（保留已核验、真题及历史做过的记录）。` });
+      await loadAll();
+      onRefreshCourse();
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleFixMisclassified = async () => {
+    setBusy('reclass');
+    try {
+      const res = await api.post<{ fixed: number }>(`/api/kp-engine/course/${course.id}/fix-misclassified`);
+      setMsg({ type: 'ok', text: `已自动修正 ${res.fixed} 道疑似分类错误题目的题型！` });
+      await loadAll();
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleStartGapFill = async (type: string, count: number, kpName?: string) => {
+    const safeCount = Math.min(20, Math.max(2, count));
+    const estCost = ((safeCount * 650) / 1000 * 0.003).toFixed(3);
+    if (!confirm(`将启动可暂停/断点续传的 AI 补题任务：生成 ${safeCount} 道【${QUESTION_TYPE_META[type as QuestionType]?.label || type}】（预估费用约 ¥${estCost}），生成题目将标记为“AI生成·待人工核验”。确认开始？`)) {
+      return;
+    }
+    await api.post(`/api/kp-engine/course/${course.id}/batch-jobs/start`, {
+      items: [{ type, count: safeCount, kpName }],
+      batchSize: 4,
+    });
+    await loadAll();
+  };
+
+  const filteredMatrix = matrix.filter((item) => {
+    if (filter === 'must_exam') return item.scopeStatus === 'must_exam' || item.importance === 'high';
+    if (filter === 'unlearned') return item.mastery.masteryStatus === 'unlearned' || item.mastery.masteryStatus === 'learned_unpracticed';
+    if (filter === 'no_questions') return item.linkedQuestionCount === 0;
+    if (filter === 'low_accuracy') return item.mastery.rawAttempts > 0 && item.mastery.accuracyRate < 60;
+    if (filter === 'needs_review') return item.mastery.masteryStatus === 'needs_review';
+    if (filter === 'proficient') return item.mastery.masteryStatus === 'proficient' || item.mastery.masteryStatus === 'basic_mastery';
+    if (filter === 'weak_focus') return item.mastery.masteryStatus === 'weak_focus' || item.activeMistakeCount > 0;
+    return true;
+  });
+
+  return (
+    <div className="space-y-5">
+      {/* Header + Subtabs */}
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-1.5 rounded-xl bg-white border border-slate-200 p-1">
+          {[
+            { id: 'matrix', label: `考点地图 (${matrix.length})`, icon: Layers },
+            {
+              id: 'links',
+              label: `关联修复 (${matchReport?.associationRate ?? 0}%)`,
+              icon: Link2,
+            },
+            { id: 'scope', label: `考试范围 (${scopeRules.length})`, icon: ShieldCheck },
+            {
+              id: 'health',
+              label: `题库健康 (${health?.completenessScore ?? 0}%)`,
+              icon: HeartPulse,
+            },
+          ].map((t) => {
+            const Icon = t.icon;
+            return (
+              <button
+                key={t.id}
+                onClick={() => setSubTab(t.id as typeof subTab)}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-bold transition ${
+                  subTab === t.id ? 'bg-slate-900 text-white' : 'text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5" /> {t.label}
+              </button>
+            );
+          })}
+        </div>
+
+        {isAdmin && (
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              onClick={handleImportCurated}
+              disabled={busy !== null}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
+            >
+              {busy === 'curated' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+              导入考纲精选包（免额度）
+            </button>
+            <button
+              onClick={handleRepairAll}
+              disabled={busy !== null}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+            >
+              {busy === 'repair' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Wrench className="h-3.5 w-3.5" />}
+              一键同步考纲并修复关联
+            </button>
+          </div>
+        )}
+      </div>
+
+      {msg && (
+        <div
+          className={`rounded-xl border px-4 py-2.5 text-xs font-medium ${
+            msg.type === 'ok'
+              ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+              : 'border-rose-200 bg-rose-50 text-rose-800'
+          }`}
+        >
+          {msg.text}
+        </div>
+      )}
+
+      {/* TAB 1: 考点地图 (SYLLABUS COVERAGE MATRIX) */}
+      {subTab === 'matrix' && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap gap-1.5">
+            {[
+              { id: 'all', label: `全部考点 (${matrix.length})` },
+              { id: 'must_exam', label: '所有必考点' },
+              { id: 'unlearned', label: '尚未复习/未练' },
+              { id: 'no_questions', label: '没有练习题' },
+              { id: 'low_accuracy', label: '正确率 < 60%' },
+              { id: 'needs_review', label: '即将遗忘(待复测)' },
+              { id: 'weak_focus', label: '高频易错/薄弱' },
+              { id: 'proficient', label: '基本/熟练掌握' },
+            ].map((f) => (
+              <button
+                key={f.id}
+                onClick={() => setFilter(f.id)}
+                className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                  filter === f.id ? 'bg-indigo-600 text-white' : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50'
+                }`}
+              >
+                {f.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="rounded-2xl border border-slate-200 bg-white overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-200 bg-slate-50 text-slate-500">
+                <tr>
+                  <th className="px-4 py-3 font-bold">章节 / 知识点与计算依据</th>
+                  <th className="px-3 py-3 font-bold">范围/题型</th>
+                  <th className="px-3 py-3 font-bold text-center">关联题量</th>
+                  <th className="px-3 py-3 font-bold text-center">覆盖 / 正确 / 掌握</th>
+                  <th className="px-3 py-3 font-bold">当前状态</th>
+                  <th className="px-4 py-3 font-bold text-right">直达操作</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {filteredMatrix.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="px-4 py-12 text-center text-slate-400">
+                      当前筛选下暂无知识点（如课程尚无知识点体系，请点击右上角「一键同步考纲并修复关联」）。
+                    </td>
+                  </tr>
+                ) : (
+                  filteredMatrix.map((item) => {
+                    const mMeta = MASTERY_STATUS_META[item.mastery.masteryStatus] || MASTERY_STATUS_META.unlearned;
+                    const sMeta = SCOPE_STATUS_META[item.scopeStatus] || SCOPE_STATUS_META.normal;
+                    return (
+                      <tr key={item.id} className="hover:bg-slate-50/70 align-top">
+                        <td className="px-4 py-3 max-w-md">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            {item.kpCode && (
+                              <span className="font-mono text-[10px] rounded bg-slate-100 px-1.5 py-0.5 text-slate-500">
+                                {item.kpCode}
+                              </span>
+                            )}
+                            <span className="font-bold text-slate-900 text-sm">{item.name}</span>
+                            {item.textbookRef && (
+                              <span className="text-[10px] text-slate-400">{item.textbookRef}</span>
+                            )}
+                          </div>
+                          {item.summary && <p className="text-slate-600 mt-1 leading-relaxed">{item.summary}</p>}
+                          {item.formulas && (
+                            <div className="mt-1.5 rounded bg-slate-50 px-2 py-1">
+                              <RichContent content={item.formulas} className="text-[11px]" />
+                            </div>
+                          )}
+                          <div className="mt-1.5 text-[11px] text-slate-400">
+                            依据：{item.mastery.explanation}
+                          </div>
+                        </td>
+
+                        <td className="px-3 py-3 whitespace-nowrap">
+                          <span className={`inline-block rounded-md border px-2 py-0.5 text-[11px] font-bold ${sMeta.badge}`}>
+                            {sMeta.label}
+                          </span>
+                          {item.allowedTypes.length > 0 && (
+                            <div className="mt-1 text-[10px] text-slate-400">
+                              限：{item.allowedTypes.map((t) => QUESTION_TYPE_META[t as QuestionType]?.short || t).join('/')}
+                            </div>
+                          )}
+                        </td>
+
+                        <td className="px-3 py-3 text-center whitespace-nowrap">
+                          <div className="font-bold text-slate-900">{item.linkedQuestionCount} 题</div>
+                          <div className="text-[10px] text-slate-400">
+                            已练 {item.mastery.distinctQuestionsPracticed} · 真题 {item.pastExamCount}
+                          </div>
+                        </td>
+
+                        <td className="px-3 py-3 text-center whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1.5 text-[11px]">
+                            <span title="知识点题目覆盖率" className="text-slate-500">覆 {item.mastery.coverageRate}%</span>
+                            <span className="text-slate-300">|</span>
+                            <span title="加权做题正确率" className="text-sky-700 font-semibold">正 {item.mastery.accuracyRate}%</span>
+                            <span className="text-slate-300">|</span>
+                            <span title="综合知识掌握率" className="font-extrabold text-indigo-700">掌 {item.mastery.masteryLevel}%</span>
+                          </div>
+                          <div className="mt-1.5 h-1.5 w-28 mx-auto rounded-full bg-slate-100 overflow-hidden">
+                            <div
+                              className={`h-full rounded-full ${
+                                item.mastery.masteryLevel >= 80
+                                  ? 'bg-emerald-500'
+                                  : item.mastery.masteryLevel >= 50
+                                    ? 'bg-indigo-500'
+                                    : 'bg-rose-500'
+                              }`}
+                              style={{ width: `${item.mastery.masteryLevel}%` }}
+                            />
+                          </div>
+                        </td>
+
+                        <td className="px-3 py-3 whitespace-nowrap">
+                          <span className={`inline-block rounded-md border px-2 py-0.5 text-[11px] font-bold ${mMeta.badge}`}>
+                            {mMeta.label}
+                          </span>
+                          <div className="text-[10px] text-slate-500 mt-1">{item.suggestedAction}</div>
+                        </td>
+
+                        <td className="px-4 py-3 text-right whitespace-nowrap">
+                          <div className="flex items-center justify-end gap-1.5">
+                            <button
+                              onClick={() => onJumpToDrill({ kpId: item.id })}
+                              className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-indigo-700"
+                            >
+                              <Target className="h-3 w-3" /> 刷此考点
+                            </button>
+                            {item.chapterId && (
+                              <button
+                                onClick={() => onJumpToChapter(item.chapterId!)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-100"
+                                title="前往对应章节精讲"
+                              >
+                                <BookOpen className="h-3 w-3" /> 精讲
+                              </button>
+                            )}
+                            {item.activeMistakeCount > 0 && (
+                              <button
+                                onClick={onJumpToMistakes}
+                                className="rounded-lg bg-rose-50 border border-rose-200 px-2 py-1 text-[11px] font-bold text-rose-700 hover:bg-rose-100"
+                              >
+                                错题({item.activeMistakeCount})
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 2: 知识点关联检查与修复 */}
+      {subTab === 'links' && matchReport && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="rounded-2xl border border-slate-200 bg-white p-4">
+              <div className="text-xs text-slate-500">有效题知识点关联率</div>
+              <div className={`text-2xl font-extrabold mt-1 ${matchReport.associationRate >= 95 ? 'text-emerald-600' : 'text-amber-600'}`}>
+                {matchReport.associationRate}%
+              </div>
+              <div className="text-[11px] text-slate-400 mt-0.5">目标 ≥ 95%（不强行关联无关点）</div>
+            </div>
+            <div className="rounded-2xl border border-slate-200 bg-white p-4">
+              <div className="text-xs text-slate-500">已确认关联题目</div>
+              <div className="text-2xl font-extrabold text-slate-900 mt-1">
+                {matchReport.linkedConfirmedQuestions} <span className="text-xs font-normal text-slate-400">/ {matchReport.inScopeQuestions}</span>
+              </div>
+            </div>
+            <div className="rounded-2xl border border-slate-200 bg-white p-4">
+              <div className="text-xs text-slate-500">低置信度待确认</div>
+              <div className="text-2xl font-extrabold text-amber-600 mt-1">{matchReport.pendingReviewQuestions}</div>
+            </div>
+            <div className="rounded-2xl border border-slate-200 bg-white p-4">
+              <div className="text-xs text-slate-500">未关联有效题目</div>
+              <div className="text-2xl font-extrabold text-rose-600 mt-1">{matchReport.unlinkedQuestions}</div>
+            </div>
+          </div>
+
+          {isAdmin && (
+            <div className="flex flex-wrap gap-2">
+              <button
+                onClick={handleRepairAll}
+                disabled={busy !== null}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
+              >
+                <RefreshCw className="h-3.5 w-3.5" /> 确定性规则批量匹配 + 重算掌握率
+              </button>
+              {matchReport.unlinkedQuestions > 0 && (
+                <button
+                  onClick={handleAiMatchUnlinked}
+                  disabled={busy !== null}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-violet-200 bg-violet-50 px-4 py-2 text-xs font-semibold text-violet-700 hover:bg-violet-100"
+                >
+                  {busy === 'ai-match' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+                  AI 辅助匹配剩余未关联题（每次最多15题）
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Pending Review Queue */}
+          <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-3">
+            <h3 className="text-sm font-bold text-slate-900">待人工确认关联列表 ({matchReport.pendingLinks.length})</h3>
+            {matchReport.pendingLinks.length === 0 ? (
+              <div className="text-xs text-slate-400 py-4">当前没有低置信度待确认关联。</div>
+            ) : (
+              <div className="divide-y divide-slate-100">
+                {matchReport.pendingLinks.map((pl) => (
+                  <div key={`${pl.questionId}-${pl.kpId}`} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div className="min-w-0 text-xs">
+                      <div className="text-slate-800 font-medium truncate">{pl.stemPreview}</div>
+                      <div className="text-slate-500 mt-1">
+                        建议考点：<strong className="text-indigo-700">{pl.kpName}</strong> · 置信度{' '}
+                        <strong>{Math.round(pl.confidence * 100)}%</strong> · 命中词：{pl.matchedTerm}
+                      </div>
+                    </div>
+                    {isAdmin && (
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          onClick={() => handleLinkAction(pl.questionId, pl.kpId, 'confirmed')}
+                          className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-emerald-700"
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5" /> 确认
+                        </button>
+                        <button
+                          onClick={() => handleLinkAction(pl.questionId, pl.kpId, 'rejected')}
+                          className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-100"
+                        >
+                          <XCircle className="h-3.5 w-3.5" /> 拒绝
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Unlinked Manual Assignment */}
+          {matchReport.unlinkedSamples.length > 0 && (
+            <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-3">
+              <h3 className="text-sm font-bold text-slate-900">未关联有效题目（可手动指定知识点）</h3>
+              <div className="divide-y divide-slate-100">
+                {matchReport.unlinkedSamples.slice(0, 20).map((u) => (
+                  <div key={u.questionId} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                    <div className="min-w-0">
+                      <div className="text-slate-800 truncate">{u.stemPreview}</div>
+                      {u.rawKpNames.length > 0 && (
+                        <div className="text-[11px] text-slate-400">原标签：{u.rawKpNames.join('、')}</div>
+                      )}
+                    </div>
+                    {isAdmin && (
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <select
+                          value={manualKpChoice[u.questionId] || ''}
+                          onChange={(e) => setManualKpChoice((p) => ({ ...p, [u.questionId]: e.target.value }))}
+                          className="rounded-lg border border-slate-300 px-2 py-1 text-xs max-w-[200px]"
+                        >
+                          <option value="">选择知识点...</option>
+                          {matrix.map((kp) => (
+                            <option key={kp.id} value={kp.id}>
+                              {kp.name}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          disabled={!manualKpChoice[u.questionId]}
+                          onClick={() => handleLinkAction(u.questionId, manualKpChoice[u.questionId], 'confirmed')}
+                          className="rounded-lg bg-indigo-600 px-2.5 py-1 text-xs font-semibold text-white disabled:opacity-40"
+                        >
+                          绑定
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 3: 考试范围管理 */}
+      {subTab === 'scope' && (
+        <div className="space-y-4">
+          <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">可配置考试范围规则（统一作用于刷题/出题/模考/计划/冲刺）</h3>
+                <p className="text-xs text-slate-500">
+                  来源优先级：1.老师最新考纲 &gt; 2.老师重点 &gt; 3.题型分值 &gt; 4.历年真题 &gt; 5.课本讲义 &gt; 6.AI推断。超纲题保留在库中但默认不参与期末复习。
+                </p>
+              </div>
+              {isAdmin && (
+                <button
+                  onClick={async () => {
+                    await api.post(`/api/kp-engine/course/${course.id}/scope-rules/sync-defaults`);
+                    await loadAll();
+                    setMsg({ type: 'ok', text: '已同步默认老师考纲范围规则并重新筛选题库范围。' });
+                  }}
+                  className="rounded-xl border border-indigo-200 bg-indigo-50 px-3.5 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-100"
+                >
+                  同步老师默认考纲规则
+                </button>
+              )}
+            </div>
+
+            {isAdmin && (
+              <form onSubmit={handleAddScopeRule} className="grid grid-cols-1 md:grid-cols-12 gap-2 pt-2 border-t border-slate-100">
+                <input
+                  type="text"
+                  value={newRuleLabel}
+                  onChange={(e) => setNewRuleLabel(e.target.value)}
+                  placeholder="新增范围规则对象（如：第7章 网络安全）"
+                  className="md:col-span-4 rounded-xl border border-slate-300 px-3 py-1.5 text-xs"
+                />
+                <select
+                  value={newRuleScope}
+                  onChange={(e) => setNewRuleScope(e.target.value as ScopeStatus)}
+                  className="md:col-span-2 rounded-xl border border-slate-300 px-2.5 py-1.5 text-xs bg-white"
+                >
+                  {Object.entries(SCOPE_STATUS_META).map(([k, v]) => (
+                    <option key={k} value={k}>
+                      {v.label}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  value={newRuleNotes}
+                  onChange={(e) => setNewRuleNotes(e.target.value)}
+                  placeholder="说明依据（如：老师考前通知不考）"
+                  className="md:col-span-4 rounded-xl border border-slate-300 px-3 py-1.5 text-xs"
+                />
+                <button
+                  type="submit"
+                  className="md:col-span-2 inline-flex items-center justify-center gap-1 rounded-xl bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-600"
+                >
+                  <Plus className="h-3.5 w-3.5" /> 添加规则
+                </button>
+              </form>
+            )}
+          </div>
+
+          <div className="rounded-2xl border border-slate-200 bg-white divide-y divide-slate-100">
+            {scopeRules.map((rule) => (
+              <div key={rule.id} className="p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-bold text-slate-900">{rule.targetLabel}</span>
+                    <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500">
+                      P{rule.sourcePriority} · {rule.sourceLabel}
+                    </span>
+                    {rule.confirmedByUser && (
+                      <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700">
+                        已人工确认
+                      </span>
+                    )}
+                    {rule.conflictInfo.length > 0 && (
+                      <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-800">
+                        ⚠️ 存在来源冲突待确认
+                      </span>
+                    )}
+                  </div>
+                  {rule.notes && <p className="text-xs text-slate-500">{rule.notes}</p>}
+                </div>
+
+                {isAdmin ? (
+                  <div className="flex items-center gap-2 shrink-0">
+                    <select
+                      value={rule.scopeStatus}
+                      onChange={(e) => handleUpdateRule(rule, e.target.value as ScopeStatus)}
+                      className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold"
+                    >
+                      {Object.entries(SCOPE_STATUS_META).map(([k, v]) => (
+                        <option key={k} value={k}>
+                          {v.label}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      onClick={async () => {
+                        await api.delete(`/api/kp-engine/scope-rules/${rule.id}`);
+                        await loadAll();
+                      }}
+                      className="p-1.5 text-slate-400 hover:text-rose-600"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ) : (
+                  <span className={`shrink-0 rounded-md border px-2 py-0.5 text-[11px] font-bold ${(SCOPE_STATUS_META[rule.scopeStatus] || SCOPE_STATUS_META.normal).badge}`}>
+                    {(SCOPE_STATUS_META[rule.scopeStatus] || SCOPE_STATUS_META.normal).label}
+                  </span>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 4: 题库健康检查与智能补全 */}
+      {subTab === 'health' && health && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+            <div className="rounded-2xl border border-slate-200 bg-white p-4">
+              <div className="text-xs text-slate-500">题库完整度</div>
+              <div className="text-2xl font-extrabold text-indigo-700 mt-1">{health.completenessScore}%</div>
+            </div>
+            <div className="rounded-2xl border border-slate-200 bg-white p-4">
+              <div className="text-xs text-slate-500">考纲有效 / 超纲过滤</div>
+              <div className="text-xl font-extrabold text-slate-900 mt-1">
+                {health.inScopeQuestions} <span className="text-xs text-slate-400">/ 滤 {health.outOfScopeQuestions}</span>
+              </div>
+            </div>
+            <div className="rounded-2xl border border-slate-200 bg-white p-4">
+              <div className="text-xs text-slate-500">真题 / AI生成 / 已核验</div>
+              <div className="text-sm font-bold text-slate-800 mt-2">
+                真题 {health.pastExamCount} · AI {health.aiGeneratedCount} · 核验 {health.verifiedCount}
+              </div>
+            </div>
+            <div className="rounded-2xl border border-slate-200 bg-white p-4">
+              <div className="text-xs text-slate-500">重复组 / 误分类</div>
+              <div className="text-xl font-extrabold text-amber-600 mt-1">
+                {health.duplicateGroups.length} / {health.misclassifiedQuestions.length}
+              </div>
+            </div>
+            <div className="rounded-2xl border border-slate-200 bg-white p-4">
+              <div className="text-xs text-slate-500">依赖缺失图片题</div>
+              <div className="text-xl font-extrabold text-rose-600 mt-1">{health.missingImageQuestions.length}</div>
+            </div>
+          </div>
+
+          {/* Type Gap Table + Batch Fill Trigger */}
+          <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">按考试蓝图与冲刺目标的题型缺口分析</h3>
+                <p className="text-xs text-slate-500">
+                  优先导入考纲精选包/提取已上传真题；使用 AI 补题前显示费用预估，且 AI 题绝不自动标记人工核验。
+                </p>
+              </div>
+              {isAdmin && (
+                <div className="flex items-center gap-2">
+                  {health.duplicateGroups.length > 0 && (
+                    <button
+                      onClick={handleDedupe}
+                      disabled={busy !== null}
+                      className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-800 hover:bg-amber-100"
+                    >
+                      一键安全去重 ({health.duplicateGroups.length}组)
+                    </button>
+                  )}
+                  {health.misclassifiedQuestions.length > 0 && (
+                    <button
+                      onClick={handleFixMisclassified}
+                      disabled={busy !== null}
+                      className="rounded-xl border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-100"
+                    >
+                      一键修正误分类 ({health.misclassifiedQuestions.length}题)
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-slate-200 bg-slate-50 text-slate-500">
+                  <tr>
+                    <th className="px-3 py-2.5">题型</th>
+                    <th className="px-3 py-2.5 text-center">单卷蓝图需求</th>
+                    <th className="px-3 py-2.5 text-center">建议题库目标</th>
+                    <th className="px-3 py-2.5 text-center">考纲内现有</th>
+                    <th className="px-3 py-2.5 text-center">距目标缺口</th>
+                    <th className="px-3 py-2.5 text-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {health.typeGaps.map((g) => (
+                    <tr key={g.type}>
+                      <td className="px-3 py-2.5 font-bold text-slate-800">{g.label}</td>
+                      <td className="px-3 py-2.5 text-center">{g.blueprintCount}</td>
+                      <td className="px-3 py-2.5 text-center">{g.recommendedBankTarget}</td>
+                      <td className="px-3 py-2.5 text-center font-bold text-indigo-700">{g.availableInScope}</td>
+                      <td className="px-3 py-2.5 text-center">
+                        {g.gapForTarget > 0 ? (
+                          <span className="rounded bg-rose-50 px-2 py-0.5 font-bold text-rose-700">缺 {g.gapForTarget}</span>
+                        ) : (
+                          <span className="text-emerald-600 font-bold">充足</span>
+                        )}
+                      </td>
+                      <td className="px-3 py-2.5 text-right">
+                        {isAdmin && g.gapForTarget > 0 && (
+                          <button
+                            onClick={() => handleStartGapFill(g.type, Math.min(12, g.gapForTarget))}
+                            className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-700"
+                          >
+                            <Sparkles className="h-3 w-3" /> AI 补 {Math.min(12, g.gapForTarget)} 题
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Empty Must-Exam KPs */}
+          {health.emptyMustExamKPs.length > 0 && (
+            <div className="rounded-2xl border border-rose-200 bg-rose-50/50 p-4 space-y-2">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-rose-800">
+                <AlertTriangle className="h-4 w-4" /> 以下 {health.emptyMustExamKPs.length} 个必考知识点目前 0 题覆盖：
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {health.emptyMustExamKPs.map((k) =>
+                  isAdmin ? (
+                    <button
+                      key={k.kpId}
+                      onClick={() => handleStartGapFill('single_choice', 4, k.name)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-white px-2.5 py-1 text-xs text-slate-800 hover:bg-rose-50"
+                    >
+                      {k.name} <span className="text-indigo-600 font-semibold">+AI补4题</span>
+                    </button>
+                  ) : (
+                    <span
+                      key={k.kpId}
+                      className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-white px-2.5 py-1 text-xs text-slate-800"
+                    >
+                      {k.name}
+                    </span>
+                  )
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Resumable Batch Jobs Panel */}
+          {jobs.length > 0 && (
+            <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-3">
+              <h3 className="text-sm font-bold text-slate-900">批量补题任务与断点续传记录</h3>
+              <div className="space-y-2">
+                {jobs.map((j) => (
+                  <div key={j.id} className="rounded-xl border border-slate-200 p-3.5 text-xs space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="font-bold text-slate-800">补题任务 {j.id.slice(0, 8)}</span>
+                        <span className="rounded bg-slate-100 px-2 py-0.5 font-semibold">{j.status}</span>
+                        <span className="text-slate-500">
+                          进度 {j.completedItems}/{j.totalItems}（失败 {j.failedItems}）· 预估 ¥{j.estimatedCostCny}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        {j.status === 'running' && (
+                          <button
+                            onClick={async () => {
+                              await api.post(`/api/kp-engine/batch-jobs/${j.id}/pause`);
+                              await loadAll();
+                            }}
+                            className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1 font-semibold text-amber-800"
+                          >
+                            <Pause className="h-3 w-3" /> 暂停
+                          </button>
+                        )}
+                        {(j.status === 'paused' || j.status === 'failed') && (
+                          <button
+                            onClick={async () => {
+                              await api.post(`/api/kp-engine/batch-jobs/${j.id}/resume`);
+                              await loadAll();
+                            }}
+                            className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 font-semibold text-white"
+                          >
+                            <Play className="h-3 w-3" /> 断点继续/重试
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
+                      <div
+                        className="h-full bg-indigo-600 transition-all"
+                        style={{ width: `${j.totalItems > 0 ? Math.round((j.completedItems / j.totalItems) * 100) : 0}%` }}
+                      />
+                    </div>
+                    {j.errorMessage && <div className="text-rose-600">{j.errorMessage}</div>}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};

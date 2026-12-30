@@ -1,0 +1,26 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+dist-server/
+
+# Runtime SQLite database, backups, uploads & secrets
+data/
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+!.env.example
+
+# Personal study materials (not part of source code)
+复习概念稿/
+整理好的资料/
+
+# OS & editor files
+.DS_Store
+._*
+*.log
+.vscode/
+.idea/

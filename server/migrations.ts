@@ -1,0 +1,1073 @@
+import { DatabaseSync } from 'node:sqlite';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DEFAULT_ADMIN_ID, getInitialAdminPassword, hashPassword } from './services/password.ts';
+import { getShanghaiDate } from './services/time.ts';
+
+export interface MigrationResult {
+  backupPath: string | null;
+  appliedMigrations: string[];
+  alreadyApplied: string[];
+  tableCounts: Record<string, number>;
+}
+
+function getColumnNames(db: DatabaseSync, table: string): Set<string> {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  return new Set(cols.map((c) => c.name));
+}
+
+export function ensureColumn(db: DatabaseSync, table: string, column: string, definition: string): boolean {
+  const cols = getColumnNames(db, table);
+  if (!cols.has(column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Create a consistent SQLite snapshot using VACUUM INTO before schema migrations.
+ */
+export function createConsistentBackup(db: DatabaseSync, dbPath: string, reason = 'auto'): string | null {
+  try {
+    const dir = path.join(path.dirname(dbPath), 'backups');
+    fs.mkdirSync(dir, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const backupFile = path.join(dir, `review-${reason}-${stamp}.db`);
+    // Escape single quotes in path
+    const safePath = backupFile.replace(/'/g, "''");
+    db.exec(`VACUUM INTO '${safePath}'`);
+    return backupFile;
+  } catch (err) {
+    console.warn('[Backup] VACUUM INTO failed, trying file copy fallback:', (err as Error).message);
+    try {
+      if (!fs.existsSync(dbPath)) return null;
+      const dir = path.join(path.dirname(dbPath), 'backups');
+      fs.mkdirSync(dir, { recursive: true });
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const backupFile = path.join(dir, `review-${reason}-${stamp}.db`);
+      fs.copyFileSync(dbPath, backupFile);
+      return backupFile;
+    } catch {
+      return null;
+    }
+  }
+}
+
+interface MigrationDef {
+  version: string;
+  description: string;
+  up: (db: DatabaseSync) => void;
+}
+
+const MIGRATIONS: MigrationDef[] = [
+  {
+    version: '20261229_001_expand_question_and_exam_constraints',
+    description: 'Expand questions.type CHECK (modeling, material_analysis, code_reading, code_fill) and exams.status/mode CHECK safely',
+    up: (db) => {
+      const qSchemaRow = db
+        .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'questions'")
+        .get() as { sql?: string } | undefined;
+
+      if (qSchemaRow?.sql && !qSchemaRow.sql.includes("'modeling'")) {
+        const existingCols = Array.from(getColumnNames(db, 'questions'));
+        db.exec('PRAGMA foreign_keys = OFF;');
+        db.exec(`
+          BEGIN TRANSACTION;
+          CREATE TABLE questions_v2 (
+            id TEXT PRIMARY KEY,
+            course_id TEXT NOT NULL,
+            chapter_id TEXT,
+            source TEXT NOT NULL DEFAULT 'generated',
+            type TEXT NOT NULL CHECK(type IN (
+              'single_choice', 'multiple_choice', 'true_false', 'fill_blank',
+              'short_answer', 'calculation', 'programming', 'analysis',
+              'modeling', 'material_analysis', 'code_reading', 'code_fill'
+            )),
+            difficulty TEXT NOT NULL DEFAULT 'medium' CHECK(difficulty IN ('easy', 'medium', 'hard')),
+            stem TEXT NOT NULL,
+            options_json TEXT DEFAULT '[]',
+            answer TEXT NOT NULL,
+            rubric_json TEXT DEFAULT '[]',
+            explanation TEXT DEFAULT '',
+            knowledge_points_json TEXT DEFAULT '[]',
+            tags_json TEXT DEFAULT '[]',
+            verified_status TEXT NOT NULL DEFAULT 'unverified',
+            verify_note TEXT DEFAULT '',
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE,
+            FOREIGN KEY (chapter_id) REFERENCES chapters(id) ON DELETE SET NULL
+          );
+        `);
+
+        const baseCols = [
+          'id', 'course_id', 'chapter_id', 'source', 'type', 'difficulty', 'stem',
+          'options_json', 'answer', 'rubric_json', 'explanation', 'knowledge_points_json',
+          'tags_json', 'verified_status', 'verify_note', 'created_at',
+        ].filter((c) => existingCols.includes(c));
+
+        const colCsv = baseCols.join(', ');
+        db.exec(`INSERT INTO questions_v2 (${colCsv}) SELECT ${colCsv} FROM questions;`);
+        db.exec(`
+          DROP TABLE questions;
+          ALTER TABLE questions_v2 RENAME TO questions;
+          CREATE INDEX IF NOT EXISTS idx_questions_course ON questions(course_id, type);
+          COMMIT;
+        `);
+        db.exec('PRAGMA foreign_keys = ON;');
+      }
+
+      const eSchemaRow = db
+        .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'exams'")
+        .get() as { sql?: string } | undefined;
+
+      if (eSchemaRow?.sql && !eSchemaRow.sql.includes("'partially_graded'")) {
+        const existingCols = Array.from(getColumnNames(db, 'exams'));
+        db.exec('PRAGMA foreign_keys = OFF;');
+        db.exec(`
+          BEGIN TRANSACTION;
+          CREATE TABLE exams_v2 (
+            id TEXT PRIMARY KEY,
+            course_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            mode TEXT NOT NULL CHECK(mode IN ('mock_exam', 'type_drill', 'weakness_drill', 'specialty_drill', 'retest_drill')),
+            config_json TEXT DEFAULT '{}',
+            duration_minutes INTEGER NOT NULL DEFAULT 120,
+            total_score REAL NOT NULL DEFAULT 100,
+            earned_score REAL,
+            status TEXT NOT NULL DEFAULT 'in_progress' CHECK(status IN ('in_progress', 'submitted', 'partially_graded', 'graded')),
+            ai_summary_markdown TEXT DEFAULT '',
+            started_at TEXT NOT NULL,
+            submitted_at TEXT,
+            FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE
+          );
+        `);
+
+        const baseCols = [
+          'id', 'course_id', 'title', 'mode', 'config_json', 'duration_minutes',
+          'total_score', 'earned_score', 'status', 'ai_summary_markdown', 'started_at', 'submitted_at',
+        ].filter((c) => existingCols.includes(c));
+        const colCsv = baseCols.join(', ');
+        db.exec(`INSERT INTO exams_v2 (${colCsv}) SELECT ${colCsv} FROM exams;`);
+        db.exec(`
+          DROP TABLE exams;
+          ALTER TABLE exams_v2 RENAME TO exams;
+          CREATE INDEX IF NOT EXISTS idx_exams_course ON exams(course_id);
+          COMMIT;
+        `);
+        db.exec('PRAGMA foreign_keys = ON;');
+      }
+    },
+  },
+  {
+    version: '20261229_002_add_upgrade_columns',
+    description: 'Add scope, mastery, metadata, and grading status columns to core tables',
+    up: (db) => {
+      // courses
+      ensureColumn(db, 'courses', 'target_score', 'INTEGER NOT NULL DEFAULT 88');
+      ensureColumn(db, 'courses', 'course_code', "TEXT DEFAULT ''");
+      ensureColumn(db, 'courses', 'exam_scope_summary', "TEXT DEFAULT ''");
+
+      // chapters
+      ensureColumn(db, 'chapters', 'scope_status', "TEXT NOT NULL DEFAULT 'normal'");
+      ensureColumn(db, 'chapters', 'allowed_types_json', "TEXT DEFAULT '[]'");
+      ensureColumn(db, 'chapters', 'last_studied_at', "TEXT DEFAULT ''");
+
+      // knowledge_points
+      ensureColumn(db, 'knowledge_points', 'kp_code', "TEXT DEFAULT ''");
+      ensureColumn(db, 'knowledge_points', 'aliases_json', "TEXT DEFAULT '[]'");
+      ensureColumn(db, 'knowledge_points', 'scope_status', "TEXT NOT NULL DEFAULT 'normal'");
+      ensureColumn(db, 'knowledge_points', 'scope_source', "TEXT DEFAULT ''");
+      ensureColumn(db, 'knowledge_points', 'allowed_types_json', "TEXT DEFAULT '[]'");
+      ensureColumn(db, 'knowledge_points', 'mastery_status', "TEXT NOT NULL DEFAULT 'unlearned'");
+      ensureColumn(db, 'knowledge_points', 'mastery_detail_json', "TEXT DEFAULT '{}'");
+      ensureColumn(db, 'knowledge_points', 'coverage_rate', 'INTEGER NOT NULL DEFAULT 0');
+      ensureColumn(db, 'knowledge_points', 'accuracy_rate', 'INTEGER NOT NULL DEFAULT 0');
+      ensureColumn(db, 'knowledge_points', 'last_practiced_at', "TEXT DEFAULT ''");
+      ensureColumn(db, 'knowledge_points', 'next_review_at', "TEXT DEFAULT ''");
+      ensureColumn(db, 'knowledge_points', 'consecutive_correct', 'INTEGER NOT NULL DEFAULT 0');
+      ensureColumn(db, 'knowledge_points', 'distinct_questions_practiced', 'INTEGER NOT NULL DEFAULT 0');
+      ensureColumn(db, 'knowledge_points', 'total_effective_attempts', 'REAL NOT NULL DEFAULT 0');
+      ensureColumn(db, 'knowledge_points', 'textbook_ref', "TEXT DEFAULT ''");
+
+      // questions
+      ensureColumn(db, 'questions', 'scope_status', "TEXT NOT NULL DEFAULT 'in_scope'");
+      ensureColumn(db, 'questions', 'is_ai_generated', 'INTEGER NOT NULL DEFAULT 0');
+      ensureColumn(db, 'questions', 'source_basis', "TEXT DEFAULT ''");
+      ensureColumn(db, 'questions', 'common_mistake', "TEXT DEFAULT ''");
+      ensureColumn(db, 'questions', 'sub_questions_json', "TEXT DEFAULT '[]'");
+      ensureColumn(db, 'questions', 'reference_diagram_code', "TEXT DEFAULT ''");
+      ensureColumn(db, 'questions', 'code_verification_status', "TEXT NOT NULL DEFAULT 'not_applicable'");
+      ensureColumn(db, 'questions', 'specialty_tag', "TEXT DEFAULT ''");
+      ensureColumn(db, 'questions', 'concise_answer', "TEXT DEFAULT ''");
+      ensureColumn(db, 'questions', 'keywords_json', "TEXT DEFAULT '[]'");
+      ensureColumn(db, 'questions', 'memory_tip', "TEXT DEFAULT ''");
+      ensureColumn(db, 'questions', 'textbook_ref', "TEXT DEFAULT ''");
+      ensureColumn(db, 'questions', 'stem_hash', "TEXT DEFAULT ''");
+      ensureColumn(db, 'questions', 'needs_image', 'INTEGER NOT NULL DEFAULT 0');
+
+      // exam_items
+      ensureColumn(db, 'exam_items', 'grading_status', "TEXT NOT NULL DEFAULT 'not_graded'");
+      ensureColumn(db, 'exam_items', 'grading_error', "TEXT DEFAULT ''");
+      ensureColumn(db, 'exam_items', 'sub_scores_json', "TEXT DEFAULT '[]'");
+      ensureColumn(db, 'exam_items', 'user_image_data', "TEXT DEFAULT ''");
+      ensureColumn(db, 'exam_items', 'user_diagram_code', "TEXT DEFAULT ''");
+      ensureColumn(db, 'exam_items', 'manual_graded_at', "TEXT DEFAULT ''");
+
+      // Backfill is_ai_generated for existing AI-generated questions
+      db.exec(`
+        UPDATE questions
+        SET is_ai_generated = 1
+        WHERE source IN ('generated', 'variant') AND is_ai_generated = 0;
+      `);
+
+      // Backfill grading_status for already graded exam_items
+      db.exec(`
+        UPDATE exam_items
+        SET grading_status = 'graded'
+        WHERE grading_status = 'not_graded' AND earned_score IS NOT NULL;
+      `);
+    },
+  },
+  {
+    version: '20261229_003_create_v2_tables',
+    description: 'Create question_knowledge_points, question_attempts, exam_scope_rules, mistake_records, flashcards, study_plans, batch_jobs tables',
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS question_knowledge_points (
+          question_id TEXT NOT NULL,
+          kp_id TEXT NOT NULL,
+          confidence REAL NOT NULL DEFAULT 1.0,
+          match_method TEXT NOT NULL DEFAULT 'exact',
+          status TEXT NOT NULL DEFAULT 'confirmed' CHECK(status IN ('confirmed', 'pending_review', 'rejected')),
+          matched_term TEXT DEFAULT '',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (question_id, kp_id),
+          FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE,
+          FOREIGN KEY (kp_id) REFERENCES knowledge_points(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS question_attempts (
+          id TEXT PRIMARY KEY,
+          course_id TEXT NOT NULL,
+          question_id TEXT NOT NULL,
+          exam_id TEXT,
+          exam_item_id TEXT UNIQUE,
+          source_mode TEXT NOT NULL DEFAULT 'drill',
+          score_ratio REAL NOT NULL DEFAULT 0,
+          earned_score REAL,
+          max_score REAL,
+          is_correct INTEGER,
+          difficulty TEXT NOT NULL DEFAULT 'medium',
+          grading_status TEXT NOT NULL DEFAULT 'graded' CHECK(grading_status IN ('graded', 'pending_grade', 'manual_graded')),
+          attempted_at TEXT NOT NULL,
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE,
+          FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS exam_scope_rules (
+          id TEXT PRIMARY KEY,
+          course_id TEXT NOT NULL,
+          target_type TEXT NOT NULL CHECK(target_type IN ('chapter', 'kp', 'question_type', 'question')),
+          target_id TEXT NOT NULL DEFAULT '',
+          target_label TEXT NOT NULL DEFAULT '',
+          scope_status TEXT NOT NULL DEFAULT 'normal' CHECK(scope_status IN (
+            'must_exam', 'high_freq', 'normal', 'objective_only',
+            'subjective_only', 'know_only', 'excluded', 'pending_confirm'
+          )),
+          allowed_types_json TEXT DEFAULT '[]',
+          excluded_types_json TEXT DEFAULT '[]',
+          source_priority INTEGER NOT NULL DEFAULT 5,
+          source_label TEXT DEFAULT '',
+          conflict_info_json TEXT DEFAULT '[]',
+          confirmed_by_user INTEGER NOT NULL DEFAULT 0,
+          notes TEXT DEFAULT '',
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS mistake_records (
+          id TEXT PRIMARY KEY,
+          course_id TEXT NOT NULL,
+          question_id TEXT NOT NULL UNIQUE,
+          first_wrong_at TEXT NOT NULL,
+          last_wrong_at TEXT NOT NULL,
+          last_attempt_at TEXT NOT NULL,
+          wrong_count INTEGER NOT NULL DEFAULT 1,
+          retest_pass_count INTEGER NOT NULL DEFAULT 0,
+          consecutive_correct INTEGER NOT NULL DEFAULT 0,
+          error_category TEXT NOT NULL DEFAULT 'unclassified',
+          error_reason TEXT DEFAULT '',
+          textbook_ref TEXT DEFAULT '',
+          next_retest_at TEXT,
+          status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'reviewing', 'graduated')),
+          last_exam_item_id TEXT,
+          history_json TEXT DEFAULT '[]',
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE,
+          FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS flashcards (
+          id TEXT PRIMARY KEY,
+          course_id TEXT NOT NULL,
+          chapter_id TEXT,
+          kp_id TEXT,
+          question_id TEXT,
+          card_type TEXT NOT NULL DEFAULT 'concept',
+          front TEXT NOT NULL,
+          back_full TEXT NOT NULL,
+          back_concise TEXT DEFAULT '',
+          keywords_json TEXT DEFAULT '[]',
+          rubric_json TEXT DEFAULT '[]',
+          memory_tip TEXT DEFAULT '',
+          common_mistake TEXT DEFAULT '',
+          textbook_ref TEXT DEFAULT '',
+          is_favorite INTEGER NOT NULL DEFAULT 0,
+          ease_factor REAL NOT NULL DEFAULT 2.5,
+          interval_days REAL NOT NULL DEFAULT 0,
+          repetitions INTEGER NOT NULL DEFAULT 0,
+          mastery_state TEXT NOT NULL DEFAULT 'new' CHECK(mastery_state IN ('new', 'learning', 'review', 'mastered')),
+          last_reviewed_at TEXT,
+          next_review_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE,
+          FOREIGN KEY (chapter_id) REFERENCES chapters(id) ON DELETE SET NULL,
+          FOREIGN KEY (kp_id) REFERENCES knowledge_points(id) ON DELETE SET NULL,
+          FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE SET NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS flashcard_reviews (
+          id TEXT PRIMARY KEY,
+          card_id TEXT NOT NULL,
+          course_id TEXT NOT NULL,
+          mode TEXT NOT NULL DEFAULT 'flip',
+          rating INTEGER NOT NULL,
+          user_input TEXT DEFAULT '',
+          matched_keywords_json TEXT DEFAULT '[]',
+          missing_keywords_json TEXT DEFAULT '[]',
+          ai_feedback TEXT DEFAULT '',
+          reviewed_at TEXT NOT NULL,
+          FOREIGN KEY (card_id) REFERENCES flashcards(id) ON DELETE CASCADE,
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS study_plans (
+          id TEXT PRIMARY KEY,
+          plan_date TEXT NOT NULL UNIQUE,
+          available_hours REAL NOT NULL DEFAULT 4,
+          priority_course_id TEXT DEFAULT '',
+          target_scores_json TEXT DEFAULT '{}',
+          notes TEXT DEFAULT '',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS study_plan_tasks (
+          id TEXT PRIMARY KEY,
+          plan_id TEXT NOT NULL,
+          course_id TEXT NOT NULL,
+          task_type TEXT NOT NULL,
+          title TEXT NOT NULL,
+          description TEXT DEFAULT '',
+          estimated_minutes INTEGER NOT NULL DEFAULT 30,
+          target_tab TEXT NOT NULL DEFAULT 'drill',
+          target_params_json TEXT DEFAULT '{}',
+          priority_score REAL NOT NULL DEFAULT 0,
+          status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'in_progress', 'completed', 'rescheduled', 'skipped')),
+          completed_at TEXT,
+          sort_order INTEGER NOT NULL DEFAULT 0,
+          FOREIGN KEY (plan_id) REFERENCES study_plans(id) ON DELETE CASCADE,
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS batch_jobs (
+          id TEXT PRIMARY KEY,
+          course_id TEXT NOT NULL,
+          job_type TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'running', 'paused', 'completed', 'failed', 'cancelled')),
+          total_items INTEGER NOT NULL DEFAULT 0,
+          completed_items INTEGER NOT NULL DEFAULT 0,
+          failed_items INTEGER NOT NULL DEFAULT 0,
+          estimated_tokens INTEGER NOT NULL DEFAULT 0,
+          estimated_cost_cny REAL NOT NULL DEFAULT 0,
+          config_json TEXT DEFAULT '{}',
+          progress_json TEXT DEFAULT '{}',
+          error_message TEXT DEFAULT '',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_qkp_kp ON question_knowledge_points(kp_id, status);
+        CREATE INDEX IF NOT EXISTS idx_qkp_q ON question_knowledge_points(question_id, status);
+        CREATE INDEX IF NOT EXISTS idx_attempts_course_q ON question_attempts(course_id, question_id, attempted_at);
+        CREATE INDEX IF NOT EXISTS idx_scope_course ON exam_scope_rules(course_id, target_type);
+        CREATE INDEX IF NOT EXISTS idx_mistakes_course ON mistake_records(course_id, status, next_retest_at);
+        CREATE INDEX IF NOT EXISTS idx_flashcards_course ON flashcards(course_id, mastery_state, next_review_at);
+        CREATE INDEX IF NOT EXISTS idx_plan_tasks_plan ON study_plan_tasks(plan_id, sort_order);
+        CREATE INDEX IF NOT EXISTS idx_batch_jobs_course ON batch_jobs(course_id, status);
+      `);
+    },
+  },
+  {
+    version: '20261229_004_backfill_attempts_and_mistakes',
+    description: 'Idempotently backfill question_attempts and mistake_records from historical exam_items',
+    up: (db) => {
+      // Backfill question_attempts from graded exam_items (unique exam_item_id guarantees zero duplication)
+      const items = db
+        .prepare(`
+          SELECT ei.id AS exam_item_id, ei.exam_id, ei.question_id, ei.max_score, ei.earned_score,
+                 ei.is_correct, ei.grading_status, ei.mastered_mistake,
+                 e.course_id, e.mode, COALESCE(e.submitted_at, e.started_at) AS ts,
+                 q.difficulty
+          FROM exam_items ei
+          JOIN exams e ON ei.exam_id = e.id
+          JOIN questions q ON ei.question_id = q.id
+          WHERE ei.earned_score IS NOT NULL AND ei.is_correct IS NOT NULL
+          ORDER BY ts ASC
+        `)
+        .all() as Array<{
+          exam_item_id: string;
+          exam_id: string;
+          question_id: string;
+          max_score: number;
+          earned_score: number;
+          is_correct: number;
+          grading_status: string;
+          mastered_mistake: number;
+          course_id: string;
+          mode: string;
+          ts: string;
+          difficulty: string;
+        }>;
+
+      const insertAttempt = db.prepare(`
+        INSERT OR IGNORE INTO question_attempts
+          (id, course_id, question_id, exam_id, exam_item_id, source_mode, score_ratio, earned_score, max_score, is_correct, difficulty, grading_status, attempted_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+
+      const wrongMap = new Map<string, {
+        courseId: string;
+        questionId: string;
+        firstWrongAt: string;
+        lastWrongAt: string;
+        lastAttemptAt: string;
+        wrongCount: number;
+        retestPassCount: number;
+        consecutiveCorrect: number;
+        lastExamItemId: string;
+        masteredFlag: boolean;
+        history: Array<{ at: string; isCorrect: boolean; scoreRatio: number; examItemId: string }>;
+      }>();
+
+      for (const it of items) {
+        const maxS = Math.max(0.5, Number(it.max_score) || 1);
+        const ratio = Math.max(0, Math.min(1, Number(it.earned_score) / maxS));
+        const gStatus = it.grading_status === 'manual_graded' ? 'manual_graded' : 'graded';
+        insertAttempt.run(
+          `att-${it.exam_item_id}`,
+          it.course_id,
+          it.question_id,
+          it.exam_id,
+          it.exam_item_id,
+          it.mode || 'drill',
+          ratio,
+          it.earned_score,
+          maxS,
+          it.is_correct ? 1 : 0,
+          it.difficulty || 'medium',
+          gStatus,
+          it.ts
+        );
+
+        const existing = wrongMap.get(it.question_id);
+        if (!it.is_correct) {
+          if (!existing) {
+            wrongMap.set(it.question_id, {
+              courseId: it.course_id,
+              questionId: it.question_id,
+              firstWrongAt: it.ts,
+              lastWrongAt: it.ts,
+              lastAttemptAt: it.ts,
+              wrongCount: 1,
+              retestPassCount: 0,
+              consecutiveCorrect: 0,
+              lastExamItemId: it.exam_item_id,
+              masteredFlag: Boolean(it.mastered_mistake),
+              history: [{ at: it.ts, isCorrect: false, scoreRatio: ratio, examItemId: it.exam_item_id }],
+            });
+          } else {
+            existing.lastWrongAt = it.ts;
+            existing.lastAttemptAt = it.ts;
+            existing.wrongCount += 1;
+            existing.consecutiveCorrect = 0;
+            existing.lastExamItemId = it.exam_item_id;
+            existing.masteredFlag = Boolean(it.mastered_mistake);
+            existing.history.push({ at: it.ts, isCorrect: false, scoreRatio: ratio, examItemId: it.exam_item_id });
+          }
+        } else if (existing) {
+          existing.lastAttemptAt = it.ts;
+          existing.retestPassCount += 1;
+          existing.consecutiveCorrect += 1;
+          existing.history.push({ at: it.ts, isCorrect: true, scoreRatio: ratio, examItemId: it.exam_item_id });
+        }
+      }
+
+      const upsertMistake = db.prepare(`
+        INSERT OR IGNORE INTO mistake_records
+          (id, course_id, question_id, first_wrong_at, last_wrong_at, last_attempt_at, wrong_count, retest_pass_count, consecutive_correct, error_category, error_reason, textbook_ref, next_retest_at, status, last_exam_item_id, history_json, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'unclassified', '', '', ?, ?, ?, ?, ?)
+      `);
+
+      const now = new Date().toISOString();
+      for (const m of wrongMap.values()) {
+        const status = m.masteredFlag && m.consecutiveCorrect >= 2
+          ? 'graduated'
+          : m.consecutiveCorrect >= 1
+            ? 'reviewing'
+            : 'active';
+        const nextDays = m.consecutiveCorrect === 0 ? 1 : m.consecutiveCorrect === 1 ? 3 : 7;
+        const nextRetest = new Date(new Date(m.lastAttemptAt).getTime() + nextDays * 86400000).toISOString();
+        upsertMistake.run(
+          `mst-${m.questionId}`,
+          m.courseId,
+          m.questionId,
+          m.firstWrongAt,
+          m.lastWrongAt,
+          m.lastAttemptAt,
+          m.wrongCount,
+          m.retestPassCount,
+          m.consecutiveCorrect,
+          nextRetest,
+          status,
+          m.lastExamItemId,
+          JSON.stringify(m.history.slice(-20)),
+          now
+        );
+      }
+    },
+  },
+  {
+    version: '20261229_005_multi_user_isolation',
+    description: 'Add users, sessions, per-user isolation tables (mastery, notes, bookmarks, study time, chapter progress) and migrate historical personal records to admin',
+    up: (db) => {
+      const now = new Date().toISOString();
+
+      // 1. Users, sessions, and shared AI response cache
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS users (
+          id TEXT PRIMARY KEY,
+          username TEXT NOT NULL UNIQUE,
+          display_name TEXT NOT NULL,
+          password_hash TEXT NOT NULL,
+          role TEXT NOT NULL DEFAULT 'student' CHECK(role IN ('admin', 'student')),
+          is_active INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          last_login_at TEXT DEFAULT ''
+        );
+
+        CREATE TABLE IF NOT EXISTS user_sessions (
+          token TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          device_info TEXT DEFAULT '',
+          created_at TEXT NOT NULL,
+          expires_at TEXT NOT NULL,
+          last_seen_at TEXT NOT NULL,
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS user_kp_mastery (
+          user_id TEXT NOT NULL,
+          kp_id TEXT NOT NULL,
+          course_id TEXT NOT NULL,
+          mastery_level INTEGER NOT NULL DEFAULT 0,
+          mastery_status TEXT NOT NULL DEFAULT 'unlearned',
+          mastery_detail_json TEXT DEFAULT '{}',
+          coverage_rate INTEGER NOT NULL DEFAULT 0,
+          accuracy_rate INTEGER NOT NULL DEFAULT 0,
+          practiced_count INTEGER NOT NULL DEFAULT 0,
+          wrong_count INTEGER NOT NULL DEFAULT 0,
+          consecutive_correct INTEGER NOT NULL DEFAULT 0,
+          distinct_questions_practiced INTEGER NOT NULL DEFAULT 0,
+          total_effective_attempts REAL NOT NULL DEFAULT 0,
+          last_practiced_at TEXT DEFAULT '',
+          next_review_at TEXT DEFAULT '',
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (user_id, kp_id),
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+          FOREIGN KEY (kp_id) REFERENCES knowledge_points(id) ON DELETE CASCADE,
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS user_chapter_progress (
+          user_id TEXT NOT NULL,
+          chapter_id TEXT NOT NULL,
+          course_id TEXT NOT NULL,
+          mastery_score INTEGER NOT NULL DEFAULT 0,
+          study_seconds INTEGER NOT NULL DEFAULT 0,
+          last_studied_at TEXT NOT NULL,
+          PRIMARY KEY (user_id, chapter_id),
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+          FOREIGN KEY (chapter_id) REFERENCES chapters(id) ON DELETE CASCADE,
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS user_course_goals (
+          user_id TEXT NOT NULL,
+          course_id TEXT NOT NULL,
+          target_score INTEGER NOT NULL DEFAULT 88,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (user_id, course_id),
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS user_notes_bookmarks (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          course_id TEXT NOT NULL,
+          target_type TEXT NOT NULL CHECK(target_type IN ('chapter', 'question', 'kp')),
+          target_id TEXT NOT NULL,
+          is_bookmarked INTEGER NOT NULL DEFAULT 0,
+          note_markdown TEXT DEFAULT '',
+          updated_at TEXT NOT NULL,
+          UNIQUE (user_id, target_type, target_id),
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS user_study_sessions (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          course_id TEXT NOT NULL,
+          study_date TEXT NOT NULL,
+          duration_seconds INTEGER NOT NULL DEFAULT 0,
+          questions_practiced INTEGER NOT NULL DEFAULT 0,
+          updated_at TEXT NOT NULL,
+          UNIQUE (user_id, course_id, study_date),
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS ai_response_cache (
+          cache_key TEXT PRIMARY KEY,
+          purpose TEXT NOT NULL DEFAULT 'general',
+          content TEXT NOT NULL,
+          hit_count INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+      `);
+
+      // 2. Ensure default admin user exists (uses ADMIN_PASSWORD || ACCESS_PASSWORD || 'admin123456')
+      const existingAdmin = db.prepare("SELECT id FROM users WHERE role = 'admin' LIMIT 1").get() as
+        | { id: string }
+        | undefined;
+      const adminId = existingAdmin?.id || DEFAULT_ADMIN_ID;
+      if (!existingAdmin) {
+        db.prepare(`
+          INSERT OR IGNORE INTO users (id, username, display_name, password_hash, role, is_active, created_at, updated_at, last_login_at)
+          VALUES (?, 'admin', '管理员', ?, 'admin', 1, ?, ?, '')
+        `).run(adminId, hashPassword(getInitialAdminPassword()), now, now);
+      }
+
+      // 3. Add user_id column to existing personal tables (migrating all historical records to adminId)
+      ensureColumn(db, 'exams', 'user_id', `TEXT NOT NULL DEFAULT '${adminId}'`);
+      ensureColumn(db, 'question_attempts', 'user_id', `TEXT NOT NULL DEFAULT '${adminId}'`);
+      ensureColumn(db, 'tutor_messages', 'user_id', `TEXT NOT NULL DEFAULT '${adminId}'`);
+      ensureColumn(db, 'flashcards', 'user_id', `TEXT NOT NULL DEFAULT '${adminId}'`);
+      ensureColumn(db, 'flashcard_reviews', 'user_id', `TEXT NOT NULL DEFAULT '${adminId}'`);
+
+      // 4. Rebuild mistake_records so UNIQUE is (user_id, question_id) instead of global UNIQUE(question_id)
+      const mrSchema = db
+        .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'mistake_records'")
+        .get() as { sql?: string } | undefined;
+      if (mrSchema?.sql && !mrSchema.sql.includes('user_id')) {
+        db.exec('PRAGMA foreign_keys = OFF;');
+        db.exec(`
+          BEGIN TRANSACTION;
+          CREATE TABLE mistake_records_v2 (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL DEFAULT '${adminId}',
+            course_id TEXT NOT NULL,
+            question_id TEXT NOT NULL,
+            first_wrong_at TEXT NOT NULL,
+            last_wrong_at TEXT NOT NULL,
+            last_attempt_at TEXT NOT NULL,
+            wrong_count INTEGER NOT NULL DEFAULT 1,
+            retest_pass_count INTEGER NOT NULL DEFAULT 0,
+            consecutive_correct INTEGER NOT NULL DEFAULT 0,
+            error_category TEXT NOT NULL DEFAULT 'unclassified',
+            error_reason TEXT DEFAULT '',
+            textbook_ref TEXT DEFAULT '',
+            next_retest_at TEXT,
+            status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'reviewing', 'graduated')),
+            last_exam_item_id TEXT,
+            history_json TEXT DEFAULT '[]',
+            updated_at TEXT NOT NULL,
+            UNIQUE (user_id, question_id),
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+            FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE,
+            FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
+          );
+          INSERT INTO mistake_records_v2
+            (id, user_id, course_id, question_id, first_wrong_at, last_wrong_at, last_attempt_at, wrong_count, retest_pass_count, consecutive_correct, error_category, error_reason, textbook_ref, next_retest_at, status, last_exam_item_id, history_json, updated_at)
+          SELECT id, '${adminId}', course_id, question_id, first_wrong_at, last_wrong_at, last_attempt_at, wrong_count, retest_pass_count, consecutive_correct, error_category, error_reason, textbook_ref, next_retest_at, status, last_exam_item_id, history_json, updated_at
+          FROM mistake_records;
+          DROP TABLE mistake_records;
+          ALTER TABLE mistake_records_v2 RENAME TO mistake_records;
+          COMMIT;
+        `);
+        db.exec('PRAGMA foreign_keys = ON;');
+      }
+
+      // 5. Rebuild study_plans so UNIQUE is (user_id, plan_date) instead of global UNIQUE(plan_date)
+      const spSchema = db
+        .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'study_plans'")
+        .get() as { sql?: string } | undefined;
+      if (spSchema?.sql && !spSchema.sql.includes('user_id')) {
+        db.exec('PRAGMA foreign_keys = OFF;');
+        db.exec(`
+          BEGIN TRANSACTION;
+          CREATE TABLE study_plans_v2 (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL DEFAULT '${adminId}',
+            plan_date TEXT NOT NULL,
+            available_hours REAL NOT NULL DEFAULT 4,
+            priority_course_id TEXT DEFAULT '',
+            target_scores_json TEXT DEFAULT '{}',
+            notes TEXT DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE (user_id, plan_date),
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+          );
+          INSERT INTO study_plans_v2
+            (id, user_id, plan_date, available_hours, priority_course_id, target_scores_json, notes, created_at, updated_at)
+          SELECT id, '${adminId}', plan_date, available_hours, priority_course_id, target_scores_json, notes, created_at, updated_at
+          FROM study_plans;
+          DROP TABLE study_plans;
+          ALTER TABLE study_plans_v2 RENAME TO study_plans;
+          COMMIT;
+        `);
+        db.exec('PRAGMA foreign_keys = ON;');
+      }
+
+      // 6. Backfill historical KP mastery & studied chapters into admin user's per-user tables
+      db.prepare(`
+        INSERT OR IGNORE INTO user_kp_mastery
+          (user_id, kp_id, course_id, mastery_level, mastery_status, mastery_detail_json, coverage_rate, accuracy_rate, practiced_count, wrong_count, consecutive_correct, distinct_questions_practiced, total_effective_attempts, last_practiced_at, next_review_at, updated_at)
+        SELECT ?, id, course_id, mastery_level, mastery_status, mastery_detail_json, coverage_rate, accuracy_rate, practiced_count, wrong_count, consecutive_correct, distinct_questions_practiced, total_effective_attempts, last_practiced_at, next_review_at, ?
+        FROM knowledge_points
+        WHERE practiced_count > 0 OR mastery_level > 0 OR mastery_status != 'unlearned'
+      `).run(adminId, now);
+
+      db.prepare(`
+        INSERT OR IGNORE INTO user_chapter_progress (user_id, chapter_id, course_id, mastery_score, study_seconds, last_studied_at)
+        SELECT ?, id, course_id, mastery_score, 0, COALESCE(NULLIF(last_studied_at, ''), ?)
+        FROM chapters
+        WHERE mastery_score > 0 OR (last_studied_at IS NOT NULL AND last_studied_at != '')
+      `).run(adminId, now);
+
+      // 7. Create performance indexes for multi-user queries
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_sessions_user ON user_sessions(user_id, expires_at);
+        CREATE INDEX IF NOT EXISTS idx_exams_user_course ON exams(user_id, course_id, started_at);
+        CREATE INDEX IF NOT EXISTS idx_attempts_user_course ON question_attempts(user_id, course_id, question_id, attempted_at);
+        CREATE INDEX IF NOT EXISTS idx_mistakes_user_course ON mistake_records(user_id, course_id, status, next_retest_at);
+        CREATE INDEX IF NOT EXISTS idx_tutor_user_scope ON tutor_messages(user_id, course_id, chapter_id);
+        CREATE INDEX IF NOT EXISTS idx_flashcards_user_course ON flashcards(user_id, course_id, mastery_state);
+        CREATE INDEX IF NOT EXISTS idx_user_kp_mastery_course ON user_kp_mastery(user_id, course_id);
+        CREATE INDEX IF NOT EXISTS idx_user_notes_user_course ON user_notes_bookmarks(user_id, course_id, target_type);
+        CREATE INDEX IF NOT EXISTS idx_user_study_user_date ON user_study_sessions(user_id, study_date);
+      `);
+    },
+  },
+  {
+    version: '20261229_006_ai_metering_and_question_tutor',
+    description:
+      'Add persistent AI Token metering logs, configurable model pricing, per-user AI quotas, and per-user per-question AI tutor conversations & messages',
+    up: (db) => {
+      const now = new Date().toISOString();
+
+      // 1. Configurable model pricing (admin-editable; snapshotted onto each usage log)
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS ai_model_pricing (
+          id TEXT PRIMARY KEY,
+          model_pattern TEXT NOT NULL UNIQUE,
+          provider TEXT NOT NULL DEFAULT 'deepseek',
+          currency TEXT NOT NULL DEFAULT 'CNY',
+          cache_hit_per_1m REAL NOT NULL DEFAULT 0.2,
+          cache_miss_per_1m REAL NOT NULL DEFAULT 2.0,
+          output_per_1m REAL NOT NULL DEFAULT 3.0,
+          is_high_cost INTEGER NOT NULL DEFAULT 0,
+          effective_from TEXT NOT NULL,
+          notes TEXT DEFAULT '',
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS ai_user_quotas (
+          user_id TEXT PRIMARY KEY,
+          daily_token_limit INTEGER DEFAULT NULL,
+          monthly_token_limit INTEGER DEFAULT NULL,
+          daily_cost_limit REAL DEFAULT NULL,
+          monthly_cost_limit REAL DEFAULT NULL,
+          allow_batch_generate INTEGER NOT NULL DEFAULT 1,
+          allow_full_mock_ai INTEGER NOT NULL DEFAULT 1,
+          allow_high_cost_model INTEGER NOT NULL DEFAULT 1,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS ai_usage_logs (
+          id TEXT PRIMARY KEY,
+          user_id TEXT DEFAULT NULL,
+          provider TEXT NOT NULL DEFAULT 'deepseek',
+          model TEXT NOT NULL,
+          feature TEXT NOT NULL,
+          course_id TEXT DEFAULT NULL,
+          question_id TEXT DEFAULT NULL,
+          request_id TEXT NOT NULL UNIQUE,
+          provider_request_id TEXT DEFAULT '',
+          job_id TEXT DEFAULT NULL,
+          is_stream INTEGER NOT NULL DEFAULT 0,
+          attempt_no INTEGER NOT NULL DEFAULT 1,
+          prompt_tokens INTEGER DEFAULT NULL,
+          completion_tokens INTEGER DEFAULT NULL,
+          total_tokens INTEGER DEFAULT NULL,
+          cache_hit_tokens INTEGER DEFAULT NULL,
+          cache_miss_tokens INTEGER DEFAULT NULL,
+          reasoning_tokens INTEGER DEFAULT NULL,
+          estimated_cost REAL DEFAULT NULL,
+          currency TEXT NOT NULL DEFAULT 'CNY',
+          pricing_snapshot TEXT DEFAULT '{}',
+          usage_source TEXT NOT NULL DEFAULT 'unknown',
+          status TEXT NOT NULL DEFAULT 'success',
+          error_message TEXT DEFAULT '',
+          duration_ms INTEGER NOT NULL DEFAULT 0,
+          shanghai_date TEXT NOT NULL,
+          shanghai_month TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS question_ai_conversations (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          course_id TEXT NOT NULL,
+          question_id TEXT NOT NULL,
+          title TEXT NOT NULL DEFAULT '新对话',
+          mode TEXT NOT NULL DEFAULT 'hint',
+          summary_memory TEXT DEFAULT '',
+          compressed_until_seq INTEGER NOT NULL DEFAULT 0,
+          message_count INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE,
+          FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS question_ai_messages (
+          id TEXT PRIMARY KEY,
+          conversation_id TEXT NOT NULL,
+          user_id TEXT NOT NULL,
+          question_id TEXT NOT NULL,
+          seq INTEGER NOT NULL DEFAULT 0,
+          role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
+          content TEXT NOT NULL,
+          quoted_text TEXT DEFAULT '',
+          mode TEXT DEFAULT 'detailed',
+          is_bookmarked INTEGER NOT NULL DEFAULT 0,
+          added_to_note INTEGER NOT NULL DEFAULT 0,
+          usage_log_id TEXT DEFAULT NULL,
+          prompt_tokens INTEGER DEFAULT NULL,
+          completion_tokens INTEGER DEFAULT NULL,
+          total_tokens INTEGER DEFAULT NULL,
+          estimated_cost REAL DEFAULT NULL,
+          currency TEXT DEFAULT 'CNY',
+          usage_source TEXT DEFAULT 'unknown',
+          status TEXT NOT NULL DEFAULT 'completed',
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (conversation_id) REFERENCES question_ai_conversations(id) ON DELETE CASCADE,
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+      `);
+
+      // 2. Ensure batch_jobs tracks triggering user_id for accurate background attribution
+      ensureColumn(db, 'batch_jobs', 'user_id', "TEXT DEFAULT 'admin-default'");
+
+      // 3. Seed default DeepSeek official CNY pricing (admin can customize anytime)
+      const seedPrice = db.prepare(`
+        INSERT OR IGNORE INTO ai_model_pricing
+          (id, model_pattern, provider, currency, cache_hit_per_1m, cache_miss_per_1m, output_per_1m, is_high_cost, effective_from, notes, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      seedPrice.run(
+        'price-deepseek-chat',
+        'deepseek-chat',
+        'deepseek',
+        'CNY',
+        0.2,
+        2.0,
+        3.0,
+        0,
+        now,
+        'DeepSeek-V3/V3.2 默认参考价（可在后台按实际渠道成本修改）',
+        now
+      );
+      seedPrice.run(
+        'price-deepseek-reasoner',
+        'deepseek-reasoner',
+        'deepseek',
+        'CNY',
+        0.2,
+        2.0,
+        3.0,
+        1,
+        now,
+        'DeepSeek-R1/Reasoner 推理模型默认参考价（标记为高成本模型）',
+        now
+      );
+
+      // 4. Create indexes for fast analytics & per-user isolation
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_ai_usage_user_date ON ai_usage_logs(user_id, shanghai_date);
+        CREATE INDEX IF NOT EXISTS idx_ai_usage_user_month ON ai_usage_logs(user_id, shanghai_month);
+        CREATE INDEX IF NOT EXISTS idx_ai_usage_date ON ai_usage_logs(shanghai_date);
+        CREATE INDEX IF NOT EXISTS idx_ai_usage_month ON ai_usage_logs(shanghai_month);
+        CREATE INDEX IF NOT EXISTS idx_ai_usage_feature ON ai_usage_logs(feature, shanghai_date);
+        CREATE INDEX IF NOT EXISTS idx_ai_usage_course ON ai_usage_logs(course_id, shanghai_date);
+        CREATE INDEX IF NOT EXISTS idx_ai_usage_model ON ai_usage_logs(model, shanghai_date);
+        CREATE INDEX IF NOT EXISTS idx_q_ai_conv_user_q ON question_ai_conversations(user_id, question_id, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_q_ai_msg_conv_seq ON question_ai_messages(conversation_id, seq ASC);
+        CREATE INDEX IF NOT EXISTS idx_q_ai_msg_user_bm ON question_ai_messages(user_id, is_bookmarked);
+      `);
+    },
+  },
+  {
+    version: '20261230_007_isolation_and_exam_lifecycle',
+    description:
+      'Add private question ownership (owner_user_id), exam lifecycle timing/draft versioning, Asia/Shanghai attempt date, legacy ownership audit flags, and multi-user indexes',
+    up: (db) => {
+      // 1. Separate public shared bank (owner_user_id IS NULL) from student-generated private questions
+      ensureColumn(db, 'questions', 'owner_user_id', 'TEXT DEFAULT NULL');
+
+      // 2. Mock exam persistent timing & optimistic draft versioning
+      ensureColumn(db, 'exams', 'timing_mode', "TEXT NOT NULL DEFAULT 'timed'");
+      ensureColumn(db, 'exams', 'paused_seconds', 'INTEGER NOT NULL DEFAULT 0');
+      ensureColumn(db, 'exams', 'paused_at', 'TEXT DEFAULT NULL');
+      ensureColumn(db, 'exams', 'expires_at', 'TEXT DEFAULT NULL');
+      ensureColumn(db, 'exams', 'draft_version', 'INTEGER NOT NULL DEFAULT 0');
+      ensureColumn(db, 'exams', 'draft_updated_at', "TEXT DEFAULT ''");
+
+      // Backfill expires_at for existing in-progress timed mock exams
+      const inProgressExams = db
+        .prepare("SELECT id, duration_minutes, started_at, paused_seconds FROM exams WHERE status = 'in_progress' AND duration_minutes > 0 AND (expires_at IS NULL OR expires_at = '')")
+        .all() as Array<{ id: string; duration_minutes: number; started_at: string; paused_seconds: number }>;
+      const updExp = db.prepare('UPDATE exams SET expires_at = ? WHERE id = ?');
+      for (const ex of inProgressExams) {
+        const startMs = new Date(ex.started_at).getTime();
+        if (!Number.isNaN(startMs)) {
+          const expIso = new Date(startMs + (ex.duration_minutes * 60 + (ex.paused_seconds || 0)) * 1000).toISOString();
+          updExp.run(expIso, ex.id);
+        }
+      }
+
+      // 3. Asia/Shanghai learning date on question_attempts + backfill
+      ensureColumn(db, 'question_attempts', 'shanghai_date', "TEXT DEFAULT ''");
+      const missingDates = db
+        .prepare("SELECT id, attempted_at FROM question_attempts WHERE shanghai_date IS NULL OR shanghai_date = ''")
+        .all() as Array<{ id: string; attempted_at: string }>;
+      const updAttemptDate = db.prepare('UPDATE question_attempts SET shanghai_date = ? WHERE id = ?');
+      for (const row of missingDates) {
+        updAttemptDate.run(getShanghaiDate(row.attempted_at), row.id);
+      }
+
+      // 4. Legacy ownership audit flags (keep verified rows intact; mark ambiguous/orphan rows without copying to new users)
+      ensureColumn(db, 'exams', 'ownership_status', "TEXT NOT NULL DEFAULT 'verified'");
+      ensureColumn(db, 'question_attempts', 'ownership_status', "TEXT NOT NULL DEFAULT 'verified'");
+      ensureColumn(db, 'mistake_records', 'ownership_status', "TEXT NOT NULL DEFAULT 'verified'");
+      ensureColumn(db, 'flashcards', 'ownership_status', "TEXT NOT NULL DEFAULT 'verified'");
+      ensureColumn(db, 'study_plans', 'ownership_status', "TEXT NOT NULL DEFAULT 'verified'");
+
+      // Mark any personal record whose user_id does not match an existing user as 'pending_confirm' (never deleted or duplicated)
+      for (const tbl of ['exams', 'question_attempts', 'mistake_records', 'flashcards', 'study_plans']) {
+        db.exec(`
+          UPDATE ${tbl}
+          SET ownership_status = 'pending_confirm'
+          WHERE user_id IS NULL OR user_id = '' OR user_id NOT IN (SELECT id FROM users);
+        `);
+      }
+
+      // 5. Indexes for multi-user stats, visibility filtering, and exam deletion cleanup
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_questions_owner ON questions(course_id, owner_user_id, type);
+        CREATE INDEX IF NOT EXISTS idx_attempts_user_shanghai ON question_attempts(user_id, shanghai_date);
+        CREATE INDEX IF NOT EXISTS idx_attempts_exam_user ON question_attempts(exam_id, user_id);
+        CREATE INDEX IF NOT EXISTS idx_exam_items_question ON exam_items(question_id);
+      `);
+    },
+  },
+];
+
+export function runMigrations(db: DatabaseSync, dbPath: string, options?: { skipBackup?: boolean }): MigrationResult {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      version TEXT PRIMARY KEY,
+      description TEXT NOT NULL,
+      applied_at TEXT NOT NULL
+    );
+  `);
+
+  const appliedSet = new Set(
+    (db.prepare('SELECT version FROM schema_migrations').all() as Array<{ version: string }>).map((r) => r.version)
+  );
+
+  const pending = MIGRATIONS.filter((m) => !appliedSet.has(m.version));
+  let backupPath: string | null = null;
+
+  if (pending.length > 0 && !options?.skipBackup) {
+    // Only create a backup if database already has courses/questions or size > 4KB
+    const courseCount = (db.prepare('SELECT COUNT(*) AS c FROM courses').get() as { c: number } | undefined)?.c || 0;
+    if (courseCount > 0) {
+      backupPath = createConsistentBackup(db, dbPath, 'pre-migrate');
+      if (backupPath) {
+        console.log(`[Migration] 已创建迁移前一致性备份: ${backupPath}`);
+      }
+    }
+  }
+
+  const appliedMigrations: string[] = [];
+  const alreadyApplied: string[] = [];
+
+  for (const m of MIGRATIONS) {
+    if (appliedSet.has(m.version)) {
+      alreadyApplied.push(m.version);
+      continue;
+    }
+    m.up(db);
+    db.prepare('INSERT INTO schema_migrations (version, description, applied_at) VALUES (?, ?, ?)').run(
+      m.version,
+      m.description,
+      new Date().toISOString()
+    );
+    appliedMigrations.push(m.version);
+    console.log(`[Migration] Applied ${m.version}: ${m.description}`);
+  }
+
+  const tables = db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+    .all() as Array<{ name: string }>;
+  const tableCounts: Record<string, number> = {};
+  for (const t of tables) {
+    const row = db.prepare(`SELECT COUNT(*) AS c FROM "${t.name}"`).get() as { c: number };
+    tableCounts[t.name] = row.c;
+  }
+
+  return { backupPath, appliedMigrations, alreadyApplied, tableCounts };
+}
