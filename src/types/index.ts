@@ -12,6 +12,7 @@ export * from '../../shared/contracts/index.ts';
 export interface AISettings {
   apiBaseUrl: string;
   apiKey: string;
+  apiKeyMasked?: string;
   modelName: string;
   verifierModelName?: string;
   externalTikuUrl?: string;
@@ -22,6 +23,9 @@ export interface AISettings {
   maxTokens: number;
   hasApiKey?: boolean;
   isAdmin?: boolean;
+  providers?: import('../../shared/contracts/index.ts').AdminAiProviderConfig[];
+  routing?: import('../../shared/contracts/index.ts').AiRoutingConfig;
+  teachers?: import('../../shared/contracts/index.ts').PublicAiTeacherInfo[];
 }
 
 export interface MaterialItem {

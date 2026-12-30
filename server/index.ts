@@ -9,7 +9,7 @@ import coursesRoutes from './routes/courses.ts';
 import materialsRoutes from './routes/materials.ts';
 import chaptersRoutes from './routes/chapters.ts';
 import { questionRoutes as questionsRoutes } from './modules/question/index.ts';
-import { examRoutes as examsRoutes } from './modules/exam/index.ts';
+import { examRoutes as examsRoutes, startExamGradingRecoveryScheduler } from './modules/exam/index.ts';
 import analyticsRoutes from './routes/analytics.ts';
 import kpEngineRoutes from './routes/kpEngine.ts';
 import specialtiesRoutes from './routes/specialties.ts';
@@ -58,6 +58,8 @@ if (process.env.NODE_ENV === 'production' && fs.existsSync(distDir)) {
       setHeaders: (res, filePath) => {
         if (filePath.endsWith('.html')) {
           res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+        } else if (/(?:favicon\.(?:ico|svg)|favicon-\d+x\d+\.png|apple-touch-icon\.png|icon-\d+\.png|site\.webmanifest)$/i.test(filePath)) {
+          res.setHeader('Cache-Control', 'public, max-age=3600, must-revalidate');
         }
       },
     })
@@ -87,4 +89,5 @@ app.listen(PORT, HOST, () => {
     console.log(`🔒 公网访问密码保护已启用`);
   }
   resumePendingOcrJobs();
+  startExamGradingRecoveryScheduler();
 });

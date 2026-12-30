@@ -43,6 +43,7 @@ import { AnswerPhoto, ReferenceDiagram } from './AnswerMedia';
 import { QuestionVerifyBar } from './QuestionVerifyBar';
 import { QuestionAiDrawer, SelectionAskPopover, type SelectionAskRequest } from './QuestionAiDrawer';
 import { MaterialAnalysisInput, MaterialSubScoresView } from './MaterialAnalysisSection';
+import { useRegisterAiPageContext } from '../features/ai-agent';
 
 interface MockExamViewProps {
   course: Course;
@@ -125,6 +126,18 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
     examApi.listByCourse(course.id).then(setExams).catch(() => {});
   };
 
+  const activeExamSessionKey = userId ? `ec_mock_active_${userId}_${course.id}` : null;
+
+  const rememberActiveExam = (examId: string | null) => {
+    if (!activeExamSessionKey) return;
+    try {
+      if (examId) sessionStorage.setItem(activeExamSessionKey, examId);
+      else sessionStorage.removeItem(activeExamSessionKey);
+    } catch {
+      // ignore storage restrictions
+    }
+  };
+
   useEffect(() => {
     disposeCoordinator();
     setActiveExam(null);
@@ -133,7 +146,19 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
       .preflight(course.id)
       .then(setPreflight)
       .catch(() => setPreflight(null));
-  }, [course.id]);
+
+    // Auto-restore active in-progress or grading exam on page refresh (strictly scoped by userId & course.id)
+    if (!initialExamId && activeExamSessionKey) {
+      try {
+        const savedId = sessionStorage.getItem(activeExamSessionKey);
+        if (savedId) {
+          void openExam(savedId).catch(() => rememberActiveExam(null));
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }, [course.id, userId]);
 
   const extractServerSnapshot = (detail: ExamDetail): ExamSnapshotData => {
     const answers: Record<string, string> = {};
@@ -163,6 +188,7 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
 
     const detail = await examApi.getDetail(examId);
     setActiveExam(detail);
+    rememberActiveExam(detail.status === 'submitted' || detail.status === 'in_progress' ? detail.id : null);
 
     const itemIds = detail.items.map((it) => it.id);
     const serverSnap = extractServerSnapshot(detail);
@@ -315,6 +341,41 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
       openExam(initialExamId).catch(() => {});
     }
   }, [initialExamId]);
+
+  // Auto-poll server grading progress while exam is in `submitted` state (survives page refresh cleanly!)
+  useEffect(() => {
+    if (!activeExam || activeExam.status !== 'submitted') return;
+    let cancelled = false;
+    const examId = activeExam.id;
+    const poll = async () => {
+      try {
+        const fresh = await examApi.getDetail(examId);
+        if (cancelled) return;
+        setActiveExam(fresh);
+        if (fresh.status !== 'submitted') {
+          rememberActiveExam(null);
+          const snap = extractServerSnapshot(fresh);
+          setLocalAnswers(snap.answers);
+          setPhotos(snap.photos);
+          setLocalFlags(snap.flags);
+          latestAnswersRef.current = snap.answers;
+          latestPhotosRef.current = snap.photos;
+          latestFlagsRef.current = snap.flags;
+          loadExams();
+          onRefreshCourse();
+        }
+      } catch {
+        // transient network hiccup — next interval retries cleanly
+      }
+    };
+    const timer = window.setInterval(() => {
+      void poll();
+    }, 2500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeExam?.id, activeExam?.status]);
 
   // Drift-free countdown anchored to server `expiresAtMs` (survives background tabs & sleep)
   useEffect(() => {
@@ -480,9 +541,10 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
         examId: activeExam.id,
         userId,
         items: buildPayloadItems(),
+        draftVersion: coordinatorRef.current?.getState().serverDraftVersion ?? activeExam.draftVersion ?? 0,
         coordinator: coordinatorRef.current,
         storage: examDraftStorage,
-        submitToServer: (id, items) => examApi.submit(id, items),
+        submitToServer: (id, items, draftVersion) => examApi.submit(id, items, draftVersion),
         fetchExamDetail: (id) => examApi.getDetail(id),
       });
 
@@ -494,9 +556,16 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
       } else if (result.outcome === 'already_submitted_on_server') {
         coordinatorRef.current = null;
         await openExam(activeExam.id);
-        setSaveNotice('检测到试卷已在服务端完成交卷，已同步最新阅卷结果（未重复提交）。');
+        setSaveNotice(
+          result.serverDetail.status === 'submitted'
+            ? '试卷已提交，AI 正在后台全卷阅卷中，页面将自动刷新最终成绩。'
+            : '检测到试卷已在服务端完成交卷，已同步最新阅卷结果（未重复提交）。'
+        );
         loadExams();
         onRefreshCourse();
+      } else if (result.outcome === 'draft_conflict') {
+        setError('检测到另一设备已更新本试卷草稿，已阻止旧版本覆盖。正在为你同步并合并最新草稿，请核对后再交卷。');
+        void coordinatorRef.current?.flush();
       } else {
         setSaveStatus('error');
         setError(`交卷失败：${result.errorMessage}。你的作答已安全保留，网络恢复后可继续作答、自动保存或重新交卷。`);
@@ -549,9 +618,26 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
     updateAnswer(itemId, Array.from(cur).sort().join(''));
   };
 
-  // === VIEW 1: Active Exam Paper (Taking or Graded Report) ===
+  useRegisterAiPageContext({
+    pageId: 'mock',
+    pageTitle: '整套模拟考试',
+    courseId: course.id,
+    courseName: course.name,
+    examId: activeExam?.id || null,
+    examStatus: activeExam?.status || null,
+    currentAction: activeExam
+      ? activeExam.status === 'in_progress'
+        ? `正在进行正式模考：${activeExam.title}`
+        : `查看模考成绩与解析：${activeExam.title}`
+      : '模拟考试列表与组卷',
+  });
+
+  // === VIEW 1: Active Exam Paper (Taking, Read-Only Grading, or Graded Report) ===
   if (activeExam) {
+    const isSubmitted = activeExam.status === 'submitted';
     const isGraded = activeExam.status === 'graded' || activeExam.status === 'partially_graded';
+    const isReadOnly = isGraded || isSubmitted;
+    const gradedItemCount = activeExam.items.filter((i) => i.gradingStatus !== 'not_graded').length;
     const pendingCount = activeExam.items.filter((i) => i.gradingStatus === 'pending_grade').length;
     const answeredCount = activeExam.items.filter(it => photos[it.id] || localAnswers[it.id]?.trim()).length;
 
@@ -561,7 +647,10 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
         <div className="no-print sticky top-0 z-20 rounded-2xl border border-slate-200 bg-white/95 backdrop-blur-xs px-5 py-3.5 shadow-xs flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <button
-              onClick={() => setActiveExam(null)}
+              onClick={() => {
+                rememberActiveExam(null);
+                setActiveExam(null);
+              }}
               className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100"
               title="返回模拟卷列表"
             >
@@ -576,7 +665,21 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {!isGraded ? (
+            {isSubmitted ? (
+              <>
+                <span className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-50 border border-indigo-200 px-3 py-1.5 text-xs font-bold text-indigo-700">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  AI 阅卷中（只读）· 已完成 {gradedItemCount}/{activeExam.items.length} 题
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void openExam(activeExam.id)}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  立即刷新进度
+                </button>
+              </>
+            ) : !isGraded ? (
               <>
                 {secondsLeft !== null ? (
                   <div
@@ -663,7 +766,7 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
         )}
 
         {/* Multi-Tab / Multi-Device Same-Question Conflict Resolution Panel */}
-        {!isGraded && draftConflicts.length > 0 && (
+        {!isReadOnly && draftConflicts.length > 0 && (
           <div className="no-print rounded-2xl border-2 border-amber-300 bg-amber-50/90 p-5 space-y-4 shadow-xs">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2 text-amber-900">
@@ -762,9 +865,52 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
           </div>
         )}
 
+        {/* Submitted Read-Only Grading Progress Banner */}
+        {isSubmitted && (
+          <div className="rounded-2xl border border-indigo-200 bg-gradient-to-r from-indigo-50 via-white to-violet-50 p-5 space-y-3 shadow-xs">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <Loader2 className="h-5 w-5 animate-spin text-indigo-600 shrink-0" />
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">
+                    {activeExam.gradingProgress?.jobStatus === 'recovering'
+                      ? `检测到阅卷中断，服务端正在自动恢复第 ${activeExam.gradingProgress.retryCount}/${activeExam.gradingProgress.maxRetries} 次阅卷（只读模式）`
+                      : '试卷已锁定交卷，AI 正在逐题阅卷与生成考情诊断（只读模式）'}
+                  </h3>
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    页面每 2.5 秒自动同步最新阅卷进度；已批改题目不会重复扣费或重复计分，刷新页面也会自动恢复当前状态。
+                  </p>
+                </div>
+              </div>
+              <span className="rounded-xl bg-white border border-indigo-200 px-3.5 py-1.5 text-xs font-extrabold text-indigo-700">
+                已阅 {gradedItemCount} / {activeExam.items.length} 题
+              </span>
+            </div>
+            {activeExam.gradingProgress?.lastError && (
+              <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                当前恢复状态说明：{activeExam.gradingProgress.lastError}
+              </div>
+            )}
+            <div className="h-2 w-full overflow-hidden rounded-full bg-indigo-100">
+              <div
+                className="h-full rounded-full bg-indigo-600 transition-all duration-500"
+                style={{
+                  width: `${Math.max(8, Math.round((gradedItemCount / Math.max(1, activeExam.items.length)) * 100))}%`,
+                }}
+              />
+            </div>
+          </div>
+        )}
+
         {/* Graded Summary Banner */}
         {isGraded && (
           <div className="rounded-2xl border border-indigo-200 bg-gradient-to-br from-indigo-50 via-white to-emerald-50/50 p-6 space-y-4">
+            {activeExam.gradingProgress?.jobStatus === 'needs_manual_review' && activeExam.gradingProgress.lastError && (
+              <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs text-amber-900">
+                <strong>阅卷恢复提示：</strong>
+                {activeExam.gradingProgress.lastError}
+              </div>
+            )}
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-indigo-100 pb-4">
               <div>
                 <div className="text-xs font-semibold text-indigo-600">
@@ -872,6 +1018,17 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
                             {item.earnedScore ?? 0} / {item.maxScore}
                           </span>
                         )
+                      ) : isSubmitted ? (
+                        item.gradingStatus !== 'not_graded' ? (
+                          <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-50 px-2.5 py-1 text-xs font-bold text-emerald-700">
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                            {item.gradingStatus === 'pending_grade' ? '待人工复核' : `已阅 ${item.earnedScore ?? 0} / ${item.maxScore}`}
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 rounded-lg bg-indigo-50 px-2.5 py-1 text-xs font-semibold text-indigo-700">
+                            <Loader2 className="h-3 w-3 animate-spin" /> AI 阅卷中...
+                          </span>
+                        )
                       ) : (
                         <button
                           type="button"
@@ -900,7 +1057,7 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
                           <button
                             key={oi}
                             type="button"
-                            disabled={isGraded}
+                            disabled={isReadOnly}
                             onClick={() => updateAnswer(item.id, letter)}
                             className={`w-full flex items-start gap-3 rounded-xl border p-3 text-left text-sm transition ${
                               selected
@@ -933,7 +1090,7 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
                           <button
                             key={oi}
                             type="button"
-                            disabled={isGraded}
+                            disabled={isReadOnly}
                             onClick={() => toggleMulti(item.id, letter)}
                             className={`w-full flex items-start gap-3 rounded-xl border p-3 text-left text-sm transition ${
                               selected ? 'border-violet-500 bg-violet-50/70' : 'border-slate-200 hover:bg-slate-50'
@@ -961,7 +1118,7 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
                         <button
                           key={val}
                           type="button"
-                          disabled={isGraded}
+                          disabled={isReadOnly}
                           onClick={() => updateAnswer(item.id, val)}
                           className={`rounded-xl border py-2.5 text-sm font-semibold ${
                             ans === val ? 'border-indigo-500 bg-indigo-50 text-indigo-700' : 'border-slate-200 text-slate-700'
@@ -977,7 +1134,7 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
                     <MaterialAnalysisInput
                       subQuestions={q.subQuestions!}
                       rawValue={ans}
-                      disabled={isGraded}
+                      disabled={isReadOnly}
                       onChange={(nextJson) => updateAnswer(item.id, nextJson)}
                     />
                   )}
@@ -985,7 +1142,7 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
                   {!['single_choice', 'multiple_choice', 'true_false'].includes(q.type) &&
                     !(q.type === 'material_analysis' && (q.subQuestions?.length || 0) > 0) && (
                     <div className="space-y-1.5">
-                      {!isGraded && (
+                      {!isReadOnly && (
                         <div className="flex justify-end no-print">
                           <button
                             type="button"
@@ -996,7 +1153,7 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
                           </button>
                         </div>
                       )}
-                      {isGraded || previewMap[item.id] ? (
+                      {isReadOnly || previewMap[item.id] ? (
                         <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-sm">
                           <div className="text-[11px] font-semibold text-slate-400 mb-1">你的作答：</div>
                           <RichContent content={ans || (photos[item.id] ? '见答卷照片' : '（未作答）')} />
@@ -1013,8 +1170,8 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
                     </div>
                   )}
 
-                  {!['single_choice', 'multiple_choice', 'true_false'].includes(q.type) && (!isGraded || photos[item.id]) && (
-                    <AnswerPhoto value={photos[item.id]} disabled={isGraded || submitting || savingDraft || processingPhoto}
+                  {!['single_choice', 'multiple_choice', 'true_false'].includes(q.type) && (!isReadOnly || photos[item.id]) && (
+                    <AnswerPhoto value={photos[item.id]} disabled={isReadOnly || submitting || savingDraft || processingPhoto}
                       onBusy={setProcessingPhoto}
                       onChange={data => updatePhoto(item.id, data)} />
                   )}
@@ -1376,9 +1533,14 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
                 <div>
                   <div className="flex items-center gap-2">
                     <span className="text-sm font-bold text-slate-800">{ex.title}</span>
-                    {ex.status === 'graded' ? (
+                    {ex.status === 'graded' || ex.status === 'partially_graded' ? (
                       <span className="rounded-md bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-xs font-bold text-emerald-700">
                         {ex.earned_score} / {ex.total_score} 分
+                        {ex.status === 'partially_graded' ? ' (部分待批)' : ''}
+                      </span>
+                    ) : ex.status === 'submitted' ? (
+                      <span className="inline-flex items-center gap-1 rounded-md bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-xs font-semibold text-indigo-700">
+                        <Loader2 className="h-3 w-3 animate-spin" /> AI 阅卷中
                       </span>
                     ) : (
                       <span className="rounded-md bg-amber-50 border border-amber-200 px-2 py-0.5 text-xs font-semibold text-amber-700">
@@ -1397,7 +1559,11 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
                     onClick={() => openExam(ex.id)}
                     className="rounded-xl bg-indigo-50 border border-indigo-200 px-3.5 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-100"
                   >
-                    {ex.status === 'graded' ? '查看阅卷报告' : '继续作答'}
+                    {ex.status === 'graded' || ex.status === 'partially_graded'
+                      ? '查看阅卷报告'
+                      : ex.status === 'submitted'
+                        ? '查看阅卷进度'
+                        : '继续作答'}
                   </button>
                   <a
                     href={`/api/exams/${ex.id}/export?answers=${ex.status === 'graded' ? '1' : '0'}`}

@@ -42,4 +42,5 @@ export interface GradeResult {
   standardAnswer: string;
   explanation: string;
   knowledgePoints: string[];
+  attemptedAt?: string;
 }

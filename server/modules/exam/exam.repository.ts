@@ -251,19 +251,82 @@ export function countPendingExamItems(examId: string): number {
   ).c;
 }
 
+export type LockExamSubmitResult =
+  | { outcome: 'not_found' }
+  | { outcome: 'already_finished'; row: Record<string, unknown> }
+  | { outcome: 'already_submitted'; row: Record<string, unknown> }
+  | { outcome: 'version_required'; currentVersion: number; currentUpdatedAt: string }
+  | { outcome: 'stale_draft'; currentVersion: number; currentUpdatedAt: string }
+  | { outcome: 'locked'; row: Record<string, unknown> };
+
+/**
+ * Atomically validates exam ownership, status, and optimistic `draftVersion` inside a single SQLite transaction
+ * before persisting final submitted answers and transitioning status to `submitted`.
+ * Guarantees:
+ * 1. Any submit carrying answers (`incomingItems.length > 0`) MUST include a valid integer `draftVersion`.
+ * 2. An older device with missing or stale `draftVersion` can NEVER overwrite newer answers saved on another device.
+ * 3. Persists durable grading job metadata (`grading_job_status='running'`, heartbeat, retry_count=0) for restart recovery.
+ */
 export function lockExamSubmittedTransaction(params: {
   examId: string;
   userId: string;
-  isInProgress: boolean;
   submittedAt: string;
+  expectedDraftVersion?: number;
   incomingItems?: Array<{ id: string; userAnswer?: string; flagged?: boolean; userImageData?: string; userDiagramCode?: string }>;
-}) {
-  runInTransaction(() => {
-    if (params.isInProgress && Array.isArray(params.incomingItems)) {
+}): LockExamSubmitResult {
+  return runInTransaction(() => {
+    const row = db
+      .prepare('SELECT * FROM exams WHERE id = ? AND user_id = ?')
+      .get(params.examId, params.userId) as Record<string, unknown> | undefined;
+
+    if (!row) {
+      return { outcome: 'not_found' as const };
+    }
+
+    const status = String(row.status || 'in_progress');
+    if (status === 'graded' || status === 'partially_graded') {
+      return { outcome: 'already_finished' as const, row };
+    }
+    if (status === 'submitted') {
+      return { outcome: 'already_submitted' as const, row };
+    }
+
+    const currentVersion = Number(row.draft_version || 0);
+    const currentUpdatedAt = String(row.draft_updated_at || '');
+    const carriesAnswers = Array.isArray(params.incomingItems) && params.incomingItems.length > 0;
+
+    if (carriesAnswers) {
+      if (params.expectedDraftVersion === undefined || !Number.isInteger(params.expectedDraftVersion)) {
+        return {
+          outcome: 'version_required' as const,
+          currentVersion,
+          currentUpdatedAt,
+        };
+      }
+      if (params.expectedDraftVersion !== currentVersion) {
+        return {
+          outcome: 'stale_draft' as const,
+          currentVersion,
+          currentUpdatedAt,
+        };
+      }
+    } else if (
+      params.expectedDraftVersion !== undefined &&
+      Number.isInteger(params.expectedDraftVersion) &&
+      params.expectedDraftVersion !== currentVersion
+    ) {
+      return {
+        outcome: 'stale_draft' as const,
+        currentVersion,
+        currentUpdatedAt,
+      };
+    }
+
+    if (carriesAnswers) {
       const upd = db.prepare(
         'UPDATE exam_items SET user_answer = ?, flagged = ?, user_image_data = COALESCE(?, user_image_data), user_diagram_code = COALESCE(?, user_diagram_code) WHERE id = ? AND exam_id = ?'
       );
-      for (const it of params.incomingItems) {
+      for (const it of params.incomingItems!) {
         if (!it || !it.id) continue;
         upd.run(
           it.userAnswer ?? '',
@@ -275,9 +338,155 @@ export function lockExamSubmittedTransaction(params: {
         );
       }
     }
+
     db.prepare(
-      "UPDATE exams SET status = 'submitted', paused_at = NULL, submitted_at = COALESCE(submitted_at, ?) WHERE id = ? AND user_id = ?"
-    ).run(params.submittedAt, params.examId, params.userId);
+      `UPDATE exams
+       SET status = 'submitted',
+           paused_at = NULL,
+           draft_version = draft_version + 1,
+           draft_updated_at = ?,
+           submitted_at = COALESCE(submitted_at, ?),
+           grading_job_status = 'running',
+           grading_started_at = COALESCE(grading_started_at, ?),
+           grading_heartbeat_at = ?,
+           grading_retry_count = 0,
+           grading_last_error = ''
+       WHERE id = ? AND user_id = ? AND status = 'in_progress'`
+    ).run(params.submittedAt, params.submittedAt, params.submittedAt, params.submittedAt, params.examId, params.userId);
+
+    const lockedRow = db
+      .prepare('SELECT * FROM exams WHERE id = ? AND user_id = ?')
+      .get(params.examId, params.userId) as Record<string, unknown>;
+    return { outcome: 'locked' as const, row: lockedRow };
+  });
+}
+
+export function touchExamGradingHeartbeat(
+  examId: string,
+  userId: string,
+  heartbeatAt: string,
+  jobStatus?: string
+): void {
+  withDbRetry(() => {
+    if (jobStatus) {
+      db.prepare(
+        'UPDATE exams SET grading_heartbeat_at = ?, grading_job_status = ? WHERE id = ? AND user_id = ?'
+      ).run(heartbeatAt, jobStatus, examId, userId);
+    } else {
+      db.prepare('UPDATE exams SET grading_heartbeat_at = ? WHERE id = ? AND user_id = ?').run(
+        heartbeatAt,
+        examId,
+        userId
+      );
+    }
+  });
+}
+
+export function recordExamGradingFailure(
+  examId: string,
+  userId: string,
+  errorMessage: string
+): void {
+  withDbRetry(() => {
+    db.prepare(
+      "UPDATE exams SET grading_last_error = ?, grading_heartbeat_at = NULL WHERE id = ? AND user_id = ? AND status = 'submitted'"
+    ).run(errorMessage.slice(0, 500), examId, userId);
+  });
+}
+
+export function findInterruptedSubmittedExams(params: {
+  forceOnStartup?: boolean;
+  staleBeforeIso: string;
+}): Array<{ id: string; user_id: string; course_id: string; submitted_at: string | null; grading_retry_count: number }> {
+  if (params.forceOnStartup) {
+    return db
+      .prepare(
+        `SELECT id, user_id, course_id, submitted_at, grading_retry_count
+         FROM exams
+         WHERE status = 'submitted'
+         ORDER BY COALESCE(submitted_at, started_at) ASC`
+      )
+      .all() as Array<{ id: string; user_id: string; course_id: string; submitted_at: string | null; grading_retry_count: number }>;
+  }
+  return db
+    .prepare(
+      `SELECT id, user_id, course_id, submitted_at, grading_retry_count
+       FROM exams
+       WHERE status = 'submitted'
+         AND (grading_heartbeat_at IS NULL OR grading_heartbeat_at = '' OR grading_heartbeat_at < ?)
+       ORDER BY COALESCE(submitted_at, started_at) ASC`
+    )
+    .all(params.staleBeforeIso) as Array<{
+    id: string;
+    user_id: string;
+    course_id: string;
+    submitted_at: string | null;
+    grading_retry_count: number;
+  }>;
+}
+
+export type ClaimExamRecoveryResult =
+  | { action: 'skip' }
+  | { action: 'escalate_manual'; retryCount: number; markedPendingCount: number }
+  | { action: 'recover'; retryCount: number };
+
+/**
+ * Atomically claims an interrupted `submitted` exam for recovery or escalates it to `pending_grade`
+ * once `maxRetries` has been exhausted.
+ */
+export function claimExamGradingRecoveryTransaction(params: {
+  examId: string;
+  userId: string;
+  maxRetries: number;
+  now: string;
+}): ClaimExamRecoveryResult {
+  return runInTransaction(() => {
+    const row = db
+      .prepare('SELECT status, grading_retry_count FROM exams WHERE id = ? AND user_id = ?')
+      .get(params.examId, params.userId) as { status: string; grading_retry_count: number } | undefined;
+
+    if (!row || row.status !== 'submitted') {
+      return { action: 'skip' as const };
+    }
+
+    const retryCount = Number(row.grading_retry_count || 0);
+    if (retryCount >= params.maxRetries) {
+      const upd = db
+        .prepare(
+          `UPDATE exam_items
+           SET grading_status = 'pending_grade',
+               grading_error = CASE
+                 WHEN COALESCE(grading_error, '') = '' THEN '服务端多次恢复阅卷未完成，已转为待批改（未计 0 分），支持重试 AI 批改或人工自评'
+                 ELSE grading_error
+               END
+           WHERE exam_id = ? AND grading_status = 'not_graded'`
+        )
+        .run(params.examId);
+      return {
+        action: 'escalate_manual' as const,
+        retryCount,
+        markedPendingCount: Number(upd.changes || 0),
+      };
+    }
+
+    const nextRetry = retryCount + 1;
+    db.prepare(
+      `UPDATE exams
+       SET grading_job_status = 'recovering',
+           grading_started_at = COALESCE(grading_started_at, ?),
+           grading_heartbeat_at = ?,
+           grading_retry_count = ?,
+           grading_last_error = ?
+       WHERE id = ? AND user_id = ? AND status = 'submitted'`
+    ).run(
+      params.now,
+      params.now,
+      nextRetry,
+      `检测到服务中断，正在自动恢复第 ${nextRetry} 次阅卷...`,
+      params.examId,
+      params.userId
+    );
+    return { action: 'recover' as const, retryCount: nextRetry };
   });
 }
 
@@ -336,13 +545,31 @@ export function updateExamFinalSummary(params: {
   status: string;
   aiSummaryMarkdown: string;
   submittedAt: string;
+  gradingJobStatus?: string;
+  gradingLastError?: string;
+  heartbeatAt?: string;
 }) {
   withDbRetry(() => {
     db.prepare(`
       UPDATE exams
-      SET earned_score = ?, status = ?, ai_summary_markdown = ?, submitted_at = COALESCE(submitted_at, ?)
+      SET earned_score = ?,
+          status = ?,
+          ai_summary_markdown = ?,
+          submitted_at = COALESCE(submitted_at, ?),
+          grading_job_status = ?,
+          grading_heartbeat_at = ?,
+          grading_last_error = ?
       WHERE id = ?
-    `).run(params.earnedScore, params.status, params.aiSummaryMarkdown, params.submittedAt, params.examId);
+    `).run(
+      params.earnedScore,
+      params.status,
+      params.aiSummaryMarkdown,
+      params.submittedAt,
+      params.gradingJobStatus || (params.status === 'partially_graded' ? 'needs_manual_review' : 'completed'),
+      params.heartbeatAt || params.submittedAt,
+      params.gradingLastError ?? '',
+      params.examId
+    );
   });
 }
 

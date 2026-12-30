@@ -1,5 +1,12 @@
 import { api } from '../../shared/api/client';
-import type { ChapterSummary, GradeResult, Question } from '../../shared/types';
+import type {
+  ChapterSummary,
+  DrillFilterState,
+  DrillHistoryResponse,
+  DrillSessionStateResponse,
+  GradeResult,
+  Question,
+} from '../../shared/types';
 
 export interface QuestionBookmarkItem {
   targetId: string;
@@ -22,6 +29,41 @@ export const drillApi = {
     const qs = query?.toString();
     return api.get<Question[]>(`/api/questions/course/${courseId}${qs ? `?${qs}` : ''}`);
   },
+  getDrillState: (courseId: string, options?: { signal?: AbortSignal }) =>
+    api.get<DrillSessionStateResponse>(`/api/questions/course/${courseId}/drill-state`, options),
+  saveDrillState: (
+    courseId: string,
+    payload: {
+      sessionId: string;
+      roundNo: number;
+      version: number;
+      filters?: Partial<DrillFilterState>;
+      questionIds?: string[];
+      currentQuestionId?: string | null;
+      navPage?: number;
+      drafts?: Record<
+        string,
+        {
+          userAnswer?: string;
+          userImageData?: string;
+          userDiagramCode?: string;
+          updatedAt?: string;
+        }
+      >;
+    },
+    options?: { signal?: AbortSignal }
+  ) =>
+    api.put<{ ok: boolean; sessionId: string; roundNo: number; version: number; updatedAt: string; savedDraftIds: string[] }>(
+      `/api/questions/course/${courseId}/drill-state`,
+      payload,
+      options
+    ),
+  resetDrillRound: (
+    courseId: string,
+    payload: { confirmReset: true; keepFilters?: Partial<DrillFilterState>; filterSummaryLabel?: string }
+  ) => api.post<DrillSessionStateResponse>(`/api/questions/course/${courseId}/drill-state/reset`, payload),
+  getDrillHistory: (courseId: string) =>
+    api.get<DrillHistoryResponse>(`/api/questions/course/${courseId}/drill-history`),
   generateQuestions: (courseId: string, payload: Record<string, unknown>) =>
     api.post<{ questions: Question[] }>(`/api/questions/course/${courseId}/generate`, payload),
   gradeAnswer: (questionId: string, payload: Record<string, unknown>) =>

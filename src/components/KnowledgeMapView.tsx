@@ -19,6 +19,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { masteryApi } from '../features/mastery';
+import { useAiPageContext } from '../features/ai-agent';
 import {
   MASTERY_STATUS_META,
   QUESTION_TYPE_META,
@@ -156,6 +157,7 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
   onRefreshCourse,
 }) => {
   const [subTab, setSubTab] = useState<'matrix' | 'links' | 'scope' | 'health'>('matrix');
+  const { openTeacher } = useAiPageContext();
   const [matrix, setMatrix] = useState<MatrixItem[]>([]);
   const [matchReport, setMatchReport] = useState<MatchReport | null>(null);
   const [scopeRules, setScopeRules] = useState<ScopeRule[]>([]);
@@ -519,6 +521,26 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
 
                         <td className="px-4 py-3 text-right whitespace-nowrap">
                           <div className="flex items-center justify-end gap-1.5">
+                            <button
+                              onClick={() =>
+                                openTeacher({
+                                  pageContextOverride: {
+                                    pageId: 'kpmap',
+                                    pageTitle: '考点地图与体检',
+                                    courseId: course.id,
+                                    courseName: course.name,
+                                    knowledgePointId: item.id,
+                                    knowledgePointName: item.name,
+                                  },
+                                  message: `请结合我的个人掌握记录，解释「${item.name}」当前的掌握率是怎么算出来的，以及我下一步应该怎么高效突破它？`,
+                                  autoSend: true,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2 py-1 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-100"
+                              title="向全局 AI 老师询问该考点掌握情况与提分建议"
+                            >
+                              <Sparkles className="h-3 w-3" /> 问AI
+                            </button>
                             <button
                               onClick={() => onJumpToDrill({ kpId: item.id })}
                               className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-indigo-700"

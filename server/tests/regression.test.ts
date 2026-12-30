@@ -732,7 +732,10 @@ describe('P1 #10 & #11: Manual Re-Grading (2-pt question, 3x idempotent) & Mock 
     // Submit exam -> graded (1st item 'A' correct = 2 pts, rest 'B' wrong = 0 pts => 2/10)
     const sub1 = await apiReq('POST', `/api/exams/${examId}/submit`, {
       token: tokenA,
-      body: { items: items.map((it, idx) => ({ id: it.id, userAnswer: idx === 0 ? 'A' : 'B' })) },
+      body: {
+        draftVersion: 1,
+        items: items.map((it, idx) => ({ id: it.id, userAnswer: idx === 0 ? 'A' : 'B' })),
+      },
     });
     assert.equal(sub1.status, 200);
     assert.equal(sub1.json.earnedScore, 2);
@@ -1047,6 +1050,126 @@ describe('P2 #14 & P3: Mastery Anti-Inflation, Mistake Graduation & Idempotent M
         await new Promise<void>((resolve) => mockLlmServer!.close(() => resolve()));
       }
       db.prepare("DELETE FROM settings WHERE key IN ('apiBaseUrl', 'apiKey', 'modelName')").run();
+    }
+  });
+
+  test('13. Provider Gateway Auth Token (cf-aig-authorization) write-only storage, header forwarding, and error redaction', async () => {
+    const { geminiProviderAdapter } = await import('../infrastructure/ai/providers/gemini.ts');
+    const { sanitizeProviderError } = await import('../infrastructure/ai/providers/types.ts');
+    const { updateAdminProviderConfig, listAdminProviderConfigs, resolveProviderRuntime } = await import(
+      '../infrastructure/ai/providerConfig.ts'
+    );
+
+    const seenHeaders: Array<{ path: string; googKey?: string; cfAuth?: string; maxOutputTokens?: number }> = [];
+    const mockGw = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        let parsedBody: { generationConfig?: { maxOutputTokens?: number } } = {};
+        try {
+          parsedBody = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+        } catch {
+          // ignore
+        }
+        seenHeaders.push({
+          path: req.url || '',
+          googKey: String(req.headers['x-goog-api-key'] || ''),
+          cfAuth: String(req.headers['cf-aig-authorization'] || ''),
+          maxOutputTokens: parsedBody.generationConfig?.maxOutputTokens,
+        });
+        if ((req.url || '').includes('/models?')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              models: [
+                { name: 'models/gemini-4-neon', supportedGenerationMethods: ['generateContent'] },
+                { name: 'models/gemini-3.5-flash', supportedGenerationMethods: ['generateContent'] },
+                { name: 'models/gemini-2.5-flash-preview-tts', supportedGenerationMethods: ['generateContent'] },
+                { name: 'models/gemini-3-pro-image', supportedGenerationMethods: ['generateContent'] },
+                { name: 'models/gemini-robotics-er-2-preview', supportedGenerationMethods: ['generateContent'] },
+                { name: 'models/gemini-transcribe-1', supportedGenerationMethods: ['generateContent'] },
+                { name: 'models/gemini-live-1', supportedGenerationMethods: ['generateContent'] },
+                { name: 'models/gemini-nano-banana-3', supportedGenerationMethods: ['generateContent'] },
+              ],
+            })
+          );
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            responseId: 'resp_gw_1',
+            modelVersion: 'gemini-4-neon',
+            candidates: [{ content: { parts: [{ text: '连接成功' }] } }],
+            usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 4, thoughtsTokenCount: 50, totalTokenCount: 64 },
+          })
+        );
+      });
+    });
+
+    await new Promise<void>((resolve) => mockGw.listen(0, '127.0.0.1', () => resolve()));
+    const port = (mockGw.address() as { port: number }).port;
+    const mockBaseUrl = `http://127.0.0.1:${port}/v1beta`;
+
+    try {
+      const secretApiKey = 'AQ.Ab8RN6TestSecretKeyValue12345';
+      const secretGwToken = 'cf_aig_secret_token_987654321';
+
+      // Save gatewayToken with accidental "Bearer " prefix -> stripped cleanly, write-only masked in admin view
+      updateAdminProviderConfig('gemini', {
+        enabled: true,
+        apiBaseUrl: mockBaseUrl,
+        apiKey: secretApiKey,
+        gatewayToken: `Bearer ${secretGwToken}`,
+        defaultModel: 'gemini-4-neon',
+      });
+
+      const adminView = listAdminProviderConfigs().find((p) => p.id === 'gemini')!;
+      assert.equal(adminView.hasGatewayToken, true);
+      assert.ok(adminView.gatewayTokenMasked && !adminView.gatewayTokenMasked.includes(secretGwToken));
+      assert.equal('gatewayToken' in (adminView as unknown as Record<string, unknown>), false);
+
+      // Blank update must preserve existing gatewayToken
+      updateAdminProviderConfig('gemini', { notes: 'updated notes' });
+      const runtime = resolveProviderRuntime({ providerId: 'gemini' });
+      assert.equal(runtime.gatewayToken, secretGwToken);
+      assert.equal(geminiProviderAdapter.isReasoningModel('gemini-4-neon'), true);
+
+      // Verify listModels filters out tts/image/robotics/transcribe/live/nano-banana and forwards cf-aig-authorization
+      const models = await geminiProviderAdapter.listModels(runtime.apiBaseUrl, runtime.apiKey, runtime.gatewayToken);
+      assert.deepEqual(models, ['gemini-3.5-flash', 'gemini-4-neon']);
+
+      // Even if caller passes tiny maxTokens=128 on a reasoning model, Gemini adapter bumps maxOutputTokens >= 2048
+      const chatRes = await geminiProviderAdapter.chat({
+        runtime,
+        messages: [{ role: 'user', content: 'hi' }],
+        maxTokens: 128,
+      });
+      assert.equal(chatRes.content, '连接成功');
+
+      assert.equal(seenHeaders.length, 2);
+      for (const h of seenHeaders) {
+        assert.equal(h.googKey, secretApiKey);
+        assert.equal(h.cfAuth, `Bearer ${secretGwToken}`);
+      }
+      assert.ok((seenHeaders[1].maxOutputTokens || 0) >= 2048);
+
+      // Verify error sanitization redacts AQ. key and gatewayToken
+      const redacted = sanitizeProviderError(
+        `Upstream failed with ${secretApiKey} and ${secretGwToken}`,
+        secretApiKey,
+        [secretGwToken]
+      );
+      assert.ok(!redacted.includes(secretApiKey));
+      assert.ok(!redacted.includes(secretGwToken));
+
+      // Clear gatewayToken explicitly
+      updateAdminProviderConfig('gemini', { clearGatewayToken: true, enabled: false, clearApiKey: true });
+      const clearedView = listAdminProviderConfigs().find((p) => p.id === 'gemini')!;
+      assert.equal(clearedView.hasGatewayToken, false);
+      assert.equal(clearedView.gatewayTokenMasked, '');
+    } finally {
+      await new Promise<void>((resolve) => mockGw.close(() => resolve()));
     }
   });
 });

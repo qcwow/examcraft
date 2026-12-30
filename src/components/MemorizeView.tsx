@@ -15,6 +15,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { memorizeApi } from '../features/memorize';
+import { useRegisterAiPageContext } from '../features/ai-agent';
 import type { Course } from '../types';
 import { RichContent } from './RichContent';
 
@@ -93,6 +94,15 @@ export const MemorizeView: React.FC<MemorizeViewProps> = ({ course, initialMode 
   }, [cards, randomOrder]);
 
   const current = orderedCards[idx] || null;
+
+  useRegisterAiPageContext({
+    pageId: 'memorize',
+    pageTitle: '背诵与记忆中心',
+    courseId: course.id,
+    courseName: course.name,
+    flashcardId: current?.id || null,
+    currentAction: current ? `背诵第 ${idx + 1}/${orderedCards.length} 张卡片 (${studyMode})` : '浏览背诵中心',
+  });
 
   const backLines = useMemo(() => {
     if (!current) return [];

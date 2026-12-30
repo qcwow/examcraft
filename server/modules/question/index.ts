@@ -23,6 +23,12 @@ export {
   lookupExternalTiku,
   deleteQuestionForUser,
 } from './question.service.ts';
+export {
+  getDrillSessionStateForUser,
+  saveDrillSessionStateForUser,
+  resetDrillRoundForUser,
+  getDrillHistoryForUser,
+} from './drillProgress.service.ts';
 export type {
   GradeOutcome,
   SubQuestionDef,

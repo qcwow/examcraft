@@ -18,6 +18,8 @@ const VALID_QUESTION_TYPES = new Set([
 const VALID_MISTAKE_STATUSES = new Set(['active_or_reviewing', 'active', 'reviewing', 'graduated', 'all']);
 const VALID_SOURCE_MODES = new Set(['bank_only', 'hybrid', 'ai_fresh']);
 const VALID_TIMING_MODES = new Set(['timed', 'untimed']);
+const VALID_UI_ACTION_TYPES = new Set(['navigate', 'highlight', 'open_modal']);
+const VALID_NOTE_TARGETS = new Set(['chapter', 'question', 'kp']);
 
 export function assertStrictConfirmation(confirmed: unknown, toolName: string): void {
   if (confirmed !== true) {
@@ -155,6 +157,44 @@ export function validateToolArgs(toolName: string, rawArgs: unknown): Record<str
       }
       return { courseId: courseId || '' };
     }
+
+    case 'get_my_ai_usage':
+      return {};
+
+    case 'get_system_help':
+      return {
+        query: optionalString(args, 'query', 200),
+        pageId: optionalString(args, 'pageId', 60),
+      };
+
+    case 'navigate_ui':
+      return {
+        type: optionalEnum<'navigate' | 'highlight' | 'open_modal'>(args, 'type', VALID_UI_ACTION_TYPES, 'navigate'),
+        label: requireNonEmptyString(args, 'label', 60),
+        tab: optionalString(args, 'tab', 40),
+        courseId: optionalString(args, 'courseId', 80),
+        chapterId: optionalString(args, 'chapterId', 80),
+        kpId: optionalString(args, 'kpId', 80),
+        targetElementId: optionalString(args, 'targetElementId', 80),
+        hint: optionalString(args, 'hint', 120),
+      };
+
+    case 'save_personal_note':
+      return {
+        courseId: requireNonEmptyString(args, 'courseId', 80),
+        targetType: optionalEnum<'chapter' | 'question' | 'kp'>(args, 'targetType', VALID_NOTE_TARGETS, 'question'),
+        targetId: requireNonEmptyString(args, 'targetId', 80),
+        isBookmarked: args.isBookmarked === undefined ? undefined : optionalStrictBoolean(args, 'isBookmarked', false),
+        noteMarkdown: optionalString(args, 'noteMarkdown', 4000),
+      };
+
+    case 'schedule_mistake_retest':
+      return {
+        mistakeId: requireNonEmptyString(args, 'mistakeId', 80),
+        errorCategory: optionalString(args, 'errorCategory', 60),
+        errorReason: optionalString(args, 'errorReason', 500),
+        nextRetestAt: optionalString(args, 'nextRetestAt', 60),
+      };
 
     case 'create_daily_study_plan':
       return {

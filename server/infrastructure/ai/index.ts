@@ -3,3 +3,8 @@ export * from './cache.ts';
 export * from './metering.ts';
 export * from './provider.ts';
 export * from './streaming.ts';
+export * from './providerConfig.ts';
+export * from './router.ts';
+export * from './providers/types.ts';
+export { geminiProviderAdapter, normalizeGeminiUsage } from './providers/gemini.ts';
+export { deepseekProviderAdapter } from './providers/deepseek.ts';

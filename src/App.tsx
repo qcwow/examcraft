@@ -27,7 +27,7 @@ import {
   getUserStorageItem,
   setUserStorageItem,
 } from './shared/storage/userStorage';
-import type { AISettings, AuthUser, Course } from './shared/types';
+import type { AISettings, AuthUser, ControlledUiAction, Course } from './shared/types';
 import { COURSE_DOT_COLORS, NAV_GROUPS, NAV_ITEMS, type NavTab } from './app/navigation';
 import { useTheme } from './app/hooks/useTheme';
 import { useStudyHeartbeat } from './app/hooks/useStudyHeartbeat';
@@ -35,6 +35,7 @@ import { authApi, ChangePasswordModal, LoginView } from './features/auth';
 import { courseApi, CourseModal } from './features/course';
 import { adminApi, AdminUsersModal, SettingsModal } from './features/admin';
 import { CommandCenterView, studyPlanApi } from './features/study-plan';
+import { GlobalAiTeacher, GlobalSelectionPopover, PageContextProvider } from './features/ai-agent';
 
 const MaterialsView = lazy(() => import('./features/materials').then((m) => ({ default: m.MaterialsView })));
 const TextbookView = lazy(() => import('./features/textbook').then((m) => ({ default: m.TextbookView })));
@@ -304,10 +305,34 @@ export default function App() {
   };
 
   const isAiReady = Boolean(
-    aiSettings?.modelName &&
-      (aiSettings?.hasApiKey || /localhost|127\.0\.0\.1/.test(aiSettings?.apiBaseUrl || ''))
+    aiSettings?.teachers?.some((t) => t.ready) ||
+      (aiSettings?.modelName &&
+        (aiSettings?.hasApiKey || /localhost|127\.0\.0\.1/.test(aiSettings?.apiBaseUrl || '')))
   );
   const hasExternalTiku = Boolean(aiSettings?.externalTikuUrl);
+
+  const activeNavMeta = NAV_ITEMS.find((n) => n.id === activeTab);
+
+  const handleGlobalUiAction = (action: ControlledUiAction) => {
+    if (action.type === 'open_modal') {
+      if (action.targetElementId === 'settings' && isAdmin) setSettingsOpen(true);
+      if (action.targetElementId === 'account_manage' && isAdmin) setUsersModalOpen(true);
+      return;
+    }
+    const targetTab = (action.tab || activeTab) as NavTab;
+    const targetCourseId = action.courseId || activeCourseId || courses[0]?.id || '';
+    if (targetCourseId && NAV_ITEMS.some((n) => n.id === targetTab)) {
+      handleJump(targetCourseId, targetTab, {
+        chapterId: action.chapterId,
+        kpId: action.kpId,
+        examId: action.examId,
+        specialtyId: action.specialtyId,
+      });
+    } else if (NAV_ITEMS.some((n) => n.id === targetTab)) {
+      setActiveTab(targetTab);
+      setMobileMenuOpen(false);
+    }
+  };
 
   if (!authChecked) {
     return (
@@ -588,6 +613,7 @@ export default function App() {
       <div className={`${collapsed ? 'p-1.5' : 'p-2.5'} border-t border-slate-100 space-y-1.5`}>
         {!collapsed && (
           <button
+            data-ai-target="ai-usage-nav"
             onClick={() => {
               setActiveTab('ai_usage');
               setMobileMenuOpen(false);
@@ -634,6 +660,7 @@ export default function App() {
                 <Users className="h-3.5 w-3.5" /> 账号管理
               </button>
               <button
+                data-ai-target="settings-btn"
                 onClick={() => setSettingsOpen(true)}
                 className={`flex items-center justify-center gap-1 rounded-xl border px-2 py-1.5 text-[11px] font-bold transition ${
                   isAiReady
@@ -671,7 +698,18 @@ export default function App() {
   );
 
   return (
-    <div className="min-h-screen flex flex-col lg:flex-row bg-slate-50 text-slate-900">
+    <PageContextProvider
+      key={`page-ctx-${currentUser.id}`}
+      userId={currentUser.id}
+      baseContext={{
+        pageId: activeTab,
+        pageTitle: activeNavMeta?.label || '期末作战中心',
+        courseId: activeCourse?.id || null,
+        courseName: activeCourse?.name || null,
+      }}
+      onNavigateAction={handleGlobalUiAction}
+    >
+      <div className="min-h-screen flex flex-col lg:flex-row bg-slate-50 text-slate-900">
       {/* Mobile Header */}
       <header className="no-print lg:hidden sticky top-0 z-30 flex items-center justify-between border-b border-slate-200 bg-white px-4 py-3">
         <div className="flex items-center gap-2">
@@ -821,6 +859,7 @@ export default function App() {
             {activeCourse && activeTab === 'drill' && (
               <DrillView
                 key={`${currentUser.id}-${activeCourse.id}`}
+                userId={currentUser.id}
                 course={activeCourse}
                 isAdmin={isAdmin}
                 initialChapterId={drillChapterId}
@@ -902,6 +941,11 @@ export default function App() {
       )}
 
       <ChangePasswordModal open={changePwdOpen} onClose={() => setChangePwdOpen(false)} />
-    </div>
+
+      {/* Unified Global Floating AI Private Teacher + Selection Ask (1 instance per signed-in user) */}
+      <GlobalAiTeacher key={`global-ai-${currentUser.id}`} userId={currentUser.id} isAdmin={isAdmin} onUsageUpdated={loadSidebarMeta} />
+      <GlobalSelectionPopover />
+      </div>
+    </PageContextProvider>
   );
 }

@@ -16,7 +16,7 @@ const authRoutes = (await import('../routes/auth.ts')).default;
 const { authMiddleware } = await import('../shared/authContext.ts');
 const coursesRoutes = (await import('../routes/courses.ts')).default;
 const { questionRoutes } = await import('../modules/question/index.ts');
-const { examRoutes } = await import('../modules/exam/index.ts');
+const { examRoutes, recoverInterruptedExamGradingJobs } = await import('../modules/exam/index.ts');
 const studyHubRoutes = (await import('../routes/studyHub.ts')).default;
 const { aiAgentRoutes, runAgentTool } = await import('../modules/ai-agent/index.ts');
 
@@ -1072,6 +1072,494 @@ describe('P1 #2: Mock Exam Auto-Save Race Condition & Dual-Key Draft Recovery', 
     assert.equal(putStale.status, 409);
     assert.equal(putStale.json.code, 'STALE_DRAFT');
     assert.equal(putStale.json.draftVersion, 2);
+  });
+
+  test('[Regression #7] Multi-device exam submit version conflict blocks stale overwrite and preserves newer answers', async () => {
+    const loginA = await apiReq('POST', '/api/auth/login', { body: { username: 'agentUserA', password: 'passwordA1' } });
+    const tokenA = String(loginA.json.token);
+    const courses = (await apiReq('GET', '/api/courses', { token: tokenA })).json as unknown as Array<{ id: string }>;
+    const courseId = courses[0].id;
+
+    const genRes = await apiReq('POST', `/api/exams/course/${courseId}/generate-mock`, {
+      token: tokenA,
+      body: { sourceMode: 'bank_only', timingMode: 'timed', title: '多设备交卷冲突测试卷' },
+    });
+    assert.equal(genRes.status, 201);
+    const examId = String(genRes.json.id);
+
+    const detail0 = (await apiReq('GET', `/api/exams/${examId}`, { token: tokenA })).json as {
+      items: Array<{ id: string }>;
+      draftVersion: number;
+    };
+    const [item1, item2] = detail0.items;
+
+    // Device B saves newer answers ('A' for both -> full score) bumping draftVersion: 0 -> 1
+    const devBSave = await apiReq('PUT', `/api/exams/${examId}/progress`, {
+      token: tokenA,
+      body: {
+        draftVersion: 0,
+        items: [
+          { id: item1.id, userAnswer: 'A', userImageData: '', flagged: false },
+          { id: item2.id, userAnswer: 'A', userImageData: '', flagged: false },
+        ],
+      },
+    });
+    assert.equal(devBSave.status, 200);
+    assert.equal(devBSave.json.draftVersion, 1);
+
+    // Device A (stale draftVersion=0 with wrong answer 'B') attempts to submit!
+    const staleSubmit = await apiReq('POST', `/api/exams/${examId}/submit`, {
+      token: tokenA,
+      body: {
+        draftVersion: 0,
+        items: [
+          { id: item1.id, userAnswer: 'B', userImageData: '', flagged: false },
+          { id: item2.id, userAnswer: 'B', userImageData: '', flagged: false },
+        ],
+      },
+    });
+    assert.equal(staleSubmit.status, 409, 'Stale device submit MUST be rejected with 409 STALE_DRAFT');
+    assert.equal(staleSubmit.json.code, 'STALE_DRAFT');
+    assert.equal(staleSubmit.json.draftVersion, 1);
+
+    // Verify exam is STILL in_progress AND Device B's 'A' answers were NOT overwritten!
+    const afterReject = (await apiReq('GET', `/api/exams/${examId}`, { token: tokenA })).json as {
+      status: string;
+      draftVersion: number;
+      items: Array<{ id: string; userAnswer: string }>;
+    };
+    assert.equal(afterReject.status, 'in_progress');
+    assert.equal(afterReject.draftVersion, 1);
+    assert.equal(afterReject.items[0].userAnswer, 'A');
+    assert.equal(afterReject.items[1].userAnswer, 'A');
+
+    // Verify frontend submitExamSafely handles real 409 STALE_DRAFT cleanly without disposing coordinator or losing draft
+    const { backend } = makeMemoryBackend();
+    const storage = createExamDraftStorage(backend);
+    const coord = new ExamAutoSaveCoordinator({
+      examId,
+      userId: 'userA',
+      itemIds: [item1.id, item2.id],
+      initialDraftVersion: 0,
+      storage,
+      saveToServer: async () => ({ ok: true, draftVersion: 1, draftUpdatedAt: nowIso() }),
+    });
+    coord.recordEdit({ answers: { [item1.id]: 'B', [item2.id]: 'B' }, photos: {}, flags: {} });
+
+    const conflictOutcome = await submitExamSafely({
+      examId,
+      userId: 'userA',
+      items: [{ id: item1.id, userAnswer: 'B' }],
+      draftVersion: 0,
+      coordinator: coord,
+      storage,
+      submitToServer: async () => {
+        throw new ApiHttpError(409, 'stale submit', 'STALE_DRAFT', { code: 'STALE_DRAFT', draftVersion: 1 });
+      },
+      fetchExamDetail: async () => {
+        throw new Error('should not need probe on explicit STALE_DRAFT');
+      },
+    });
+    assert.equal(conflictOutcome.outcome, 'draft_conflict');
+    assert.equal(conflictOutcome.serverDraftVersion, 1);
+    assert.equal(coord.getState().disposed, false);
+    assert.equal(coord.getState().pausedForSubmit, false);
+    assert.equal(storage.load('userA', examId)?.answers[item1.id], 'B');
+
+    // Now submitting with matching draftVersion=1 succeeds and preserves Device B's 'A' answers -> full 10/10 score!
+    const validSubmit = await apiReq('POST', `/api/exams/${examId}/submit`, {
+      token: tokenA,
+      body: {
+        draftVersion: 1,
+        items: [
+          { id: item1.id, userAnswer: 'A', userImageData: '', flagged: false },
+          { id: item2.id, userAnswer: 'A', userImageData: '', flagged: false },
+        ],
+      },
+    });
+    assert.equal(validSubmit.status, 200);
+    assert.equal(validSubmit.json.status, 'graded');
+    assert.equal(validSubmit.json.earnedScore, 10);
+  });
+
+  test('[Regression #8] Refreshing while exam is in submitted grading state recovers read-only progress and transitions cleanly to graded', async () => {
+    const loginA = await apiReq('POST', '/api/auth/login', { body: { username: 'agentUserA', password: 'passwordA1' } });
+    const tokenA = String(loginA.json.token);
+    const courses = (await apiReq('GET', '/api/courses', { token: tokenA })).json as unknown as Array<{ id: string }>;
+    const courseId = courses[0].id;
+
+    const genRes = await apiReq('POST', `/api/exams/course/${courseId}/generate-mock`, {
+      token: tokenA,
+      body: { sourceMode: 'bank_only', timingMode: 'timed', title: '阅卷中刷新恢复测试卷' },
+    });
+    assert.equal(genRes.status, 201);
+    const examId = String(genRes.json.id);
+
+    const detail0 = (await apiReq('GET', `/api/exams/${examId}`, { token: tokenA })).json as {
+      items: Array<{ id: string }>;
+    };
+    const [item1, item2] = detail0.items;
+
+    // Simulate mid-grading `submitted` state (e.g. client refreshed while AI was grading item 2!)
+    db.prepare("UPDATE exams SET status = 'submitted', submitted_at = ? WHERE id = ?").run(nowIso(), examId);
+    db.prepare(
+      "UPDATE exam_items SET user_answer = 'A', grading_status = 'graded', is_correct = 1, earned_score = 5 WHERE id = ?"
+    ).run(item1.id);
+    db.prepare("UPDATE exam_items SET user_answer = 'A', grading_status = 'not_graded' WHERE id = ?").run(item2.id);
+
+    // 1) Page refresh GET /api/exams/:id returns read-only `submitted` status with live per-item progress (1/2 graded)
+    const midDetail = await apiReq('GET', `/api/exams/${examId}`, { token: tokenA });
+    assert.equal(midDetail.status, 200);
+    assert.equal(midDetail.json.status, 'submitted');
+    const midItems = midDetail.json.items as Array<{ id: string; gradingStatus: string; earnedScore: number | null }>;
+    assert.equal(midItems[0].gradingStatus, 'graded');
+    assert.equal(midItems[0].earnedScore, 5);
+    assert.equal(midItems[1].gradingStatus, 'not_graded');
+
+    // 2) Late draft save during `submitted` MUST be blocked with 409 EXAM_ALREADY_SUBMITTED!
+    const lateSave = await apiReq('PUT', `/api/exams/${examId}/progress`, {
+      token: tokenA,
+      body: {
+        draftVersion: 0,
+        items: [{ id: item2.id, userAnswer: 'B', userImageData: '', flagged: false }],
+      },
+    });
+    assert.equal(lateSave.status, 409);
+    assert.equal(lateSave.json.code, 'EXAM_ALREADY_SUBMITTED');
+
+    // 3) Frontend submitExamSafely probing a `submitted` exam after a dropped response clears draft & stops duplicate submit
+    const { backend } = makeMemoryBackend();
+    const storage = createExamDraftStorage(backend);
+    const coord = new ExamAutoSaveCoordinator({
+      examId,
+      userId: 'userA',
+      itemIds: [item1.id, item2.id],
+      initialDraftVersion: 0,
+      storage,
+      saveToServer: async () => ({ ok: true, draftVersion: 1, draftUpdatedAt: nowIso() }),
+    });
+    coord.recordEdit({ answers: { [item1.id]: 'A', [item2.id]: 'A' }, photos: {}, flags: {} });
+
+    const probeOutcome = await submitExamSafely({
+      examId,
+      userId: 'userA',
+      items: [{ id: item1.id, userAnswer: 'A' }],
+      coordinator: coord,
+      storage,
+      submitToServer: async () => {
+        throw new Error('network dropped after submit accepted');
+      },
+      fetchExamDetail: async () => midDetail.json as unknown as import('../../shared/contracts/index.ts').ExamDetail,
+    });
+    assert.equal(probeOutcome.outcome, 'already_submitted_on_server');
+    assert.equal(probeOutcome.serverDetail.status, 'submitted');
+    assert.equal(coord.getState().disposed, true);
+    assert.equal(storage.load('userA', examId), null);
+
+    // 4) Resuming/completing grading of remaining item 2 transitions exam cleanly to `graded` without overwriting saved answers
+    const finishRes = await apiReq('POST', `/api/exams/${examId}/submit`, {
+      token: tokenA,
+      body: {
+        items: [{ id: item2.id, userAnswer: 'B' }], // MUST BE IGNORED because exam is already `submitted`!
+      },
+    });
+    assert.equal(finishRes.status, 200);
+    assert.equal(finishRes.json.status, 'graded');
+    assert.equal(finishRes.json.earnedScore, 10, 'Saved answer A on item2 must not be overwritten during submitted recovery');
+
+    const finalDetail = await apiReq('GET', `/api/exams/${examId}`, { token: tokenA });
+    assert.equal(finalDetail.status, 200);
+    assert.equal(finalDetail.json.status, 'graded');
+    assert.equal(finalDetail.json.earnedScore, 10);
+  });
+
+  test('[Round 4 #5] Mock exam submit carrying answers without draftVersion is rejected with 409 DRAFT_VERSION_REQUIRED and never overwrites server draft', async () => {
+    const loginA = await apiReq('POST', '/api/auth/login', { body: { username: 'agentUserA', password: 'passwordA1' } });
+    const tokenA = String(loginA.json.token);
+    const courses = (await apiReq('GET', '/api/courses', { token: tokenA })).json as unknown as Array<{ id: string }>;
+    const courseId = courses[0].id;
+
+    const genRes = await apiReq('POST', `/api/exams/course/${courseId}/generate-mock`, {
+      token: tokenA,
+      body: { sourceMode: 'bank_only', timingMode: 'timed', title: '无版本号交卷拦截测试卷' },
+    });
+    assert.equal(genRes.status, 201);
+    const examId = String(genRes.json.id);
+
+    const detail0 = (await apiReq('GET', `/api/exams/${examId}`, { token: tokenA })).json as {
+      items: Array<{ id: string }>;
+    };
+    const [item1, item2] = detail0.items;
+
+    // Save newer draft on Device B (draftVersion: 0 -> 1)
+    const putB = await apiReq('PUT', `/api/exams/${examId}/progress`, {
+      token: tokenA,
+      body: {
+        draftVersion: 0,
+        items: [
+          { id: item1.id, userAnswer: 'A', userImageData: '', flagged: false },
+          { id: item2.id, userAnswer: 'A', userImageData: '', flagged: false },
+        ],
+      },
+    });
+    assert.equal(putB.status, 200);
+    assert.equal(putB.json.draftVersion, 1);
+
+    // Legacy client calls /submit with full items BUT omits draftVersion!
+    const missingVerSubmit = await apiReq('POST', `/api/exams/${examId}/submit`, {
+      token: tokenA,
+      body: {
+        items: [
+          { id: item1.id, userAnswer: 'B', userImageData: '', flagged: false },
+          { id: item2.id, userAnswer: 'B', userImageData: '', flagged: false },
+        ],
+      },
+    });
+    assert.equal(missingVerSubmit.status, 409, 'Submit carrying answers without draftVersion MUST return 409');
+    assert.equal(missingVerSubmit.json.code, 'DRAFT_VERSION_REQUIRED');
+    assert.equal(missingVerSubmit.json.resyncRequired, true);
+    assert.equal(missingVerSubmit.json.draftVersion, 1);
+
+    // Verify exam is STILL in_progress and Device B's 'A' answers were NOT overwritten!
+    const checkAfter = (await apiReq('GET', `/api/exams/${examId}`, { token: tokenA })).json as {
+      status: string;
+      draftVersion: number;
+      items: Array<{ userAnswer: string }>;
+    };
+    assert.equal(checkAfter.status, 'in_progress');
+    assert.equal(checkAfter.draftVersion, 1);
+    assert.equal(checkAfter.items[0].userAnswer, 'A');
+    assert.equal(checkAfter.items[1].userAnswer, 'A');
+
+    // Frontend submitExamSafely handles real 409 DRAFT_VERSION_REQUIRED as recoverable draft_conflict
+    const { backend } = makeMemoryBackend();
+    const storage = createExamDraftStorage(backend);
+    const coord = new ExamAutoSaveCoordinator({
+      examId,
+      userId: 'userA',
+      itemIds: [item1.id, item2.id],
+      initialDraftVersion: 0,
+      storage,
+      saveToServer: async () => ({ ok: true, draftVersion: 1, draftUpdatedAt: nowIso() }),
+    });
+    coord.recordEdit({ answers: { [item1.id]: 'B', [item2.id]: 'B' }, photos: {}, flags: {} });
+
+    const out = await submitExamSafely({
+      examId,
+      userId: 'userA',
+      items: [{ id: item1.id, userAnswer: 'B' }],
+      coordinator: coord,
+      storage,
+      submitToServer: async () => {
+        throw new ApiHttpError(409, 'version required', 'DRAFT_VERSION_REQUIRED', {
+          code: 'DRAFT_VERSION_REQUIRED',
+          draftVersion: 1,
+        });
+      },
+      fetchExamDetail: async () => {
+        throw new Error('should not probe on explicit DRAFT_VERSION_REQUIRED');
+      },
+    });
+    assert.equal(out.outcome, 'draft_conflict');
+    assert.equal(out.serverDraftVersion, 1);
+    assert.equal(coord.getState().disposed, false);
+  });
+
+  test('[Round 4 #6, #7 & #8b] Server restart recovers interrupted grading jobs without duplicate billing/attempts, escalates exhausted jobs to pending_grade, and isolates multi-account exams', async () => {
+    const loginA = await apiReq('POST', '/api/auth/login', { body: { username: 'agentUserA', password: 'passwordA1' } });
+    const loginB = await apiReq('POST', '/api/auth/login', { body: { username: 'agentUserB', password: 'passwordB1' } });
+    const tokenA = String(loginA.json.token);
+    const tokenB = String(loginB.json.token);
+    const userA = loginA.json.user as { id: string };
+    const userB = loginB.json.user as { id: string };
+    const courses = (await apiReq('GET', '/api/courses', { token: tokenA })).json as unknown as Array<{ id: string }>;
+    const courseId = courses[0].id;
+
+    // Seed two subjective questions for testing real AI grading calls on restart recovery
+    const now = nowIso();
+    const subjQ1 = 'arch-subj-q-1';
+    const subjQ2 = 'arch-subj-q-2';
+    db.prepare(`
+      INSERT OR IGNORE INTO questions (id, course_id, chapter_id, source, type, difficulty, stem, options_json, answer, rubric_json, explanation, knowledge_points_json, tags_json, verified_status, scope_status, is_ai_generated, owner_user_id, created_at)
+      VALUES (?, ?, NULL, 'textbook_bank', 'short_answer', 'medium', '简述虚拟内存分页机制', '[]', '通过页表将逻辑地址映射到物理页框', '["页表映射(5分)"]', '标准解析', '[]', '[]', 'human_verified', 'in_scope', 0, NULL, ?)
+    `).run(subjQ1, courseId, now);
+    db.prepare(`
+      INSERT OR IGNORE INTO questions (id, course_id, chapter_id, source, type, difficulty, stem, options_json, answer, rubric_json, explanation, knowledge_points_json, tags_json, verified_status, scope_status, is_ai_generated, owner_user_id, created_at)
+      VALUES (?, ?, NULL, 'textbook_bank', 'short_answer', 'medium', '简述死锁的四个必要条件', '[]', '互斥、占有并等待、非抢占、循环等待', '["四个条件(5分)"]', '标准解析', '[]', '[]', 'human_verified', 'in_scope', 0, NULL, ?)
+    `).run(subjQ2, courseId, now);
+
+    // Local mock OpenAI server counting EVERY grading request & returning valid subjective grade JSON (ZERO paid API calls!)
+    let llmGradeCalls = 0;
+    let llmSummaryCalls = 0;
+    const mockGradeServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as {
+          messages?: Array<{ content?: string }>;
+        };
+        const userText = String(body.messages?.[1]?.content || '');
+        const isSummary = userText.includes('考后诊断与提分处方');
+        if (isSummary) {
+          llmSummaryCalls += 1;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              id: `mock-sum-${llmSummaryCalls}`,
+              model: 'deepseek-chat',
+              usage: { prompt_tokens: 50, completion_tokens: 40, total_tokens: 90 },
+              choices: [{ message: { content: '恢复完成后的考后诊断报告' } }],
+            })
+          );
+          return;
+        }
+        llmGradeCalls += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: `mock-grade-${llmGradeCalls}`,
+            model: 'deepseek-chat',
+            usage: { prompt_tokens: 100, completion_tokens: 60, total_tokens: 160 },
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    earnedScore: 4,
+                    isCorrect: true,
+                    feedbackMarkdown: '回答准确',
+                    rubricBreakdown: [{ point: '要点', earned: 4, max: 5, comment: '基本完整' }],
+                    knowledgeReviewMarkdown: '复习建议',
+                  }),
+                },
+              },
+            ],
+          })
+        );
+      });
+    });
+
+    await new Promise<void>((resolve) => mockGradeServer.listen(0, '127.0.0.1', () => resolve()));
+    const addr = mockGradeServer.address();
+    assert.ok(addr && typeof addr === 'object');
+    setSetting('apiBaseUrl', `http://127.0.0.1:${addr.port}/v1`);
+    setSetting('apiKey', 'local-mock-key');
+    setSetting('modelName', 'deepseek-chat');
+
+    try {
+      // Seed interrupted submitted exam for User A:
+      // - Item A1: ALREADY graded (5/5) + attempt already in question_attempts (MUST BE SKIPPED!)
+      // - Item A2: ALREADY manual_graded (4/5) + attempt already in question_attempts (MUST BE SKIPPED!)
+      // - Item A3: NOT graded yet (subjQ2) -> ONLY this item should trigger an AI grading call!
+      const examAId = 'exam-restart-userA';
+      const itemA1 = 'item-restart-A1';
+      const itemA2 = 'item-restart-A2';
+      const itemA3 = 'item-restart-A3';
+      db.prepare(`
+        INSERT INTO exams (id, user_id, course_id, title, mode, config_json, duration_minutes, total_score, earned_score, status, ai_summary_markdown, started_at, submitted_at, grading_job_status, grading_started_at, grading_heartbeat_at, grading_retry_count, grading_last_error)
+        VALUES (?, ?, ?, '重启恢复测试卷A', 'mock_exam', '{}', 60, 15, NULL, 'submitted', '', ?, ?, 'running', ?, ?, 0, '')
+      `).run(examAId, userA.id, courseId, now, now, now, now);
+      db.prepare(`
+        INSERT INTO exam_items (id, exam_id, question_id, idx, max_score, user_answer, is_correct, earned_score, ai_feedback_markdown, rubric_breakdown_json, knowledge_review_markdown, flagged, mastered_mistake, grading_status, grading_error)
+        VALUES
+          (?, ?, 'arch-q-1', 0, 5, 'A', 1, 5, '已阅客观题', '[]', '', 0, 0, 'graded', ''),
+          (?, ?, ?, 1, 5, '人工已评答卷', 1, 4, '人工自评', '[]', '', 0, 0, 'manual_graded', ''),
+          (?, ?, ?, 2, 5, '互斥、占有并等待、非抢占、循环等待', NULL, NULL, '', '[]', '', 0, 0, 'not_graded', '')
+      `).run(itemA1, examAId, itemA2, examAId, subjQ1, itemA3, examAId, subjQ2);
+      db.prepare(`
+        INSERT INTO question_attempts (id, user_id, course_id, question_id, exam_id, exam_item_id, source_mode, score_ratio, earned_score, max_score, is_correct, difficulty, grading_status, attempted_at, shanghai_date)
+        VALUES
+          ('att-item-restart-A1', ?, ?, 'arch-q-1', ?, ?, 'mock_exam', 1.0, 5, 5, 1, 'medium', 'graded', ?, '2026-12-30'),
+          ('att-item-restart-A2', ?, ?, ?, ?, ?, 'mock_exam', 0.8, 4, 5, 1, 'medium', 'manual_graded', ?, '2026-12-30')
+      `).run(userA.id, courseId, examAId, itemA1, now, userA.id, courseId, subjQ1, examAId, itemA2, now);
+
+      // Seed interrupted submitted exam for User B concurrently on the same shared course (1 not_graded subjective item)
+      const examBId = 'exam-restart-userB';
+      const itemB1 = 'item-restart-B1';
+      db.prepare(`
+        INSERT INTO exams (id, user_id, course_id, title, mode, config_json, duration_minutes, total_score, earned_score, status, ai_summary_markdown, started_at, submitted_at, grading_job_status, grading_started_at, grading_heartbeat_at, grading_retry_count, grading_last_error)
+        VALUES (?, ?, ?, '重启恢复测试卷B', 'mock_exam', '{}', 60, 5, NULL, 'submitted', '', ?, ?, 'running', ?, ?, 0, '')
+      `).run(examBId, userB.id, courseId, now, now, now, now);
+      db.prepare(`
+        INSERT INTO exam_items (id, exam_id, question_id, idx, max_score, user_answer, is_correct, earned_score, ai_feedback_markdown, rubric_breakdown_json, knowledge_review_markdown, flagged, mastered_mistake, grading_status, grading_error)
+        VALUES (?, ?, ?, 0, 5, '用户B的页表答案', NULL, NULL, '', '[]', '', 0, 0, 'not_graded', '')
+      `).run(itemB1, examBId, subjQ1);
+
+      // Seed an exhausted exam for User A (`grading_retry_count = 3 >= maxRetries`) -> MUST escalate to pending_grade (never 0 score!)
+      const examExhaustedId = 'exam-restart-exhausted';
+      const itemEx1 = 'item-restart-Ex1';
+      db.prepare(`
+        INSERT INTO exams (id, user_id, course_id, title, mode, config_json, duration_minutes, total_score, earned_score, status, ai_summary_markdown, started_at, submitted_at, grading_job_status, grading_started_at, grading_heartbeat_at, grading_retry_count, grading_last_error)
+        VALUES (?, ?, ?, '超限转人工测试卷', 'mock_exam', '{}', 60, 5, NULL, 'submitted', '', ?, ?, 'recovering', ?, ?, 3, '多次异常')
+      `).run(examExhaustedId, userA.id, courseId, now, now, now, now);
+      db.prepare(`
+        INSERT INTO exam_items (id, exam_id, question_id, idx, max_score, user_answer, is_correct, earned_score, ai_feedback_markdown, rubric_breakdown_json, knowledge_review_markdown, flagged, mastered_mistake, grading_status, grading_error)
+        VALUES (?, ?, ?, 0, 5, '未批改答案', NULL, NULL, '', '[]', '', 0, 0, 'not_graded', '')
+      `).run(itemEx1, examExhaustedId, subjQ2);
+
+      const logsBeforeA = (
+        db.prepare("SELECT COUNT(*) AS c FROM ai_usage_logs WHERE user_id = ? AND feature = 'subjective_grade'").get(userA.id) as { c: number }
+      ).c;
+      const logsBeforeB = (
+        db.prepare("SELECT COUNT(*) AS c FROM ai_usage_logs WHERE user_id = ? AND feature = 'subjective_grade'").get(userB.id) as { c: number }
+      ).c;
+
+      // Simulate server restart recovery sweep!
+      const recSummary = await recoverInterruptedExamGradingJobs({ forceOnStartup: true, maxRetries: 3 });
+      assert.equal(recSummary.recovered, 2, 'Both User A and User B interrupted exams should recover');
+      assert.equal(recSummary.escalatedToManual, 1, 'Exhausted exam should cleanly escalate to manual pending_grade');
+      assert.equal(llmGradeCalls, 2, 'ONLY the 2 ungraded items (A3 + B1) should call LLM; A1(graded) & A2(manual_graded) MUST be skipped!');
+
+      // Verify User A's recovered exam: 5 + 4 + 4 = 13/15, grading_job_status='completed', 3 attempts total (NO duplicates!)
+      const detailA = await apiReq('GET', `/api/exams/${examAId}`, { token: tokenA });
+      assert.equal(detailA.status, 200);
+      assert.equal(detailA.json.status, 'graded');
+      assert.equal(detailA.json.earnedScore, 13);
+      assert.equal((detailA.json.gradingProgress as { jobStatus: string; retryCount: number }).jobStatus, 'completed');
+      assert.equal((detailA.json.gradingProgress as { retryCount: number }).retryCount, 1);
+
+      const attCountA = (
+        db.prepare('SELECT COUNT(*) AS c FROM question_attempts WHERE exam_id = ? AND user_id = ?').get(examAId, userA.id) as { c: number }
+      ).c;
+      assert.equal(attCountA, 3, 'Must have exactly 3 attempts (1 per item), zero duplicate attempts on restart recovery');
+
+      // Verify per-user billing isolation: User A billed ONLY +1 subjective_grade (A3), User B billed ONLY +1 subjective_grade (B1)!
+      const logsAfterA = (
+        db.prepare("SELECT COUNT(*) AS c FROM ai_usage_logs WHERE user_id = ? AND feature = 'subjective_grade'").get(userA.id) as { c: number }
+      ).c;
+      const logsAfterB = (
+        db.prepare("SELECT COUNT(*) AS c FROM ai_usage_logs WHERE user_id = ? AND feature = 'subjective_grade'").get(userB.id) as { c: number }
+      ).c;
+      assert.equal(logsAfterA, logsBeforeA + 1, 'User A must be billed exactly once for item A3 only');
+      assert.equal(logsAfterB, logsBeforeB + 1, 'User B must be billed exactly once for item B1 only');
+
+      // Verify User B's exam recovered independently & User A cannot access User B's exam
+      const detailB = await apiReq('GET', `/api/exams/${examBId}`, { token: tokenB });
+      assert.equal(detailB.status, 200);
+      assert.equal(detailB.json.status, 'graded');
+      assert.equal(detailB.json.earnedScore, 4);
+      const crossAccess = await apiReq('GET', `/api/exams/${examBId}`, { token: tokenA });
+      assert.ok(crossAccess.status === 403 || crossAccess.status === 404);
+
+      // Verify exhausted exam escalated cleanly to partially_graded + pending_grade (NOT 0 score!)
+      const detailEx = await apiReq('GET', `/api/exams/${examExhaustedId}`, { token: tokenA });
+      assert.equal(detailEx.status, 200);
+      assert.equal(detailEx.json.status, 'partially_graded');
+      assert.equal((detailEx.json.gradingProgress as { jobStatus: string; pendingItems: number }).jobStatus, 'needs_manual_review');
+      assert.equal((detailEx.json.gradingProgress as { pendingItems: number }).pendingItems, 1);
+      assert.equal((detailEx.json.items as Array<{ gradingStatus: string; earnedScore: number | null }>)[0].gradingStatus, 'pending_grade');
+      assert.equal((detailEx.json.items as Array<{ earnedScore: number | null }>)[0].earnedScore, null);
+
+      // Running recovery a second time MUST be a complete no-op (0 calls, 0 duplicate stats, 0 extra billing!)
+      const secondSweep = await recoverInterruptedExamGradingJobs({ forceOnStartup: true, maxRetries: 3 });
+      assert.equal(secondSweep.scanned, 0);
+      assert.equal(llmGradeCalls, 2);
+      assert.equal(
+        (db.prepare('SELECT COUNT(*) AS c FROM question_attempts WHERE exam_id = ?').get(examAId) as { c: number }).c,
+        3
+      );
+    } finally {
+      await new Promise<void>((resolve) => mockGradeServer.close(() => resolve()));
+    }
   });
 });
 

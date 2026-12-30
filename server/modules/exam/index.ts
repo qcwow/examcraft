@@ -1,6 +1,9 @@
 export { default as examRoutes } from './exam.routes.ts';
 export { computeExamTimingState, type ExamTimingState } from './exam.timing.ts';
 export {
+  MAX_GRADING_RECOVERY_RETRIES,
+  GRADING_STALE_TIMEOUT_MS,
+  GRADING_ITEM_TIMEOUT_MS,
   listCourseExamsForUser,
   runMockPreflightForUser,
   getExamDetailForUser,
@@ -10,10 +13,13 @@ export {
   resumeExamForUser,
   saveExamDraftForUser,
   submitExamForUser,
+  recoverInterruptedExamGradingJobs,
+  startExamGradingRecoveryScheduler,
   regradeExamPendingItemsForUser,
   manualGradeExamItemForUser,
   exportExamMarkdownForUser,
   deleteExamForUser,
   type CreateMockExamInput,
   type PreflightSectionCheck,
+  type RecoverExamGradingSummary,
 } from './exam.service.ts';

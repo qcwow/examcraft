@@ -3,6 +3,20 @@ import type { Question } from './question.ts';
 
 export type ExamStatus = 'in_progress' | 'submitted' | 'partially_graded' | 'graded';
 export type ExamTimingMode = 'timed' | 'untimed';
+export type ExamGradingJobStatus = 'idle' | 'running' | 'recovering' | 'completed' | 'needs_manual_review';
+
+export interface ExamGradingProgress {
+  totalItems: number;
+  gradedItems: number;
+  pendingItems: number;
+  remainingItems: number;
+  jobStatus: ExamGradingJobStatus;
+  retryCount: number;
+  maxRetries: number;
+  lastError: string;
+  startedAt: string | null;
+  heartbeatAt: string | null;
+}
 
 export interface ExamListItem {
   id: string;
@@ -61,6 +75,7 @@ export interface ExamDetail {
   draftVersion?: number;
   draftUpdatedAt?: string;
   pendingGradeCount?: number;
+  gradingProgress?: ExamGradingProgress;
   aiSummaryMarkdown: string;
   startedAt: string;
   submittedAt: string | null;

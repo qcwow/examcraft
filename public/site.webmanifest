@@ -1,0 +1,23 @@
+{
+  "name": "期末突击舱 · ExamCraft",
+  "short_name": "期末突击舱",
+  "description": "ExamCraft 智能期末复习系统",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f8fafc",
+  "theme_color": "#4f46e5",
+  "icons": [
+    {
+      "src": "/icon-192.png?v=20261230",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-512.png?v=20261230",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}

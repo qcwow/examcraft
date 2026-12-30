@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Target,
   Sparkles,
@@ -22,14 +22,35 @@ import {
   ListChecks,
   NotebookPen,
   Search,
+  RotateCcw,
+  History,
+  Play,
+  SkipForward,
+  Cloud,
+  CloudOff,
+  Clock,
+  AlertTriangle,
+  X,
 } from 'lucide-react';
-import { drillApi } from '../features/drill';
+import {
+  applySavedQuestionOrder,
+  drillApi,
+  recoveredToGradeResult,
+  useDrillPersistence,
+} from '../features/drill';
+import { useRegisterAiPageContext } from '../features/ai-agent';
 import {
   QUESTION_TYPE_META,
   type ChapterSummary,
   type Course,
+  type DrillDraftItem,
+  type DrillFilterState,
+  type DrillHistoryResponse,
+  type DrillRoundSummary,
+  type DrillScopeFilter,
   type GradeResult,
   type Question,
+  type QuestionDifficulty,
   type QuestionType,
 } from '../types';
 import { RichContent } from './RichContent';
@@ -39,6 +60,7 @@ import { QuestionAiDrawer, SelectionAskPopover, type SelectionAskRequest } from 
 import { MaterialAnalysisInput, MaterialSubScoresView, parseMaterialAnswers } from './MaterialAnalysisSection';
 
 interface DrillViewProps {
+  userId: string;
   course: Course;
   isAdmin?: boolean;
   initialChapterId?: string | null;
@@ -63,19 +85,62 @@ const ALL_TYPES: Array<{ value: QuestionType | 'all'; label: string }> = [
   { value: 'programming', label: '编程/算法' },
 ];
 
-export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, initialChapterId, initialKpId, hasExternalTiku, onRefreshCourse }) => {
+function formatAttemptTime(iso?: string): string {
+  if (!iso) return '';
+  try {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso.slice(0, 16).replace('T', ' ');
+    return d.toLocaleString('zh-CN', {
+      timeZone: 'Asia/Shanghai',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return iso.slice(0, 16).replace('T', ' ');
+  }
+}
+
+export const DrillView: React.FC<DrillViewProps> = ({
+  userId,
+  course,
+  isAdmin = false,
+  initialChapterId,
+  initialKpId,
+  hasExternalTiku,
+  onRefreshCourse,
+}) => {
   const [chapters, setChapters] = useState<ChapterSummary[]>([]);
   const [filterType, setFilterType] = useState<QuestionType | 'all'>('all');
   const [filterChapter, setFilterChapter] = useState<string>(initialChapterId || 'all');
   const [filterKpId, setFilterKpId] = useState<string>(initialKpId || 'all');
   const [includeOutOfScope, setIncludeOutOfScope] = useState(false);
   const [filterSource, setFilterSource] = useState<string>('all');
+  const [filterDifficulty, setFilterDifficulty] = useState<QuestionDifficulty | 'all'>('all');
+  const [scopeFilter, setScopeFilter] = useState<DrillScopeFilter>('all');
   const [searchKeyword, setSearchKeyword] = useState('');
+
+  // Server-backed question pool & stable ordering
   const [questions, setQuestions] = useState<Question[]>([]);
-  const [activeIdx, setActiveIdx] = useState(0);
+  const [savedOrderIds, setSavedOrderIds] = useState<string[]>([]);
+  const [currentQuestionId, setCurrentQuestionId] = useState<string | null>(null);
+  const [lastSubmittedQuestionId, setLastSubmittedQuestionId] = useState<string | null>(null);
   const [navPage, setNavPage] = useState(0);
 
-  // Workbench UI preferences (persisted in localStorage)
+  // Hydration & persistence state (managed by useDrillPersistence)
+  const [questionsLoaded, setQuestionsLoaded] = useState(false);
+  const [pastRounds, setPastRounds] = useState<DrillRoundSummary[]>([]);
+  const [recoveredCount, setRecoveredCount] = useState(0);
+
+  // Reset confirmation & History modals
+  const [resetModalOpen, setResetModalOpen] = useState(false);
+  const [resetting, setResetting] = useState(false);
+  const [historyModalOpen, setHistoryModalOpen] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyData, setHistoryData] = useState<DrillHistoryResponse | null>(null);
+
+  // Workbench UI preferences
   const [configOpen, setConfigOpen] = useState<boolean>(() => localStorage.getItem('ec_drill_cfg_open') !== '0');
   const [immersiveMode, setImmersiveMode] = useState(false);
   const [rightPanelOpen, setRightPanelOpen] = useState<boolean>(() => localStorage.getItem('ec_drill_right_open') !== '0');
@@ -87,6 +152,37 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
   const [pendingSelection, setPendingSelection] = useState<SelectionAskRequest | null>(null);
   const questionCardRef = useRef<HTMLDivElement | null>(null);
   const rightDragRef = useRef(false);
+
+  // Generator controls
+  const [genType, setGenType] = useState<QuestionType>('single_choice');
+  const [genCount, setGenCount] = useState(5);
+  const [genDifficulty, setGenDifficulty] = useState<'mixed' | 'easy' | 'medium' | 'hard'>('mixed');
+  const [focusKeyPointsOnly, setFocusKeyPointsOnly] = useState(true);
+  const [customTopic, setCustomTopic] = useState('');
+  const [generating, setGenerating] = useState(false);
+
+  // Practice state per question ID
+  const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [photos, setPhotos] = useState<Record<string, string>>({});
+  const [processingPhoto, setProcessingPhoto] = useState(false);
+  const [results, setResults] = useState<Record<string, GradeResult>>({});
+  const [draftsMap, setDraftsMap] = useState<Record<string, DrillDraftItem>>({});
+  const [manualScores, setManualScores] = useState<Record<string, number>>({});
+  const [grading, setGrading] = useState(false);
+  const [instantJudge, setInstantJudge] = useState(true);
+  const [autoNextOnCorrect, setAutoNextOnCorrect] = useState(false);
+  const [previewAnswer, setPreviewAnswer] = useState(false);
+  const [creatingVariant, setCreatingVariant] = useState(false);
+  const [banner, setBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  // Per-user bookmarks & private notes for questions
+  const [bookmarkMap, setBookmarkMap] = useState<Record<string, { isBookmarked: boolean; noteMarkdown: string }>>({});
+  const [savingNote, setSavingNote] = useState(false);
+
+  const latestPhotosRef = useRef<Record<string, string>>({});
+  latestPhotosRef.current = photos;
+  const latestDraftsRef = useRef<Record<string, DrillDraftItem>>({});
+  latestDraftsRef.current = draftsMap;
 
   useEffect(() => {
     localStorage.setItem('ec_drill_cfg_open', configOpen ? '1' : '0');
@@ -120,40 +216,7 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
     setRightTab(tab);
   };
 
-  // Generator controls
-  const [genType, setGenType] = useState<QuestionType>('single_choice');
-  const [genCount, setGenCount] = useState(5);
-  const [genDifficulty, setGenDifficulty] = useState<'mixed' | 'easy' | 'medium' | 'hard'>('mixed');
-  const [focusKeyPointsOnly, setFocusKeyPointsOnly] = useState(true);
-  const [customTopic, setCustomTopic] = useState('');
-  const [generating, setGenerating] = useState(false);
-
-  // Practice state per question ID
-  const [answers, setAnswers] = useState<Record<string, string>>({});
-  const [photos, setPhotos] = useState<Record<string, string>>({});
-  const [processingPhoto, setProcessingPhoto] = useState(false);
-  const [results, setResults] = useState<Record<string, GradeResult>>({});
-  const [manualScores, setManualScores] = useState<Record<string, number>>({});
-  const [grading, setGrading] = useState(false);
-  const [instantJudge, setInstantJudge] = useState(true);
-  const [autoNextOnCorrect, setAutoNextOnCorrect] = useState(false);
-  const [previewAnswer, setPreviewAnswer] = useState(false);
-  const [creatingVariant, setCreatingVariant] = useState(false);
-  const [banner, setBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
-
-  // Per-user bookmarks & private notes for questions
-  const [bookmarkMap, setBookmarkMap] = useState<Record<string, { isBookmarked: boolean; noteMarkdown: string }>>({});
-  const [noteOpen, setNoteOpen] = useState(false);
-  const [savingNote, setSavingNote] = useState(false);
-
-  useEffect(() => {
-    if (initialChapterId) setFilterChapter(initialChapterId);
-  }, [initialChapterId]);
-
-  useEffect(() => {
-    setFilterKpId(initialKpId || 'all');
-  }, [initialKpId, course.id]);
-
+  // 1. Load static course metadata (chapters + personal bookmarks)
   useEffect(() => {
     drillApi.listChapters(course.id).then(setChapters).catch(() => {});
     drillApi
@@ -166,25 +229,146 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
       .catch(() => {});
   }, [course.id]);
 
-  const loadQuestions = async () => {
+  // 2. Round-isolated persistence, hydration, conflict rebase & multi-tab sync via useDrillPersistence
+  const firstPostHydrateRef = useRef(true);
+  const {
+    hydrated,
+    roundNo,
+    syncState,
+    syncErrorMsg,
+    recordDraftEdit,
+    recordMetaEdit,
+    markQuestionSubmitted,
+    flushNow,
+    resetRound,
+    coordinatorRef,
+  } = useDrillPersistence({
+    userId,
+    courseId: course.id,
+    initialChapterId,
+    initialKpId,
+    onHydrated: (data) => {
+      firstPostHydrateRef.current = true;
+      setQuestionsLoaded(false);
+      setPastRounds(data.pastRounds);
+      setRecoveredCount(data.recoveredCount);
+
+      setFilterType(data.filters.type);
+      setFilterChapter(data.filters.chapterId);
+      setFilterKpId(data.filters.kpId);
+      setFilterSource(data.filters.source);
+      setFilterDifficulty(data.filters.difficulty);
+      setSearchKeyword(data.filters.keyword);
+      setIncludeOutOfScope(data.filters.includeOutOfScope);
+      setScopeFilter(data.filters.scopeFilter);
+      setInstantJudge(data.filters.instantJudge);
+      setAutoNextOnCorrect(data.filters.autoNextOnCorrect);
+
+      setSavedOrderIds(data.questionIds);
+      setCurrentQuestionId(data.currentQuestionId);
+      setLastSubmittedQuestionId(data.lastSubmittedQuestionId);
+      setNavPage(data.navPage);
+
+      setResults(data.results);
+      setAnswers(data.answers);
+      setPhotos(data.photos);
+      setDraftsMap(data.drafts);
+    },
+    onOfflineFallback: (drafts) => {
+      const ans: Record<string, string> = {};
+      const ph: Record<string, string> = {};
+      for (const [qid, d] of Object.entries(drafts)) {
+        ans[qid] = d.userAnswer;
+        if (d.userImageData) ph[qid] = d.userImageData;
+      }
+      setAnswers(ans);
+      setPhotos(ph);
+      setDraftsMap(drafts);
+    },
+    onRoundSwitched: (fresh) => {
+      firstPostHydrateRef.current = true;
+      setPastRounds(fresh.pastRounds || []);
+      setRecoveredCount(fresh.recoveredHistoryCount || 0);
+      const nextRes: Record<string, GradeResult> = {};
+      const nextAns: Record<string, string> = {};
+      const nextPhotos: Record<string, string> = {};
+      for (const [qid, sub] of Object.entries(fresh.submissions || {})) {
+        nextRes[qid] = recoveredToGradeResult(sub);
+        nextAns[qid] = sub.userAnswer || '';
+        if (sub.userImageData) nextPhotos[qid] = sub.userImageData;
+      }
+      for (const [qid, d] of Object.entries(fresh.drafts || {})) {
+        if (!nextRes[qid]) {
+          nextAns[qid] = d.userAnswer;
+          if (d.userImageData) nextPhotos[qid] = d.userImageData;
+        }
+      }
+      setResults(nextRes);
+      setAnswers(nextAns);
+      setPhotos(nextPhotos);
+      setDraftsMap(fresh.drafts || {});
+      setScopeFilter('all');
+      setLastSubmittedQuestionId(null);
+      setSavedOrderIds(fresh.questionIds || []);
+      setCurrentQuestionId(fresh.currentQuestionId);
+      setNavPage(fresh.navPage || 0);
+      setBanner({
+        type: 'ok',
+        text: `检测到另一页面或设备已开启第 ${fresh.roundNo} 轮刷题，已自动同步至最新轮次（旧轮次未提交草稿已丢弃）。`,
+      });
+    },
+    onServerMerged: (fresh, mergedDrafts) => {
+      setPastRounds(fresh.pastRounds || []);
+      const srvRes: Record<string, GradeResult> = {};
+      const srvAns: Record<string, string> = {};
+      const srvPhotos: Record<string, string> = {};
+      for (const [qid, sub] of Object.entries(fresh.submissions || {})) {
+        srvRes[qid] = recoveredToGradeResult(sub);
+        srvAns[qid] = sub.userAnswer || '';
+        if (sub.userImageData) srvPhotos[qid] = sub.userImageData;
+      }
+      for (const [qid, d] of Object.entries(mergedDrafts)) {
+        if (!srvRes[qid]) {
+          srvAns[qid] = d.userAnswer;
+          if (d.userImageData) srvPhotos[qid] = d.userImageData;
+        }
+      }
+      setResults((prev) => ({ ...prev, ...srvRes }));
+      setAnswers((prev) => ({ ...prev, ...srvAns }));
+      setPhotos((prev) => ({ ...prev, ...srvPhotos }));
+      setDraftsMap(mergedDrafts);
+    },
+  });
+
+  // 3. Load matching questions ONLY after hydration has restored server filters!
+  const loadQuestions = useCallback(async () => {
     const qs = new URLSearchParams();
     if (filterType !== 'all') qs.set('type', filterType);
     if (filterChapter !== 'all') qs.set('chapterId', filterChapter);
     if (filterKpId !== 'all') qs.set('kpId', filterKpId);
+    if (filterDifficulty !== 'all') qs.set('difficulty', filterDifficulty);
     if (includeOutOfScope) qs.set('includeOutOfScope', '1');
     const list = await drillApi.listQuestions(course.id, qs);
     setQuestions(list);
-    setActiveIdx((prev) => (prev >= list.length ? 0 : prev));
-  };
+    setQuestionsLoaded(true);
+  }, [course.id, filterType, filterChapter, filterKpId, filterDifficulty, includeOutOfScope]);
 
   useEffect(() => {
-    loadQuestions().catch(() => {});
-  }, [course.id, filterType, filterChapter, filterKpId, includeOutOfScope]);
+    if (!hydrated) return;
+    setQuestionsLoaded(false);
+    loadQuestions().catch(() => setQuestionsLoaded(true));
+  }, [hydrated, loadQuestions]);
 
-  const filteredQuestions = React.useMemo(() => {
+  // 4. Compute filtered + stably ordered question list
+  const filteredQuestions = useMemo(() => {
     const kw = searchKeyword.trim().toLowerCase();
-    return questions.filter((q) => {
+    const matched = questions.filter((q) => {
       if (filterSource !== 'all' && q.source !== filterSource) return false;
+      if (scopeFilter === 'unanswered' && results[q.id]) return false;
+      if (scopeFilter === 'wrong') {
+        const r = results[q.id];
+        if (!r || r.gradingStatus === 'pending_grade' || r.isCorrect !== false) return false;
+      }
       if (!kw) return true;
       return (
         q.stem.toLowerCase().includes(kw) ||
@@ -192,20 +376,193 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
         (q.tags || []).some((t) => t.toLowerCase().includes(kw))
       );
     });
-  }, [questions, filterSource, searchKeyword]);
+    return applySavedQuestionOrder(matched, savedOrderIds);
+  }, [questions, filterSource, scopeFilter, searchKeyword, results, savedOrderIds]);
 
-  useEffect(() => {
-    setActiveIdx(0);
-    setNavPage(0);
-  }, [filterType, filterChapter, filterSource, searchKeyword]);
-
-  useEffect(() => {
-    setNavPage(Math.floor(activeIdx / 50));
-  }, [activeIdx]);
+  // Resolve activeIdx purely from stable currentQuestionId!
+  const activeIdx = useMemo(() => {
+    if (filteredQuestions.length === 0) return 0;
+    if (currentQuestionId) {
+      const idx = filteredQuestions.findIndex((q) => q.id === currentQuestionId);
+      if (idx >= 0) return idx;
+    }
+    return 0;
+  }, [filteredQuestions, currentQuestionId]);
 
   const currentQ = filteredQuestions[activeIdx] || null;
   const currentAns = currentQ ? answers[currentQ.id] || '' : '';
   const currentRes = currentQ ? results[currentQ.id] || null : null;
+
+  // Keep currentQuestionId aligned once questions load (NEVER clear during loading!)
+  useEffect(() => {
+    if (!hydrated || !questionsLoaded) return;
+    if (filteredQuestions.length === 0) return;
+    if (!currentQuestionId || !filteredQuestions.some((q) => q.id === currentQuestionId)) {
+      setCurrentQuestionId(filteredQuestions[0].id);
+      setNavPage(0);
+    } else {
+      const resolvedIdx = filteredQuestions.findIndex((q) => q.id === currentQuestionId);
+      if (resolvedIdx >= 0) {
+        const targetPage = Math.floor(resolvedIdx / 50);
+        setNavPage((p) => (p === targetPage ? p : targetPage));
+      }
+    }
+  }, [hydrated, questionsLoaded, filteredQuestions, currentQuestionId]);
+
+  // Scoped answer-sheet statistics (100% matches current filteredQuestions!)
+  const scopedStats = useMemo(() => {
+    let graded = 0;
+    let correct = 0;
+    let wrong = 0;
+    let pending = 0;
+    let drafted = 0;
+    for (const q of filteredQuestions) {
+      const r = results[q.id];
+      if (r) {
+        if (r.gradingStatus === 'pending_grade') {
+          pending += 1;
+        } else {
+          graded += 1;
+          if (r.isCorrect) correct += 1;
+          else wrong += 1;
+        }
+      } else if (answers[q.id]?.trim() || photos[q.id]) {
+        drafted += 1;
+      }
+    }
+    const unanswered = Math.max(0, filteredQuestions.length - graded - pending);
+    return { graded, correct, wrong, pending, drafted, unanswered, total: filteredQuestions.length };
+  }, [filteredQuestions, results, answers, photos]);
+
+  // Build canonical current filters object
+  const currentFilters: DrillFilterState = useMemo(
+    () => ({
+      type: filterType,
+      chapterId: filterChapter,
+      kpId: filterKpId,
+      source: filterSource,
+      difficulty: filterDifficulty,
+      keyword: searchKeyword,
+      includeOutOfScope,
+      scopeFilter,
+      instantJudge,
+      autoNextOnCorrect,
+    }),
+    [
+      filterType,
+      filterChapter,
+      filterKpId,
+      filterSource,
+      filterDifficulty,
+      searchKeyword,
+      includeOutOfScope,
+      scopeFilter,
+      instantJudge,
+      autoNextOnCorrect,
+    ]
+  );
+
+  // Sync filter/position changes cleanly (only AFTER initial hydration & question load)
+  useEffect(() => {
+    if (!hydrated || !questionsLoaded) return;
+    const orderedIds = filteredQuestions.map((q) => q.id);
+    if (firstPostHydrateRef.current) {
+      firstPostHydrateRef.current = false;
+      // Still flush any recovered unsynced local drafts if present
+      if (coordinatorRef.current?.hasPendingChanges()) {
+        void flushNow();
+      }
+      return;
+    }
+    recordMetaEdit(
+      {
+        filters: currentFilters,
+        questionIds: orderedIds.length > 0 ? orderedIds : savedOrderIds,
+        currentQuestionId,
+        lastSubmittedQuestionId,
+        navPage,
+      },
+      350
+    );
+  }, [
+    hydrated,
+    questionsLoaded,
+    currentFilters,
+    filteredQuestions,
+    savedOrderIds,
+    currentQuestionId,
+    lastSubmittedQuestionId,
+    navPage,
+    recordMetaEdit,
+    flushNow,
+    coordinatorRef,
+  ]);
+
+  // Register live page context for Global AI Private Teacher
+  useRegisterAiPageContext(
+    currentQ
+      ? {
+          pageId: 'drill',
+          pageTitle: '专项题型刷题',
+          courseId: course.id,
+          courseName: course.name,
+          chapterId: currentQ.chapterId || (filterChapter !== 'all' ? filterChapter : null),
+          questionId: currentQ.id,
+          questionIndex: activeIdx + 1,
+          questionTotal: filteredQuestions.length,
+          userAnswerDraft: currentAns || null,
+          answerRevealed: Boolean(currentRes || previewAnswer),
+          currentAction: currentRes ? '查看判卷解析' : '正在作答题目',
+        }
+      : {
+          pageId: 'drill',
+          pageTitle: '专项题型刷题',
+          courseId: course.id,
+          courseName: course.name,
+          questionId: null,
+          currentAction: '浏览题目列表',
+        }
+  );
+
+  // Draft update helper (monotonic per-question edit sequence via coordinator!)
+  const updateDraftAnswer = useCallback(
+    (qId: string, nextAnswer: string, nextPhoto?: string) => {
+      const now = new Date().toISOString();
+      setAnswers((prev) => ({ ...prev, [qId]: nextAnswer }));
+      if (nextPhoto !== undefined) {
+        latestPhotosRef.current = { ...latestPhotosRef.current, [qId]: nextPhoto };
+        setPhotos((prev) => ({ ...prev, [qId]: nextPhoto }));
+      }
+      const effectivePhoto = nextPhoto !== undefined ? nextPhoto : latestPhotosRef.current[qId] || '';
+      const nextDraft: DrillDraftItem = {
+        questionId: qId,
+        userAnswer: nextAnswer,
+        userImageData: effectivePhoto,
+        userDiagramCode: latestDraftsRef.current[qId]?.userDiagramCode || '',
+        updatedAt: now,
+      };
+      setDraftsMap((prev) => ({ ...prev, [qId]: nextDraft }));
+      recordDraftEdit(qId, nextDraft, 600);
+    },
+    [recordDraftEdit]
+  );
+
+  const goToIndex = useCallback(
+    (nextIdx: number) => {
+      if (filteredQuestions.length === 0) return;
+      const clamped = Math.max(0, Math.min(filteredQuestions.length - 1, nextIdx));
+      const target = filteredQuestions[clamped];
+      if (!target) return;
+      const nextNav = Math.floor(clamped / 50);
+      if (coordinatorRef.current && coordinatorRef.current.getDirtyDraftIds().length > 0) {
+        coordinatorRef.current.recordMetaEdit({ currentQuestionId: target.id, navPage: nextNav });
+        void flushNow();
+      }
+      setCurrentQuestionId(target.id);
+      setNavPage(nextNav);
+    },
+    [filteredQuestions, coordinatorRef, flushNow]
+  );
 
   const handleGenerate = async () => {
     setGenerating(true);
@@ -220,9 +577,10 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
         customTopic,
       });
       setFilterType(genType);
+      setScopeFilter('all');
+      if (res.questions[0]?.id) setCurrentQuestionId(res.questions[0].id);
       setBanner({ type: 'ok', text: `AI 已生成 ${res.questions.length} 道【${QUESTION_TYPE_META[genType].label}】，立即开始刷题！` });
       await loadQuestions();
-      setActiveIdx(0);
       onRefreshCourse();
     } catch (err) {
       setBanner({ type: 'err', text: (err as Error).message });
@@ -236,7 +594,7 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
     if (cur.has(letter)) cur.delete(letter);
     else cur.add(letter);
     const next = Array.from(cur).sort().join('');
-    setAnswers((prev) => ({ ...prev, [qId]: next }));
+    updateDraftAnswer(qId, next);
   };
 
   const getDefaultMaxScore = (q: Question): number => {
@@ -268,15 +626,36 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
         examItemId: options?.reuseExistingItem ? existingRes?.examItemId : undefined,
       });
       const resolvedMax = res.maxScore ?? maxScore;
-      setResults((prev) => ({ ...prev, [q.id]: { ...res, maxScore: resolvedMax } }));
+      const nowStr = res.attemptedAt || new Date().toISOString();
+      setResults((prev) => ({ ...prev, [q.id]: { ...res, maxScore: resolvedMax, attemptedAt: nowStr } }));
       setManualScores((prev) => ({
         ...prev,
         [q.id]: Math.round(resolvedMax * 0.75 * 2) / 2,
       }));
+      // Remove unsubmitted draft now that authoritative server submission succeeded
+      setDraftsMap((prev) => {
+        if (!prev[q.id]) return prev;
+        const copy = { ...prev };
+        delete copy[q.id];
+        return copy;
+      });
+      setLastSubmittedQuestionId(q.id);
+      setCurrentQuestionId(q.id);
+
+      // Immediately sync active filter + questionIds + currentQuestionId via coordinator!
+      const nextQuestionOrder = filteredQuestions.map((x) => x.id);
+      markQuestionSubmitted(q.id, {
+        currentQuestionId: q.id,
+        questionIds: nextQuestionOrder,
+      });
+
       if (autoNextOnCorrect && res.isCorrect && ['single_choice', 'true_false'].includes(q.type)) {
-        setTimeout(() => {
-          setActiveIdx((i) => (i < filteredQuestions.length - 1 ? i + 1 : i));
-        }, 450);
+        const curIdx = filteredQuestions.findIndex((x) => x.id === q.id);
+        if (curIdx >= 0 && curIdx < filteredQuestions.length - 1) {
+          setTimeout(() => {
+            goToIndex(curIdx + 1);
+          }, 450);
+        }
       }
     } catch (err) {
       setBanner({ type: 'err', text: (err as Error).message });
@@ -293,25 +672,27 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
   const handlePickInstantOption = (q: Question, value: string) => {
     setAnswers((p) => ({ ...p, [q.id]: value }));
     if (instantJudge && !grading) {
-      void gradeQuestion(q, value);
+      void gradeQuestion(q, value, { reuseExistingItem: Boolean(results[q.id]?.examItemId) });
+    } else {
+      updateDraftAnswer(q.id, value);
     }
   };
 
-  // Keyboard shortcuts for fast objective drilling (A/B/C/D or 1/2/3/4, Left/Right arrows)
+  // Keyboard shortcuts for fast objective drilling
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if (!currentQ) return;
+      if (!currentQ || resetModalOpen || historyModalOpen) return;
 
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
-        setActiveIdx((i) => Math.max(0, i - 1));
+        goToIndex(activeIdx - 1);
         return;
       }
       if (e.key === 'ArrowRight') {
         e.preventDefault();
-        setActiveIdx((i) => Math.min(filteredQuestions.length - 1, i + 1));
+        goToIndex(activeIdx + 1);
         return;
       }
 
@@ -331,7 +712,7 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [currentQ, filteredQuestions.length, instantJudge, autoNextOnCorrect, grading]);
+  }, [currentQ, activeIdx, goToIndex, instantJudge, autoNextOnCorrect, grading, resetModalOpen, historyModalOpen]);
 
   const handleVariant = async () => {
     if (!currentQ) return;
@@ -344,7 +725,7 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
         copy.splice(activeIdx + 1, 0, variant);
         return copy;
       });
-      setActiveIdx((i) => i + 1);
+      setCurrentQuestionId(variant.id);
       setBanner({ type: 'ok', text: '已针对该知识点生成 1 道同类变式巩固题，趁热打铁再做一遍！' });
       onRefreshCourse();
     } catch (err) {
@@ -359,6 +740,79 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
     await drillApi.deleteQuestion(id);
     await loadQuestions();
     onRefreshCourse();
+  };
+
+  // Continue / First Unanswered / Reset Round / History handlers
+  const handleJumpFirstUnanswered = () => {
+    const idx = filteredQuestions.findIndex((q) => !results[q.id]);
+    if (idx < 0) {
+      setBanner({ type: 'ok', text: '当前筛选范围内所有题目均已完成作答！' });
+      return;
+    }
+    goToIndex(idx);
+  };
+
+  const handleContinueLast = () => {
+    const targetId = lastSubmittedQuestionId || currentQuestionId;
+    if (!targetId) {
+      handleJumpFirstUnanswered();
+      return;
+    }
+    const idx = filteredQuestions.findIndex((q) => q.id === targetId);
+    if (idx >= 0) {
+      goToIndex(idx);
+    } else {
+      // Clear restrictive scopeFilter/keyword so we can jump straight to the last practiced question
+      setScopeFilter('all');
+      setSearchKeyword('');
+      setCurrentQuestionId(targetId);
+    }
+  };
+
+  const handleConfirmResetRound = async () => {
+    setResetting(true);
+    setBanner(null);
+    try {
+      const activeTypeLabel = ALL_TYPES.find((t) => t.value === filterType)?.label || '全部题型';
+      const firstQId = filteredQuestions[0]?.id || null;
+      const fresh = await resetRound({
+        keepFilters: { ...currentFilters, scopeFilter: 'all' },
+        filterSummaryLabel: activeTypeLabel,
+        fallbackFirstQuestionId: firstQId,
+      });
+      setPastRounds(fresh.pastRounds || []);
+      setResults({});
+      setAnswers({});
+      setPhotos({});
+      setDraftsMap({});
+      setScopeFilter('all');
+      setLastSubmittedQuestionId(null);
+      setSavedOrderIds([]);
+      setCurrentQuestionId(firstQId);
+      setNavPage(0);
+      setResetModalOpen(false);
+      setBanner({
+        type: 'ok',
+        text: `已开启第 ${fresh.roundNo} 轮专项刷题！之前的历史成绩、错题本与知识点掌握率均已完整保留。`,
+      });
+    } catch (err) {
+      setBanner({ type: 'err', text: (err as Error).message || '开启新一轮失败' });
+    } finally {
+      setResetting(false);
+    }
+  };
+
+  const handleOpenHistory = async () => {
+    setHistoryModalOpen(true);
+    setHistoryLoading(true);
+    try {
+      const res = await drillApi.getDrillHistory(course.id);
+      setHistoryData(res);
+    } catch (err) {
+      setBanner({ type: 'err', text: (err as Error).message || '加载历史记录失败' });
+    } finally {
+      setHistoryLoading(false);
+    }
   };
 
   const activeTypeLabel = ALL_TYPES.find((t) => t.value === filterType)?.label || '全部题型';
@@ -396,15 +850,39 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
         </div>
       ) : (
         /* Collapsible Full Practice Workbench Header & Config Panel */
-        <div className="rounded-2xl border border-slate-200 bg-white shadow-xs overflow-hidden">
-          {/* Always-visible 1-line compact summary + search + mode bar */}
+        <div data-ai-target="drill-filter-bar" className="rounded-2xl border border-slate-200 bg-white shadow-xs overflow-hidden">
+          {/* Row 0: Compact Summary + Sync Status + Search + Controls */}
           <div className="flex flex-wrap items-center justify-between gap-2.5 px-4 py-3 border-b border-slate-100">
             <div className="flex flex-wrap items-center gap-2">
               <Target className="h-5 w-5 text-emerald-600 shrink-0" />
               <h1 className="text-base font-extrabold text-slate-900">专项题型刷题</h1>
               <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-bold text-slate-700">
-                {activeTypeLabel} · {filteredQuestions.length} 题
+                第 {roundNo} 轮 · {activeTypeLabel} · {filteredQuestions.length} 题
               </span>
+              {syncState === 'synced' && (
+                <span
+                  data-testid="drill-sync-badge"
+                  className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[10px] font-semibold text-emerald-700"
+                  title="作答记录与进度已同步到云端数据库"
+                >
+                  <Cloud className="h-3 w-3" /> 进度已同步
+                </span>
+              )}
+              {syncState === 'syncing' && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
+                  <Loader2 className="h-3 w-3 animate-spin" /> 保存中...
+                </span>
+              )}
+              {syncState === 'unsynced' && (
+                <button
+                  type="button"
+                  onClick={() => void flushNow()}
+                  className="inline-flex items-center gap-1 rounded-full bg-amber-50 border border-amber-300 px-2 py-0.5 text-[10px] font-bold text-amber-800 hover:bg-amber-100"
+                  title={syncErrorMsg || '点击立即重试同步'}
+                >
+                  <CloudOff className="h-3 w-3" /> 未同步 · 点此重试
+                </button>
+              )}
               {filterKpId !== 'all' && (
                 <button
                   onClick={() => setFilterKpId('all')}
@@ -423,7 +901,7 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
                   value={searchKeyword}
                   onChange={(e) => setSearchKeyword(e.target.value)}
                   placeholder="搜题干或知识点关键词..."
-                  className="w-56 sm:w-64 rounded-xl border border-slate-200 bg-slate-50 pl-8 pr-3 py-1.5 text-xs focus:border-indigo-400 focus:bg-white focus:outline-none"
+                  className="w-48 sm:w-56 rounded-xl border border-slate-200 bg-slate-50 pl-8 pr-3 py-1.5 text-xs focus:border-indigo-400 focus:bg-white focus:outline-none"
                 />
               </div>
 
@@ -458,15 +936,80 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
             </div>
           </div>
 
-          {/* Expandable Full Filter, Preferences & AI Generator Controls (100% original features preserved) */}
+          {/* Row 0.5: Always-Accessible Continue Learning, Quick Scope & Round Controls */}
+          <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-slate-50/80 border-b border-slate-100 text-xs">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={handleContinueLast}
+                className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-indigo-700 transition"
+              >
+                <Play className="h-3 w-3" /> 继续上次练习
+              </button>
+              <button
+                type="button"
+                onClick={handleJumpFirstUnanswered}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 transition"
+              >
+                <SkipForward className="h-3 w-3 text-emerald-600" /> 跳至第一道未做
+              </button>
+
+              <div className="inline-flex items-center rounded-lg border border-slate-200 bg-white p-0.5 ml-1">
+                {(
+                  [
+                    ['all', '全部题目'],
+                    ['unanswered', '只练未做题'],
+                    ['wrong', '只练错题'],
+                  ] as const
+                ).map(([val, lbl]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    onClick={() => setScopeFilter(val)}
+                    className={`rounded-md px-2 py-0.5 text-[11px] font-semibold transition ${
+                      scopeFilter === val ? 'bg-slate-900 text-white' : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {recoveredCount > 0 && (
+                <span className="hidden sm:inline-block text-[11px] text-slate-500">
+                  本轮已累计完成 <strong className="text-slate-800">{Object.keys(results).length}</strong> 题
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => void handleOpenHistory()}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
+              >
+                <History className="h-3 w-3 text-indigo-600" /> 历史练习记录
+                {pastRounds.length > 0 && <span className="text-[10px] text-slate-400">({pastRounds.length + 1}轮)</span>}
+              </button>
+              <button
+                type="button"
+                onClick={() => setResetModalOpen(true)}
+                className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-50"
+              >
+                <RotateCcw className="h-3 w-3" /> 重新开始本轮
+              </button>
+            </div>
+          </div>
+
+          {/* Expandable Full Filter, Preferences & AI Generator Controls */}
           {configOpen && (
             <div className="p-4 space-y-3.5 bg-slate-50/40">
-              {/* Row 1: Type Filter Pills + Source + Practice Preferences */}
+              {/* Row 1: Type Filter Pills + Source + Difficulty + Chapter + Practice Preferences */}
               <div className="space-y-2.5">
                 <div className="flex flex-wrap gap-1.5">
                   {ALL_TYPES.map((t) => (
                     <button
                       key={t.value}
+                      data-testid={`drill-type-${t.value}`}
                       onClick={() => setFilterType(t.value)}
                       className={`rounded-lg px-2.5 py-1 text-xs font-medium transition ${
                         filterType === t.value
@@ -491,6 +1034,16 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
                       <option value="textbook_bank">书本配套题库</option>
                       <option value="generated">AI 生成新题</option>
                       <option value="variant">错题变式题</option>
+                    </select>
+                    <select
+                      value={filterDifficulty}
+                      onChange={(e) => setFilterDifficulty(e.target.value as QuestionDifficulty | 'all')}
+                      className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700"
+                    >
+                      <option value="all">全部难度</option>
+                      <option value="easy">基础</option>
+                      <option value="medium">中等</option>
+                      <option value="hard">拔高</option>
                     </select>
                     <select
                       value={filterChapter}
@@ -628,11 +1181,31 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
       )}
 
       {/* Main Practice Arena */}
-      {filteredQuestions.length === 0 ? (
-        <div className="rounded-2xl border border-slate-200 bg-white p-14 text-center">
-          <Target className="h-10 w-10 text-slate-300 mx-auto mb-3" />
+      {!hydrated || !questionsLoaded ? (
+        <div className="rounded-2xl border border-slate-200 bg-white p-14 text-center text-xs text-slate-400">
+          <Loader2 className="h-5 w-5 animate-spin mx-auto mb-2 text-indigo-500" />
+          正在恢复你的个人刷题进度与历史作答记录...
+        </div>
+      ) : filteredQuestions.length === 0 ? (
+        <div className="rounded-2xl border border-slate-200 bg-white p-14 text-center space-y-2">
+          <Target className="h-10 w-10 text-slate-300 mx-auto" />
           <div className="text-base font-bold text-slate-700">当前筛选条件下暂无题目</div>
-          <p className="text-xs text-slate-400 mt-1">点击上方「AI 出一组题」立刻生成专项练习，或清空搜索词/切换其他题型查看已有题库。</p>
+          <p className="text-xs text-slate-400">
+            {scopeFilter === 'wrong'
+              ? '本轮当前筛选下暂无错题，可以切换回「全部题目」或「只练未做题」。'
+              : scopeFilter === 'unanswered'
+                ? '恭喜！当前筛选范围内已无未做题目。'
+                : '点击上方「AI 出一组题」立刻生成专项练习，或清空搜索词/切换其他题型查看已有题库。'}
+          </p>
+          {scopeFilter !== 'all' && (
+            <button
+              type="button"
+              onClick={() => setScopeFilter('all')}
+              className="mt-2 rounded-xl bg-indigo-600 px-4 py-1.5 text-xs font-bold text-white hover:bg-indigo-700"
+            >
+              返回「全部题目」
+            </button>
+          )}
         </div>
       ) : (
         <div className={immersiveMode ? 'mx-auto max-w-[1440px] flex flex-col lg:flex-row gap-4 items-start' : 'flex flex-col lg:flex-row gap-4 items-start'}>
@@ -649,7 +1222,7 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
               <>
                 <div className="flex items-center justify-between border-b border-slate-100 pb-3">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-sm font-bold text-slate-400">
+                    <span data-testid="drill-position" className="text-sm font-bold text-slate-400">
                       第 {activeIdx + 1} / {filteredQuestions.length} 题
                     </span>
                     <span
@@ -675,6 +1248,11 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
                     {currentQ.source === 'variant' && (
                       <span className="rounded-md bg-violet-50 border border-violet-200 px-2 py-0.5 text-xs text-violet-700">
                         同类变式题
+                      </span>
+                    )}
+                    {currentRes?.attemptedAt && (
+                      <span className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 text-[11px] text-slate-500">
+                        <Clock className="h-3 w-3" /> 作答于 {formatAttemptTime(currentRes.attemptedAt)}
                       </span>
                     )}
                   </div>
@@ -734,45 +1312,6 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
                   </div>
                 </div>
 
-                {noteOpen && (
-                  <div className="rounded-xl border border-indigo-200 bg-indigo-50/40 p-3 space-y-2 text-xs">
-                    <div className="flex items-center justify-between">
-                      <span className="font-bold text-indigo-800">本题个人笔记（仅当前账号可见，跨设备同步）</span>
-                      <button
-                        disabled={savingNote}
-                        onClick={async () => {
-                          setSavingNote(true);
-                          try {
-                            const cur = bookmarkMap[currentQ.id] || { isBookmarked: false, noteMarkdown: '' };
-                            await drillApi.upsertQuestionBookmark({
-                              courseId: course.id,
-                              targetType: 'question',
-                              targetId: currentQ.id,
-                              noteMarkdown: cur.noteMarkdown,
-                            });
-                            setBanner({ type: 'ok', text: '个人笔记已保存！' });
-                          } finally {
-                            setSavingNote(false);
-                          }
-                        }}
-                        className="rounded-lg bg-indigo-600 px-2.5 py-1 font-bold text-white hover:bg-indigo-700"
-                      >
-                        {savingNote ? '保存中...' : '保存笔记'}
-                      </button>
-                    </div>
-                    <textarea
-                      rows={2}
-                      value={bookmarkMap[currentQ.id]?.noteMarkdown || ''}
-                      onChange={(e) => {
-                        const prev = bookmarkMap[currentQ.id] || { isBookmarked: false, noteMarkdown: '' };
-                        setBookmarkMap((m) => ({ ...m, [currentQ.id]: { ...prev, noteMarkdown: e.target.value } }));
-                      }}
-                      placeholder="写下你的解题心得、易错提醒..."
-                      className="w-full rounded-lg border border-indigo-200 bg-white p-2 text-xs"
-                    />
-                  </div>
-                )}
-
                 {/* Stem */}
                 <div className="text-base">
                   <RichContent content={currentQ.stem} />
@@ -808,6 +1347,7 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
                           <button
                             key={i}
                             type="button"
+                            data-testid={`drill-opt-${letter}`}
                             onClick={() => handlePickInstantOption(currentQ, letter)}
                             className={`w-full flex items-start gap-3 rounded-xl border p-3.5 text-left transition ${cardCls}`}
                           >
@@ -894,63 +1434,70 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
                     <MaterialAnalysisInput
                       subQuestions={currentQ.subQuestions!}
                       rawValue={currentAns}
-                      onChange={(nextJson) => setAnswers((p) => ({ ...p, [currentQ.id]: nextJson }))}
+                      onChange={(nextJson) => updateDraftAnswer(currentQ.id, nextJson)}
                     />
                   )}
 
                   {!['single_choice', 'multiple_choice', 'true_false'].includes(currentQ.type) &&
                     !(currentQ.type === 'material_analysis' && (currentQ.subQuestions?.length || 0) > 0) && (
-                    <div className="space-y-2">
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-medium text-slate-500">
-                          支持直接写推导步骤、LaTeX 公式（如 $O(n\log n)$）或代码块：
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => setPreviewAnswer((v) => !v)}
-                          className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:underline"
-                        >
-                          <Eye className="h-3.5 w-3.5" /> {previewAnswer ? '返回编辑' : '公式/代码预览'}
-                        </button>
-                      </div>
-                      {previewAnswer ? (
-                        <div className="min-h-[140px] rounded-xl border border-slate-200 bg-slate-50 p-4">
-                          <RichContent content={currentAns || (photos[currentQ.id] ? '见答卷照片' : '（尚未作答）')} />
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-medium text-slate-500">
+                            支持直接写推导步骤、LaTeX 公式（如 $O(n\log n)$）或代码块（草稿自动防抖保存）：
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setPreviewAnswer((v) => !v)}
+                            className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:underline"
+                          >
+                            <Eye className="h-3.5 w-3.5" /> {previewAnswer ? '返回编辑' : '公式/代码预览'}
+                          </button>
                         </div>
-                      ) : (
-                        <textarea
-                          rows={currentQ.type === 'fill_blank' ? 2 : 6}
-                          value={currentAns}
-                          onChange={(e) => setAnswers((p) => ({ ...p, [currentQ.id]: e.target.value }))}
-                          placeholder={
-                            currentQ.type === 'fill_blank'
-                              ? '请输入填空答案（多个空用分号隔开）...'
-                              : '写下你的完整解答、公式推导或算法代码，提交后 AI 将按采分点逐项打分点评...'
-                          }
-                          className="w-full rounded-xl border border-slate-300 p-3.5 text-sm font-mono focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-100"
-                        />
-                      )}
-                    </div>
-                  )}
+                        {previewAnswer ? (
+                          <div className="min-h-[140px] rounded-xl border border-slate-200 bg-slate-50 p-4">
+                            <RichContent content={currentAns || (photos[currentQ.id] ? '见答卷照片' : '（尚未作答）')} />
+                          </div>
+                        ) : (
+                          <textarea
+                            rows={currentQ.type === 'fill_blank' ? 2 : 6}
+                            value={currentAns}
+                            onChange={(e) => updateDraftAnswer(currentQ.id, e.target.value)}
+                            placeholder={
+                              currentQ.type === 'fill_blank'
+                                ? '请输入填空答案（多个空用分号隔开）...'
+                                : '写下你的完整解答、公式推导或算法代码，提交后 AI 将按采分点逐项打分点评...'
+                            }
+                            className="w-full rounded-xl border border-slate-300 p-3.5 text-sm font-mono focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-100"
+                          />
+                        )}
+                      </div>
+                    )}
                 </div>
 
                 {!['single_choice', 'multiple_choice', 'true_false'].includes(currentQ.type) && (
-                  <AnswerPhoto key={currentQ.id} value={photos[currentQ.id]} disabled={grading || processingPhoto}
-                    onBusy={setProcessingPhoto}
-                    onChange={data => setPhotos(prev => ({ ...prev, [currentQ.id]: data }))} />
+                  <div data-ai-target="drill-upload-image-btn">
+                    <AnswerPhoto
+                      key={currentQ.id}
+                      value={photos[currentQ.id]}
+                      disabled={grading || processingPhoto}
+                      onBusy={setProcessingPhoto}
+                      onChange={(data) => updateDraftAnswer(currentQ.id, answers[currentQ.id] || '', data)}
+                    />
+                  </div>
                 )}
+
                 {/* Action Bar */}
                 <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
                   <div className="flex items-center gap-2">
                     <button
-                      onClick={() => setActiveIdx((i) => Math.max(0, i - 1))}
+                      onClick={() => goToIndex(activeIdx - 1)}
                       disabled={activeIdx === 0}
                       className="inline-flex items-center gap-1 rounded-xl border border-slate-200 px-3 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-40"
                     >
                       <ChevronLeft className="h-4 w-4" /> 上一题
                     </button>
                     <button
-                      onClick={() => setActiveIdx((i) => Math.min(filteredQuestions.length - 1, i + 1))}
+                      onClick={() => goToIndex(activeIdx + 1)}
                       disabled={activeIdx >= filteredQuestions.length - 1}
                       className="inline-flex items-center gap-1 rounded-xl border border-slate-200 px-3 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-40"
                     >
@@ -984,16 +1531,18 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
                   <div
                     className={`rounded-2xl border p-5 space-y-4 ${
                       currentRes.gradingStatus === 'pending_grade'
-                        ? 'border-amber-300 bg-amber-50/70'
+                        ? 'border-orange-300 bg-orange-50/70'
                         : currentRes.isCorrect
                           ? 'border-emerald-200 bg-emerald-50/60'
                           : 'border-rose-200 bg-rose-50/60'
                     }`}
                   >
-                    <div className="flex items-center justify-between">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
                         {currentRes.gradingStatus === 'pending_grade' ? (
-                          <span className="font-bold text-sm text-amber-800">⏳ 待批改（AI阅卷暂未执行，未判 0 分，请人工自评或重试）</span>
+                          <span className="font-bold text-sm text-orange-800">
+                            ⏳ 待批改（AI阅卷暂未执行，未判 0 分，请人工自评或重试）
+                          </span>
                         ) : currentRes.isCorrect ? (
                           <>
                             <CheckCircle2 className="h-5 w-5 text-emerald-600" />
@@ -1006,20 +1555,25 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
                           </>
                         )}
                       </div>
-                      {currentRes.earnedScore !== null && (
-                        <span className="rounded-lg bg-white px-3 py-1 text-sm font-bold text-slate-900 shadow-2xs">
-                          得分：{currentRes.earnedScore} / {currentRes.maxScore ?? getDefaultMaxScore(currentQ)}
-                        </span>
-                      )}
+                      <div className="flex items-center gap-2">
+                        {currentRes.attemptedAt && (
+                          <span className="text-[11px] text-slate-500">
+                            提交时间：{formatAttemptTime(currentRes.attemptedAt)}
+                          </span>
+                        )}
+                        {currentRes.earnedScore !== null && (
+                          <span className="rounded-lg bg-white px-3 py-1 text-sm font-bold text-slate-900 shadow-2xs">
+                            得分：{currentRes.earnedScore} / {currentRes.maxScore ?? getDefaultMaxScore(currentQ)}
+                          </span>
+                        )}
+                      </div>
                     </div>
 
                     {(() => {
                       const effectiveMax = currentRes.maxScore ?? getDefaultMaxScore(currentQ);
                       const draftScore = manualScores[currentQ.id] ?? Math.round(effectiveMax * 0.75 * 2) / 2;
-                      return (
-                        currentRes.gradingStatus === 'pending_grade' ||
-                        !['single_choice', 'multiple_choice', 'true_false'].includes(currentQ.type)
-                      ) ? (
+                      return currentRes.gradingStatus === 'pending_grade' ||
+                        !['single_choice', 'multiple_choice', 'true_false'].includes(currentQ.type) ? (
                         <div className="rounded-xl bg-white border border-amber-200 p-3.5 flex flex-wrap items-center gap-2 text-xs">
                           <span className="font-bold text-slate-700">
                             {currentRes.gradingStatus === 'pending_grade' ? '人工自评得分' : '手动修正自评'}（满分 {effectiveMax} 分）：
@@ -1231,11 +1785,11 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
                 </button>
               </div>
 
-              {/* Tab 1: 题目导航 */}
+              {/* Tab 1: 题目导航 (6-Color Answer Sheet + Scoped Stats) */}
               {rightTab === 'nav' && (
                 <div className="p-4 space-y-3">
                   <div className="flex items-center justify-between text-xs font-bold text-slate-700">
-                    <span>题库导航 ({filteredQuestions.length} 题)</span>
+                    <span>答题卡 ({filteredQuestions.length} 题)</span>
                     {filteredQuestions.length > 50 && (
                       <div className="flex items-center gap-1 font-normal">
                         <button
@@ -1258,25 +1812,60 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
                       </div>
                     )}
                   </div>
-                  <div className="grid grid-cols-5 gap-2 max-h-[52vh] overflow-y-auto pr-0.5">
+
+                  {/* 6-Color Legend */}
+                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10px] text-slate-500">
+                    <span className="inline-flex items-center gap-1">
+                      <span className="h-2.5 w-2.5 rounded-xs bg-emerald-500" /> 正确
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <span className="h-2.5 w-2.5 rounded-xs bg-rose-500" /> 错误
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <span className="h-2.5 w-2.5 rounded-xs bg-amber-300 border border-amber-500" /> 草稿
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <span className="h-2.5 w-2.5 rounded-xs bg-orange-400" /> 待批改
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <span className="h-2.5 w-2.5 rounded-xs bg-slate-200" /> 未做
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <span className="h-2.5 w-2.5 rounded-xs ring-2 ring-blue-600 bg-white" /> 当前
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-5 gap-2 max-h-[48vh] overflow-y-auto pr-0.5">
                     {filteredQuestions.slice(navPage * 50, navPage * 50 + 50).map((q, localIdx) => {
                       const idx = navPage * 50 + localIdx;
                       const res = results[q.id];
                       const active = idx === activeIdx;
                       let cls = 'bg-slate-100 text-slate-600 hover:bg-slate-200';
+                      let statusLabel = '未作答';
                       if (res) {
-                        cls = res.isCorrect
-                          ? 'bg-emerald-500 text-white'
-                          : 'bg-rose-500 text-white';
-                      } else if (answers[q.id] || photos[q.id]) {
-                        cls = 'bg-indigo-100 text-indigo-700';
+                        if (res.gradingStatus === 'pending_grade') {
+                          cls = 'bg-orange-400 text-white';
+                          statusLabel = 'AI待批改';
+                        } else if (res.isCorrect) {
+                          cls = 'bg-emerald-500 text-white';
+                          statusLabel = '回答正确';
+                        } else {
+                          cls = 'bg-rose-500 text-white';
+                          statusLabel = '回答错误';
+                        }
+                      } else if (answers[q.id]?.trim() || photos[q.id]) {
+                        cls = 'bg-amber-200 text-amber-900 border border-amber-400';
+                        statusLabel = '已填写未提交';
                       }
                       return (
                         <button
                           key={q.id}
-                          onClick={() => setActiveIdx(idx)}
+                          data-testid={`drill-nav-q-${idx + 1}`}
+                          data-status={statusLabel}
+                          title={`第 ${idx + 1} 题 · ${statusLabel}`}
+                          onClick={() => goToIndex(idx)}
                           className={`h-9 rounded-lg text-xs font-bold transition ${cls} ${
-                            active ? 'ring-2 ring-slate-900 ring-offset-1' : ''
+                            active ? 'ring-2 ring-blue-600 ring-offset-1' : ''
                           }`}
                         >
                           {idx + 1}
@@ -1284,14 +1873,39 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
                       );
                     })}
                   </div>
-                  <div className="pt-3 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-500">
-                    <span>已评：{Object.keys(results).length}</span>
-                    <span className="text-emerald-600 font-medium">
-                      对：{Object.values(results).filter((r) => r.isCorrect).length}
-                    </span>
-                    <span className="text-rose-600 font-medium">
-                      错：{Object.values(results).filter((r) => !r.isCorrect).length}
-                    </span>
+
+                  {/* Scoped Stats (matches current filteredQuestions 100%) */}
+                  <div
+                    data-testid="drill-scoped-stats"
+                    className="pt-3 border-t border-slate-100 space-y-1.5 text-[11px] text-slate-500"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span>
+                        已评：<strong className="text-slate-900">{scopedStats.graded}</strong>
+                      </span>
+                      <span className="text-emerald-600 font-semibold">
+                        对：<strong>{scopedStats.correct}</strong>
+                      </span>
+                      <span className="text-rose-600 font-semibold">
+                        错：<strong>{scopedStats.wrong}</strong>
+                      </span>
+                      {scopedStats.pending > 0 && (
+                        <span className="text-orange-600 font-semibold">
+                          待批：<strong>{scopedStats.pending}</strong>
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center justify-between text-[10px] text-slate-400">
+                      <span>
+                        当前筛选进度：{scopedStats.graded + scopedStats.pending} / {scopedStats.total} 题
+                      </span>
+                      <span>
+                        正确率：
+                        {scopedStats.graded > 0
+                          ? `${Math.round((scopedStats.correct / scopedStats.graded) * 100)}%`
+                          : '--'}
+                      </span>
+                    </div>
                   </div>
                 </div>
               )}
@@ -1389,6 +2003,174 @@ export const DrillView: React.FC<DrillViewProps> = ({ course, isAdmin = false, i
               )}
             </div>
           )}
+        </div>
+      )}
+
+      {/* Secondary Confirmation Modal for Starting a New Practice Round */}
+      {resetModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-rose-100 text-rose-600">
+                  <AlertTriangle className="h-5 w-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-extrabold text-slate-900">确认重新开始新一轮练习？</h3>
+                  <p className="text-[11px] text-slate-500">当前为第 {roundNo} 轮（本筛选已评 {scopedStats.graded} 题）</p>
+                </div>
+              </div>
+              <button onClick={() => setResetModalOpen(false)} className="rounded-lg p-1 text-slate-400 hover:bg-slate-100">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 text-xs text-slate-600 space-y-1.5 leading-relaxed">
+              <p>
+                • 当前第 {roundNo} 轮成绩将被<strong>自动归档保存</strong>，随时可在「历史练习记录」中查看。
+              </p>
+              <p>
+                • 不会删除任何历史答题记录、错题本或知识点掌握率，仅清空新一轮答题卡以便二刷巩固。
+              </p>
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setResetModalOpen(false)}
+                className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-50"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={resetting}
+                onClick={() => void handleConfirmResetRound()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-bold text-white hover:bg-rose-700 disabled:opacity-50"
+              >
+                {resetting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                确认开启第 {roundNo + 1} 轮
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Historical Practice Rounds & Attempts Modal */}
+      {historyModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4">
+          <div className="w-full max-w-2xl max-h-[85vh] rounded-2xl border border-slate-200 bg-white shadow-2xl flex flex-col overflow-hidden">
+            <div className="flex items-center justify-between border-b border-slate-100 px-5 py-3.5 bg-slate-50/80">
+              <div className="flex items-center gap-2">
+                <History className="h-4 w-4 text-indigo-600" />
+                <h3 className="text-sm font-extrabold text-slate-900">《{course.name}》专项刷题历史记录</h3>
+              </div>
+              <button onClick={() => setHistoryModalOpen(false)} className="rounded-lg p-1 text-slate-400 hover:bg-slate-200/70">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
+              {historyLoading ? (
+                <div className="py-10 text-center text-slate-400">
+                  <Loader2 className="h-5 w-5 animate-spin mx-auto mb-2" /> 正在加载历史记录...
+                </div>
+              ) : !historyData ? (
+                <div className="py-10 text-center text-slate-400">暂无历史记录</div>
+              ) : (
+                <>
+                  <div className="grid grid-cols-3 gap-2.5">
+                    <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                      <div className="text-[11px] text-slate-500">历史累计独立刷题</div>
+                      <div className="mt-1 text-lg font-extrabold text-slate-900">{historyData.totalHistoricalAnswered} 题</div>
+                    </div>
+                    <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-3">
+                      <div className="text-[11px] text-emerald-700">最近一次答对</div>
+                      <div className="mt-1 text-lg font-extrabold text-emerald-700">{historyData.totalHistoricalCorrect} 题</div>
+                    </div>
+                    <div className="rounded-xl border border-rose-200 bg-rose-50/60 p-3">
+                      <div className="text-[11px] text-rose-700">最近一次答错</div>
+                      <div className="mt-1 text-lg font-extrabold text-rose-700">{historyData.totalHistoricalWrong} 题</div>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2">
+                    <div className="font-bold text-slate-700">练习轮次（{historyData.rounds.length} 轮）</div>
+                    {historyData.rounds.map((r) => (
+                      <div
+                        key={r.id}
+                        className="flex items-center justify-between rounded-xl border border-slate-200 bg-white px-3.5 py-2.5"
+                      >
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <span className="font-bold text-slate-900">第 {r.roundNo} 轮</span>
+                            <span
+                              className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                                r.status === 'active' ? 'bg-indigo-100 text-indigo-700' : 'bg-slate-100 text-slate-500'
+                              }`}
+                            >
+                              {r.status === 'active' ? '进行中' : '已归档'}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-400 mt-0.5">更新于 {formatAttemptTime(r.updatedAt)}</div>
+                        </div>
+                        <div className="flex items-center gap-3 text-[11px]">
+                          <span>已评 {r.answeredCount}</span>
+                          <span className="text-emerald-600 font-bold">对 {r.correctCount}</span>
+                          <span className="text-rose-600 font-bold">错 {r.wrongCount}</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="space-y-2">
+                    <div className="font-bold text-slate-700">
+                      最近专项刷题明细（仅展示专项刷题，不含模考/复测；点击可跳回该题）
+                    </div>
+                    {historyData.recentAttempts.length === 0 ? (
+                      <div className="py-6 text-center text-slate-400">暂无专项刷题记录</div>
+                    ) : (
+                      <div className="divide-y divide-slate-100 rounded-xl border border-slate-200">
+                        {historyData.recentAttempts.slice(0, 60).map((att) => (
+                          <button
+                            key={att.examItemId}
+                            type="button"
+                            onClick={() => {
+                              setScopeFilter('all');
+                              setSearchKeyword('');
+                              setFilterType((att.questionType as QuestionType) || 'all');
+                              setCurrentQuestionId(att.questionId);
+                              setHistoryModalOpen(false);
+                            }}
+                            className="w-full flex items-center justify-between gap-3 px-3.5 py-2.5 text-left hover:bg-indigo-50/50 transition"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5">
+                                <span
+                                  className={`h-2 w-2 rounded-full shrink-0 ${
+                                    att.gradingStatus === 'pending_grade'
+                                      ? 'bg-orange-400'
+                                      : att.isCorrect
+                                        ? 'bg-emerald-500'
+                                        : 'bg-rose-500'
+                                  }`}
+                                />
+                                <span className="font-medium text-slate-800 truncate">{att.stemPreview}</span>
+                              </div>
+                              <div className="mt-0.5 text-[10px] text-slate-400">
+                                我的答案：{att.userAnswer.slice(0, 30) || '(空)'} · 标准答案：{att.standardAnswer.slice(0, 30)} ·{' '}
+                                {formatAttemptTime(att.attemptedAt)}
+                              </div>
+                            </div>
+                            <span className="shrink-0 font-bold text-slate-700">
+                              {att.earnedScore ?? '-'}/{att.maxScore}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
         </div>
       )}
     </div>

@@ -141,6 +141,7 @@ export interface StreamSSEHandlers {
   onDone?: (fullText: string) => void;
   onAborted?: (partialText: string) => void;
   onError?: (err: string, partialText?: string) => void;
+  onEvent?: (evt: { type: string; content?: string; error?: string; meta?: Record<string, unknown> }) => void;
   signal?: AbortSignal;
 }
 
@@ -188,8 +189,10 @@ export async function streamSSE(
         content?: string;
         error?: string;
         partialContent?: string;
+        meta?: Record<string, unknown>;
       };
       if (startEpoch !== authEpoch) return;
+      handlers.onEvent?.(evt);
       if (evt.type === 'delta' && evt.content) {
         accumulated += evt.content;
         handlers.onDelta(evt.content);

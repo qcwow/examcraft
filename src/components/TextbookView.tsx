@@ -14,6 +14,7 @@ import {
   Square,
 } from 'lucide-react';
 import { api, streamSSE } from '../lib/api';
+import { useRegisterAiPageContext } from '../features/ai-agent';
 import type { ChapterDetail, ChapterSummary, Course, KnowledgePoint, TutorMessage } from '../types';
 import { RichContent } from './RichContent';
 
@@ -52,6 +53,16 @@ export const TextbookView: React.FC<TextbookViewProps> = ({ course, isAdmin = fa
   const [addOpen, setAddOpen] = useState(false);
   const [newTitle, setNewTitle] = useState('');
   const [newContent, setNewContent] = useState('');
+
+  useRegisterAiPageContext({
+    pageId: 'textbook',
+    pageTitle: '课本全面精讲',
+    courseId: course.id,
+    courseName: course.name,
+    chapterId: detail?.id || selectedId || null,
+    chapterTitle: detail?.title || chapters.find((c) => c.id === selectedId)?.title || null,
+    currentAction: viewMode === 'guide' ? '阅读 AI 章节精讲' : viewMode === 'pdf' ? '阅读 PDF 原文' : '查看原始文本',
+  });
 
   const loadChapters = async (keepSelection = true) => {
     const list = await api.get<ChapterSummary[]>(`/api/chapters/course/${course.id}`);

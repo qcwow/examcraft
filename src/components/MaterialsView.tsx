@@ -324,7 +324,10 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({ course, isAdmin = 
                 <ClipboardPaste className="h-4 w-4" />
                 直接粘贴文本
               </button>
-              <label className="cursor-pointer inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700">
+              <label
+                data-ai-target="upload-material-btn"
+                className="cursor-pointer inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700"
+              >
                 {uploading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
                 上传文件 (可多选)
                 <input

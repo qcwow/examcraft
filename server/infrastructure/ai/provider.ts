@@ -5,4 +5,5 @@ export {
   type ChatMessage,
   type ChatCompletionOptions,
 } from '../../services/llm.ts';
-export { assertAIConfigured, isReasoningModel, normalizeChatEndpoint, supportsVisionModel } from './providers/deepseek.ts';
+export { assertAIConfigured, isReasoningModel, normalizeChatEndpoint, supportsVisionModel, deepseekProviderAdapter } from './providers/deepseek.ts';
+export { geminiProviderAdapter, normalizeGeminiUsage } from './providers/gemini.ts';

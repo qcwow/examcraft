@@ -3,6 +3,12 @@ import { getReqUserId, requireAdmin } from '../../shared/authContext.ts';
 import { requireAuthUser } from '../../services/permissions.ts';
 import { gradeDrillQuestion, manualGradeQuestion } from './grading.service.ts';
 import {
+  getDrillHistoryForUser,
+  getDrillSessionStateForUser,
+  resetDrillRoundForUser,
+  saveDrillSessionStateForUser,
+} from './drillProgress.service.ts';
+import {
   crossCheckQuestion,
   deleteQuestionForUser,
   generateQuestionDiagram,
@@ -34,6 +40,72 @@ router.get('/course/:courseId', (req, res, next) => {
       includeOutOfScope: includeOutOfScope === '1',
     });
     res.json(list);
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/course/:courseId/drill-state', (req, res, next) => {
+  try {
+    const user = requireAuthUser(req);
+    res.json(getDrillSessionStateForUser(user, req.params.courseId));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.put('/course/:courseId/drill-state', (req, res, next) => {
+  try {
+    const user = requireAuthUser(req);
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const result = saveDrillSessionStateForUser(user, req.params.courseId, {
+      sessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
+      roundNo: typeof body.roundNo === 'number' ? body.roundNo : undefined,
+      version: typeof body.version === 'number' ? body.version : undefined,
+      filters: body.filters as Record<string, unknown> | undefined,
+      questionIds: Array.isArray(body.questionIds) ? (body.questionIds as string[]) : undefined,
+      currentQuestionId:
+        body.currentQuestionId === null
+          ? null
+          : typeof body.currentQuestionId === 'string'
+            ? body.currentQuestionId
+            : undefined,
+      navPage: typeof body.navPage === 'number' ? body.navPage : undefined,
+      drafts:
+        body.drafts && typeof body.drafts === 'object'
+          ? (body.drafts as Record<string, Record<string, string>>)
+          : undefined,
+    });
+    if (result.conflict) {
+      res.status(result.statusCode).json(result.payload);
+      return;
+    }
+    res.json(result.payload);
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/course/:courseId/drill-state/reset', (req, res, next) => {
+  try {
+    const user = requireAuthUser(req);
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    res.json(
+      resetDrillRoundForUser(user, req.params.courseId, {
+        confirmReset: body.confirmReset,
+        keepFilters: body.keepFilters as Record<string, unknown> | undefined,
+        filterSummaryLabel: typeof body.filterSummaryLabel === 'string' ? body.filterSummaryLabel : undefined,
+      })
+    );
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/course/:courseId/drill-history', (req, res, next) => {
+  try {
+    const user = requireAuthUser(req);
+    res.json(getDrillHistoryForUser(user, req.params.courseId));
   } catch (err) {
     next(err);
   }

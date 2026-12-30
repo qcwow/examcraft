@@ -1013,6 +1013,324 @@ const MIGRATIONS: MigrationDef[] = [
       `);
     },
   },
+  {
+    version: '20261230_008_multi_provider_and_global_tutor',
+    description:
+      'Add multi-provider (DeepSeek + Gemini) secure config, per-provider user quotas & preferences, multi-currency pricing keys, and unified global AI teacher conversations & messages',
+    up: (db) => {
+      const now = new Date().toISOString();
+
+      // 1. Secure backend-only multi-provider config table
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS ai_providers (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          provider_type TEXT NOT NULL CHECK(provider_type IN ('openai_compatible', 'gemini')),
+          enabled INTEGER NOT NULL DEFAULT 0,
+          api_base_url TEXT NOT NULL DEFAULT '',
+          api_key TEXT NOT NULL DEFAULT '',
+          default_model TEXT NOT NULL DEFAULT '',
+          available_models_json TEXT NOT NULL DEFAULT '[]',
+          student_allowed_models_json TEXT NOT NULL DEFAULT '[]',
+          supports_vision INTEGER NOT NULL DEFAULT 0,
+          supports_tools INTEGER NOT NULL DEFAULT 1,
+          notes TEXT DEFAULT '',
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS ai_conversations (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          course_id TEXT DEFAULT NULL,
+          question_id TEXT DEFAULT NULL,
+          chapter_id TEXT DEFAULT NULL,
+          scope_type TEXT NOT NULL DEFAULT 'global',
+          provider_id TEXT NOT NULL DEFAULT 'deepseek',
+          model_name TEXT NOT NULL DEFAULT '',
+          teaching_mode TEXT NOT NULL DEFAULT 'auto',
+          title TEXT NOT NULL DEFAULT '新对话',
+          is_pinned INTEGER NOT NULL DEFAULT 0,
+          summary_memory TEXT DEFAULT '',
+          compressed_until_seq INTEGER NOT NULL DEFAULT 0,
+          message_count INTEGER NOT NULL DEFAULT 0,
+          context_snapshot_json TEXT DEFAULT '{}',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS ai_messages (
+          id TEXT PRIMARY KEY,
+          conversation_id TEXT NOT NULL,
+          user_id TEXT NOT NULL,
+          seq INTEGER NOT NULL DEFAULT 0,
+          role TEXT NOT NULL CHECK(role IN ('user', 'assistant', 'tool')),
+          content TEXT NOT NULL,
+          provider_id TEXT DEFAULT '',
+          model_name TEXT DEFAULT '',
+          quoted_text TEXT DEFAULT '',
+          context_snapshot_json TEXT DEFAULT '{}',
+          attachments_json TEXT DEFAULT '[]',
+          tool_calls_json TEXT DEFAULT '[]',
+          ui_actions_json TEXT DEFAULT '[]',
+          pending_confirmation_json TEXT DEFAULT NULL,
+          is_bookmarked INTEGER NOT NULL DEFAULT 0,
+          added_to_note INTEGER NOT NULL DEFAULT 0,
+          usage_log_id TEXT DEFAULT NULL,
+          prompt_tokens INTEGER DEFAULT NULL,
+          completion_tokens INTEGER DEFAULT NULL,
+          total_tokens INTEGER DEFAULT NULL,
+          cache_hit_tokens INTEGER DEFAULT NULL,
+          reasoning_tokens INTEGER DEFAULT NULL,
+          estimated_cost REAL DEFAULT NULL,
+          currency TEXT DEFAULT 'CNY',
+          usage_source TEXT DEFAULT 'unknown',
+          duration_ms INTEGER NOT NULL DEFAULT 0,
+          status TEXT NOT NULL DEFAULT 'completed',
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (conversation_id) REFERENCES ai_conversations(id) ON DELETE CASCADE,
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+      `);
+
+      // 2. Extend ai_usage_logs with conversation_id, raw_usage_json, modality_tokens_json
+      ensureColumn(db, 'ai_usage_logs', 'conversation_id', 'TEXT DEFAULT NULL');
+      ensureColumn(db, 'ai_usage_logs', 'raw_usage_json', "TEXT DEFAULT '{}'");
+      ensureColumn(db, 'ai_usage_logs', 'modality_tokens_json', "TEXT DEFAULT '{}'");
+
+      // 3. Extend ai_user_quotas with teacher preferences & per-provider permissions/limits
+      ensureColumn(db, 'ai_user_quotas', 'preferred_provider', "TEXT DEFAULT ''");
+      ensureColumn(db, 'ai_user_quotas', 'preferred_model', "TEXT DEFAULT ''");
+      ensureColumn(db, 'ai_user_quotas', 'allow_deepseek', 'INTEGER NOT NULL DEFAULT 1');
+      ensureColumn(db, 'ai_user_quotas', 'allow_gemini', 'INTEGER NOT NULL DEFAULT 1');
+      ensureColumn(db, 'ai_user_quotas', 'allowed_models_json', "TEXT NOT NULL DEFAULT '[]'");
+      ensureColumn(db, 'ai_user_quotas', 'deepseek_daily_token_limit', 'INTEGER DEFAULT NULL');
+      ensureColumn(db, 'ai_user_quotas', 'deepseek_monthly_token_limit', 'INTEGER DEFAULT NULL');
+      ensureColumn(db, 'ai_user_quotas', 'gemini_daily_token_limit', 'INTEGER DEFAULT NULL');
+      ensureColumn(db, 'ai_user_quotas', 'gemini_monthly_token_limit', 'INTEGER DEFAULT NULL');
+
+      // 4. Rebuild ai_model_pricing so UNIQUE is (provider, model_pattern) instead of model_pattern alone
+      const pricingSqlRow = db
+        .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ai_model_pricing'")
+        .get() as { sql?: string } | undefined;
+      if (pricingSqlRow?.sql && !pricingSqlRow.sql.includes('UNIQUE (provider, model_pattern)')) {
+        db.exec('PRAGMA foreign_keys = OFF;');
+        db.exec(`
+          BEGIN;
+          CREATE TABLE ai_model_pricing_v2 (
+            id TEXT PRIMARY KEY,
+            model_pattern TEXT NOT NULL,
+            provider TEXT NOT NULL DEFAULT 'deepseek',
+            currency TEXT NOT NULL DEFAULT 'CNY',
+            cache_hit_per_1m REAL NOT NULL DEFAULT 0.2,
+            cache_miss_per_1m REAL NOT NULL DEFAULT 2.0,
+            output_per_1m REAL NOT NULL DEFAULT 3.0,
+            is_high_cost INTEGER NOT NULL DEFAULT 0,
+            effective_from TEXT NOT NULL,
+            notes TEXT DEFAULT '',
+            updated_at TEXT NOT NULL,
+            UNIQUE (provider, model_pattern)
+          );
+          INSERT OR IGNORE INTO ai_model_pricing_v2
+            (id, model_pattern, provider, currency, cache_hit_per_1m, cache_miss_per_1m, output_per_1m, is_high_cost, effective_from, notes, updated_at)
+          SELECT id, model_pattern, COALESCE(NULLIF(provider, ''), 'deepseek'), currency, cache_hit_per_1m, cache_miss_per_1m, output_per_1m, is_high_cost, effective_from, notes, updated_at
+          FROM ai_model_pricing;
+          DROP TABLE ai_model_pricing;
+          ALTER TABLE ai_model_pricing_v2 RENAME TO ai_model_pricing;
+          COMMIT;
+        `);
+        db.exec('PRAGMA foreign_keys = ON;');
+      }
+
+      // 5. Migrate legacy settings (apiBaseUrl / apiKey / modelName) into ai_providers('deepseek') + seed Gemini
+      const hasSettingsTable = Boolean(
+        db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'settings'").get()
+      );
+      const readLegacy = (key: string, fallback = '') => {
+        if (!hasSettingsTable) return fallback;
+        const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as { value: string } | undefined;
+        return row?.value ?? fallback;
+      };
+      const legacyBase = readLegacy('apiBaseUrl', 'https://api.deepseek.com/v1').trim() || 'https://api.deepseek.com/v1';
+      const legacyKey = readLegacy('apiKey', '').trim();
+      const legacyModel = readLegacy('modelName', 'deepseek-chat').trim() || 'deepseek-chat';
+      const dsModels = Array.from(new Set([legacyModel, 'deepseek-chat', 'deepseek-reasoner']));
+
+      const insProvider = db.prepare(`
+        INSERT OR IGNORE INTO ai_providers
+          (id, name, provider_type, enabled, api_base_url, api_key, default_model, available_models_json, student_allowed_models_json, supports_vision, supports_tools, notes, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      insProvider.run(
+        'deepseek',
+        'DeepSeek 老师',
+        'openai_compatible',
+        1,
+        legacyBase,
+        legacyKey,
+        legacyModel,
+        JSON.stringify(dsModels),
+        JSON.stringify(dsModels),
+        0,
+        1,
+        '兼容 DeepSeek 官方及 OpenAI 协议接口，适合理工科推导、刷题解析与中文精讲',
+        now
+      );
+      insProvider.run(
+        'gemini',
+        'Gemini 老师',
+        'gemini',
+        0,
+        'https://generativelanguage.googleapis.com/v1beta',
+        '',
+        'gemini-2.5-flash',
+        JSON.stringify(['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.5-flash-lite']),
+        JSON.stringify(['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.5-flash-lite']),
+        1,
+        1,
+        'Google Gemini 官方接口，原生支持多模态看图识题、长上下文与工具调用（模型列表可动态拉取）',
+        now
+      );
+
+      // 6. Seed editable Gemini USD reference pricing (admin can modify anytime; historical snapshots never mutate)
+      const seedPrice = db.prepare(`
+        INSERT OR IGNORE INTO ai_model_pricing
+          (id, model_pattern, provider, currency, cache_hit_per_1m, cache_miss_per_1m, output_per_1m, is_high_cost, effective_from, notes, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      seedPrice.run(
+        'price-gemini-2.5-flash',
+        'gemini-2.5-flash',
+        'gemini',
+        'USD',
+        0.075,
+        0.3,
+        2.5,
+        0,
+        now,
+        'Gemini 2.5 Flash 参考单价（USD/1M，可在后台按实际计费修改）',
+        now
+      );
+      seedPrice.run(
+        'price-gemini-2.5-flash-lite',
+        'gemini-2.5-flash-lite',
+        'gemini',
+        'USD',
+        0.025,
+        0.1,
+        0.4,
+        0,
+        now,
+        'Gemini 2.5 Flash-Lite 参考单价（USD/1M，可在后台修改）',
+        now
+      );
+      seedPrice.run(
+        'price-gemini-2.5-pro',
+        'gemini-2.5-pro',
+        'gemini',
+        'USD',
+        0.3125,
+        1.25,
+        10.0,
+        1,
+        now,
+        'Gemini 2.5 Pro 参考单价（USD/1M，标记为高成本模型，可在后台修改）',
+        now
+      );
+
+      // 7. Indexes for global AI teacher & multi-provider usage analytics
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_ai_conv_user_updated ON ai_conversations(user_id, is_pinned DESC, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_ai_conv_user_question ON ai_conversations(user_id, question_id, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_ai_msg_conv_seq ON ai_messages(conversation_id, seq ASC);
+        CREATE INDEX IF NOT EXISTS idx_ai_usage_provider_date ON ai_usage_logs(provider, shanghai_date);
+        CREATE INDEX IF NOT EXISTS idx_ai_usage_conv ON ai_usage_logs(conversation_id);
+      `);
+    },
+  },
+  {
+    version: '20261230_009_drill_progress_persistence',
+    description: 'Create per-user per-course drill_sessions and drill_drafts tables for durable drill progress persistence and historical recovery',
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS drill_sessions (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          course_id TEXT NOT NULL,
+          round_no INTEGER NOT NULL DEFAULT 1,
+          status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'archived')),
+          filters_json TEXT NOT NULL DEFAULT '{}',
+          question_ids_json TEXT NOT NULL DEFAULT '[]',
+          current_question_id TEXT DEFAULT NULL,
+          nav_page INTEGER NOT NULL DEFAULT 0,
+          version INTEGER NOT NULL DEFAULT 1,
+          archived_summary_json TEXT DEFAULT '{}',
+          started_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS drill_drafts (
+          session_id TEXT NOT NULL,
+          user_id TEXT NOT NULL,
+          course_id TEXT NOT NULL,
+          question_id TEXT NOT NULL,
+          user_answer TEXT DEFAULT '',
+          user_image_data TEXT DEFAULT '',
+          user_diagram_code TEXT DEFAULT '',
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (session_id, question_id),
+          FOREIGN KEY (session_id) REFERENCES drill_sessions(id) ON DELETE CASCADE,
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+          FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_drill_sessions_user_course ON drill_sessions(user_id, course_id, status, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_drill_drafts_user_course ON drill_drafts(user_id, course_id);
+        CREATE INDEX IF NOT EXISTS idx_exams_user_course_mode ON exams(user_id, course_id, mode, submitted_at DESC);
+      `);
+    },
+  },
+  {
+    version: '20261230_010_provider_gateway_token',
+    description: 'Add optional gateway_token column on ai_providers for Cloudflare AI Gateway (cf-aig-authorization) authentication',
+    up: (db) => {
+      ensureColumn(db, 'ai_providers', 'gateway_token', "TEXT DEFAULT ''");
+    },
+  },
+  {
+    version: '20261230_011_gemini4_pricing_defaults',
+    description: 'Seed editable USD reference pricing for Gemini 4 (neon/carbon/hydrogen) and Gemini 3.5 models',
+    up: (db) => {
+      const now = new Date().toISOString();
+      const seedPrice = db.prepare(`
+        INSERT OR IGNORE INTO ai_model_pricing
+          (id, model_pattern, provider, currency, cache_hit_per_1m, cache_miss_per_1m, output_per_1m, is_high_cost, effective_from, notes, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      seedPrice.run('price-gemini-4-neon', 'gemini-4-neon', 'gemini', 'USD', 0.75, 3.0, 15.0, 1, now, 'Gemini 4 Neon 参考单价（USD/1M，可在后台按实际账单修改）', now);
+      seedPrice.run('price-gemini-4-carbon', 'gemini-4-carbon', 'gemini', 'USD', 1.0, 4.0, 20.0, 1, now, 'Gemini 4 Carbon 旗舰深度推理参考单价（USD/1M）', now);
+      seedPrice.run('price-gemini-4-hydrogen', 'gemini-4-hydrogen', 'gemini', 'USD', 0.375, 1.5, 7.5, 0, now, 'Gemini 4 Hydrogen 日常高频参考单价（USD/1M）', now);
+      seedPrice.run('price-gemini-3.5-flash', 'gemini-3.5-flash', 'gemini', 'USD', 0.075, 0.3, 2.5, 0, now, 'Gemini 3.5 Flash 参考单价（USD/1M）', now);
+      seedPrice.run('price-gemini-3.5-flash-lite', 'gemini-3.5-flash-lite', 'gemini', 'USD', 0.025, 0.1, 0.4, 0, now, 'Gemini 3.5 Flash-Lite 参考单价（USD/1M）', now);
+    },
+  },
+  {
+    version: '20261230_012_exam_grading_recovery',
+    description: 'Add durable exam grading job status, heartbeat, retry count, and error fields for crash/restart recovery',
+    up: (db) => {
+      ensureColumn(db, 'exams', 'grading_job_status', "TEXT NOT NULL DEFAULT 'idle'");
+      ensureColumn(db, 'exams', 'grading_started_at', 'TEXT DEFAULT NULL');
+      ensureColumn(db, 'exams', 'grading_heartbeat_at', 'TEXT DEFAULT NULL');
+      ensureColumn(db, 'exams', 'grading_retry_count', 'INTEGER NOT NULL DEFAULT 0');
+      ensureColumn(db, 'exams', 'grading_last_error', "TEXT DEFAULT ''");
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_exams_submitted_recovery
+        ON exams(status, grading_heartbeat_at);
+      `);
+    },
+  },
 ];
 
 export function runMigrations(db: DatabaseSync, dbPath: string, options?: { skipBackup?: boolean }): MigrationResult {

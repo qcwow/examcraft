@@ -1,4 +1,4 @@
-import type { AuthUser } from '../../../shared/contracts/index.ts';
+import type { AuthUser, ExamGradingJobStatus } from '../../../shared/contracts/index.ts';
 import {
   DEFAULT_BLUEPRINT,
   nowIso,
@@ -8,6 +8,7 @@ import {
   type BlueprintSection,
   type ExamBlueprint,
 } from '../../db.ts';
+import { runWithAiContext } from '../../infrastructure/ai/metering.ts';
 import { computeStemHash } from '../../services/bankHealth.ts';
 import { buildCourseContext } from '../../services/courseContext.ts';
 import {
@@ -24,6 +25,7 @@ import { buildScopePromptInstruction, isQuestionAllowedInExamSlot } from '../../
 import { getShanghaiDate } from '../../services/time.ts';
 import { gradeSingleAnswer, serializeQuestion, type SerializedQuestion } from '../question/index.ts';
 import {
+  claimExamGradingRecoveryTransaction,
   countPendingExamItems,
   findConfirmedCourseKpLinks,
   findCourseName,
@@ -32,6 +34,7 @@ import {
   findExamItemsForGrading,
   findExamItemsWithQuestions,
   findExamRowById,
+  findInterruptedSubmittedExams,
   findUserPracticedQuestionIds,
   findVisibleCourseQuestionsByType,
   findVisibleCourseQuestionsForPreflight,
@@ -40,6 +43,8 @@ import {
   listCourseExamRows,
   lockExamSubmittedTransaction,
   persistExamDraftTransaction,
+  recordExamGradingFailure,
+  touchExamGradingHeartbeat,
   updateExamFinalSummary,
   updateExamItemGradeRow,
   updateExamItemGradingError,
@@ -48,7 +53,12 @@ import {
 } from './exam.repository.ts';
 import { computeExamTimingState } from './exam.timing.ts';
 
+export const MAX_GRADING_RECOVERY_RETRIES = 3;
+export const GRADING_STALE_TIMEOUT_MS = 120_000;
+export const GRADING_ITEM_TIMEOUT_MS = 90_000;
+
 const inFlightExamSubmits = new Set<string>();
+let recoverySweepTimer: ReturnType<typeof setInterval> | null = null;
 
 export interface PreflightSectionCheck {
   type: string;
@@ -126,6 +136,20 @@ export function getExamDetailForUser(userId: string, examId: string) {
   const showAnswers = exam.status === 'graded' || exam.status === 'partially_graded';
   const timing = computeExamTimingState(exam);
 
+  const pendingItems = items.filter((i) => i.grading_status === 'pending_grade').length;
+  const gradedItems = items.filter(
+    (i) => i.grading_status === 'graded' || i.grading_status === 'manual_graded'
+  ).length;
+  const remainingItems = items.filter((i) => !i.grading_status || i.grading_status === 'not_graded').length;
+  const rawJobStatus = String(exam.grading_job_status || 'idle');
+  const jobStatus: ExamGradingJobStatus =
+    rawJobStatus === 'running' ||
+    rawJobStatus === 'recovering' ||
+    rawJobStatus === 'completed' ||
+    rawJobStatus === 'needs_manual_review'
+      ? rawJobStatus
+      : 'idle';
+
   return {
     id: exam.id,
     courseId: exam.course_id,
@@ -149,7 +173,19 @@ export function getExamDetailForUser(userId: string, examId: string) {
     isExpired: timing.isExpired,
     draftVersion: Number(exam.draft_version || 0),
     draftUpdatedAt: String(exam.draft_updated_at || ''),
-    pendingGradeCount: items.filter((i) => i.grading_status === 'pending_grade').length,
+    pendingGradeCount: pendingItems,
+    gradingProgress: {
+      totalItems: items.length,
+      gradedItems,
+      pendingItems,
+      remainingItems,
+      jobStatus,
+      retryCount: Number(exam.grading_retry_count || 0),
+      maxRetries: MAX_GRADING_RECOVERY_RETRIES,
+      lastError: String(exam.grading_last_error || ''),
+      startedAt: exam.grading_started_at ? String(exam.grading_started_at) : null,
+      heartbeatAt: exam.grading_heartbeat_at ? String(exam.grading_heartbeat_at) : null,
+    },
     items: items.map((row) => ({
       id: row.id,
       examId: row.exam_id,
@@ -664,53 +700,68 @@ export function saveExamDraftForUser(
   };
 }
 
-export async function submitExamForUser(
-  userId: string,
-  examId: string,
-  incomingItems?: Array<{ id: string; userAnswer?: string; flagged?: boolean; userImageData?: string; userDiagramCode?: string }>
-) {
-  let acquired = false;
+async function withItemTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return promise;
+  let timer: ReturnType<typeof setTimeout> | null = null;
   try {
-    const exam = assertExamOwned(examId, userId);
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          const err = new Error(`单题 AI 阅卷超时（>${Math.round(timeoutMs / 1000)}s），已转为待批改`);
+          err.name = 'TimeoutError';
+          reject(err);
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
-    if (exam.status === 'graded' || exam.status === 'partially_graded') {
-      const pendingCount = countPendingExamItems(examId);
-      return {
-        ok: true,
-        idempotent: true,
-        examId,
-        earnedScore: Number(exam.earned_score ?? 0),
-        totalScore: Number(exam.total_score || 100),
-        pendingCount,
-        status: String(exam.status),
-      };
-    }
+/**
+ * Idempotent grading pipeline for an already-locked `submitted` exam.
+ * - Skips any item already `graded`, `manual_graded`, or (during recovery) `pending_grade`.
+ * - Refreshes durable heartbeat in SQLite before and after every item so crashes/restarts are detectable.
+ * - Uses `runWithAiContext({ userId })` so background recovery bills & isolates strictly under the exam owner.
+ */
+async function runExamGradingPipeline(params: {
+  userId: string;
+  examId: string;
+  examRow: Record<string, unknown>;
+  submittedAt: string;
+  isRecovery?: boolean;
+  itemTimeoutMs?: number;
+}) {
+  const { userId, examId, examRow, submittedAt, isRecovery = false } = params;
+  const itemTimeoutMs = params.itemTimeoutMs ?? GRADING_ITEM_TIMEOUT_MS;
 
-    if (inFlightExamSubmits.has(examId)) {
-      throw new HttpError(409, '该试卷正在交卷阅卷中，请勿重复提交', 'SUBMIT_IN_PROGRESS');
-    }
-    inFlightExamSubmits.add(examId);
-    acquired = true;
-
-    const submittedAt = String(exam.submitted_at || nowIso());
-    lockExamSubmittedTransaction({
-      examId,
-      userId,
-      isInProgress: exam.status === 'in_progress',
-      submittedAt,
-      incomingItems,
-    });
-
-    const courseName = findCourseName(String(exam.course_id));
+  return runWithAiContext({ userId }, async () => {
+    const courseName = findCourseName(String(examRow.course_id));
     const rows = findExamItemsForGrading(examId);
     const summaryLines: string[] = [];
 
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i];
-      if (r.grading_status === 'manual_graded' || r.grading_status === 'graded') continue;
-
+      const existingStatus = String(r.grading_status || 'not_graded');
       const q: SerializedQuestion = serializeQuestion(r);
       const maxScore = Math.max(0.5, Number(r.max_score) || 5);
+
+      // NEVER re-grade or re-bill already graded or manually graded items!
+      if (existingStatus === 'manual_graded' || existingStatus === 'graded') {
+        summaryLines.push(
+          `第${i + 1}题 [${QUESTION_TYPE_LABELS[q.type] || q.type}] 得分 ${Number(r.earned_score ?? 0)}/${maxScore} | 知识点: ${q.knowledgePoints.join('、') || '综合'} | 结果: ${r.is_correct ? '通过' : '失分'}`
+        );
+        continue;
+      }
+      // During automatic crash recovery, do not silently re-bill items already escalated to pending_grade
+      if (isRecovery && existingStatus === 'pending_grade') {
+        summaryLines.push(`第${i + 1}题 [${QUESTION_TYPE_LABELS[q.type] || q.type}] 状态：待批改（暂不计分）`);
+        continue;
+      }
+
+      touchExamGradingHeartbeat(examId, userId, nowIso());
+
       const userAnswer = String(r.user_answer || '');
       const userImageData = String(r.user_image_data || '');
       const userDiagramCode = String(r.user_diagram_code || '');
@@ -723,15 +774,18 @@ export async function submitExamForUser(
 
       let graded;
       try {
-        graded = await gradeSingleAnswer({
-          question: q,
-          userAnswer,
-          maxScore,
-          courseName,
-          userImageData,
-          userDiagramCode,
-          subAnswers,
-        });
+        graded = await withItemTimeout(
+          gradeSingleAnswer({
+            question: q,
+            userAnswer,
+            maxScore,
+            courseName,
+            userImageData,
+            userDiagramCode,
+            subAnswers,
+          }),
+          itemTimeoutMs
+        );
       } catch (gradeErr) {
         graded = makePendingOutcome({
           maxScore,
@@ -756,11 +810,11 @@ export async function submitExamForUser(
 
         recordQuestionAttempt({
           userId,
-          courseId: String(exam.course_id),
+          courseId: String(examRow.course_id),
           questionId: q.id,
           examId,
           examItemId: String(r.item_id),
-          sourceMode: String(exam.mode || 'mock_exam'),
+          sourceMode: String(examRow.mode || 'mock_exam'),
           earnedScore: graded.earnedScore,
           maxScore,
           isCorrect: graded.isCorrect,
@@ -770,6 +824,8 @@ export async function submitExamForUser(
         });
       });
 
+      touchExamGradingHeartbeat(examId, userId, nowIso());
+
       summaryLines.push(
         graded.gradingStatus === 'pending_grade'
           ? `第${i + 1}题 [${QUESTION_TYPE_LABELS[q.type] || q.type}] 状态：待批改（暂不计分）`
@@ -778,21 +834,24 @@ export async function submitExamForUser(
     }
 
     const { earnedScore, pendingCount, status } = recomputeExamSummaryScore(examId);
-    const totalScore = Number(exam.total_score) || 100;
+    const totalScore = Number(examRow.total_score) || 100;
+    const existingSummary = String(examRow.ai_summary_markdown || '').trim();
 
     let aiSummary =
-      pendingCount > 0
+      existingSummary ||
+      (pendingCount > 0
         ? `当前已批改得分 **${earnedScore} / ${totalScore}**，另有 **${pendingCount} 道主观题处于「待批改」状态**（未按 0 分计算）。完成重新批改或人工自评后将自动汇总最终成绩。`
-        : `本次考试总分 **${earnedScore} / ${totalScore}**（得分率 **${Math.round((earnedScore / Math.max(1, totalScore)) * 100)}%**）。`;
+        : `本次考试总分 **${earnedScore} / ${totalScore}**（得分率 **${Math.round((earnedScore / Math.max(1, totalScore)) * 100)}%**）。`);
 
-    if (pendingCount === 0) {
+    if (pendingCount === 0 && !existingSummary) {
       try {
-        aiSummary = await chatCompletion(
-          [
-            { role: 'system', content: STEM_SYSTEM_PROMPT },
-            {
-              role: 'user',
-              content: `学生刚完成《${courseName}》模拟卷《${exam.title}》，得分 **${earnedScore} / ${totalScore}**。
+        aiSummary = await withItemTimeout(
+          chatCompletion(
+            [
+              { role: 'system', content: STEM_SYSTEM_PROMPT },
+              {
+                role: 'user',
+                content: `学生刚完成《${courseName}》模拟卷《${examRow.title}》，得分 **${earnedScore} / ${totalScore}**。
 各题得分情况如下：
 ${summaryLines.join('\n')}
 
@@ -800,21 +859,261 @@ ${summaryLines.join('\n')}
 1. 总体水平定位与各题型表现亮点/短板；
 2. 失分最集中的 Top 3 薄弱知识点；
 3. 接下来 48 小时最有性价比的复习行动建议。`,
-            },
-          ],
-          { maxTokens: 1200, temperature: 0.4, usageContext: { userId, feature: 'exam_grade', courseId: String(exam.course_id) } }
+              },
+            ],
+            { maxTokens: 1200, temperature: 0.4, usageContext: { userId, feature: 'exam_grade', courseId: String(examRow.course_id) } }
+          ),
+          itemTimeoutMs
         );
       } catch {
         // keep deterministic fallback
       }
     }
 
-    updateExamFinalSummary({ examId, earnedScore, status, aiSummaryMarkdown: aiSummary, submittedAt });
+    updateExamFinalSummary({
+      examId,
+      earnedScore,
+      status,
+      aiSummaryMarkdown: aiSummary,
+      submittedAt,
+      gradingJobStatus: pendingCount > 0 ? 'needs_manual_review' : 'completed',
+      gradingLastError: pendingCount > 0 ? `有 ${pendingCount} 道题暂未完成 AI 批改，支持重试或人工自评` : '',
+      heartbeatAt: nowIso(),
+    });
 
-    return { ok: true, idempotent: false, examId, earnedScore, totalScore, pendingCount, status };
+    return { earnedScore, totalScore, pendingCount, status };
+  });
+}
+
+export async function submitExamForUser(
+  userId: string,
+  examId: string,
+  incomingItems?: Array<{ id: string; userAnswer?: string; flagged?: boolean; userImageData?: string; userDiagramCode?: string }>,
+  options?: { draftVersion?: number }
+) {
+  let acquired = false;
+  try {
+    const exam = assertExamOwned(examId, userId);
+
+    if (exam.status === 'graded' || exam.status === 'partially_graded') {
+      const pendingCount = countPendingExamItems(examId);
+      return {
+        ok: true,
+        idempotent: true,
+        examId,
+        earnedScore: Number(exam.earned_score ?? 0),
+        totalScore: Number(exam.total_score || 100),
+        pendingCount,
+        status: String(exam.status),
+      };
+    }
+
+    if (inFlightExamSubmits.has(examId)) {
+      throw new HttpError(409, '该试卷正在交卷阅卷中，请勿重复提交', 'SUBMIT_IN_PROGRESS');
+    }
+
+    if (
+      options?.draftVersion !== undefined &&
+      (!Number.isInteger(options.draftVersion) || options.draftVersion < 0)
+    ) {
+      throw new HttpError(400, 'draftVersion 必须是非负整数', 'BAD_REQUEST');
+    }
+
+    inFlightExamSubmits.add(examId);
+    acquired = true;
+
+    const submittedAt = String(exam.submitted_at || nowIso());
+    const lockRes = lockExamSubmittedTransaction({
+      examId,
+      userId,
+      submittedAt,
+      expectedDraftVersion: options?.draftVersion,
+      incomingItems,
+    });
+
+    if (lockRes.outcome === 'not_found') {
+      throw new HttpError(404, '试卷不存在或无权访问', 'NOT_FOUND');
+    }
+
+    if (lockRes.outcome === 'already_finished') {
+      const pendingCount = countPendingExamItems(examId);
+      return {
+        ok: true,
+        idempotent: true,
+        examId,
+        earnedScore: Number(lockRes.row.earned_score ?? 0),
+        totalScore: Number(lockRes.row.total_score || 100),
+        pendingCount,
+        status: String(lockRes.row.status),
+      };
+    }
+
+    if (lockRes.outcome === 'version_required') {
+      const err = new HttpError(
+        409,
+        '提交完整答卷时必须携带有效的草稿版本号 (draftVersion)，请先重新同步最新草稿后再交卷',
+        'DRAFT_VERSION_REQUIRED'
+      ) as HttpError & { conflictPayload?: Record<string, unknown> };
+      err.conflictPayload = {
+        error: err.message,
+        code: 'DRAFT_VERSION_REQUIRED',
+        resyncRequired: true,
+        draftVersion: lockRes.currentVersion,
+        draftUpdatedAt: lockRes.currentUpdatedAt,
+      };
+      throw err;
+    }
+
+    if (lockRes.outcome === 'stale_draft') {
+      const err = new HttpError(
+        409,
+        '检测到另一设备已更新本试卷草稿，已阻止旧版本交卷覆盖最新作答，请先同步草稿后再交卷',
+        'STALE_DRAFT'
+      ) as HttpError & { conflictPayload?: Record<string, unknown> };
+      err.conflictPayload = {
+        error: err.message,
+        code: 'STALE_DRAFT',
+        draftVersion: lockRes.currentVersion,
+        draftUpdatedAt: lockRes.currentUpdatedAt,
+      };
+      throw err;
+    }
+
+    const activeRow = lockRes.row;
+    const summary = await runExamGradingPipeline({
+      userId,
+      examId,
+      examRow: activeRow,
+      submittedAt,
+      isRecovery: lockRes.outcome === 'already_submitted',
+    });
+
+    return { ok: true, idempotent: false, examId, ...summary };
+  } catch (err) {
+    if (acquired && !(err instanceof HttpError)) {
+      recordExamGradingFailure(examId, userId, (err as Error)?.message || '阅卷任务异常中断');
+    }
+    throw err;
   } finally {
     if (acquired) inFlightExamSubmits.delete(examId);
   }
+}
+
+export interface RecoverExamGradingSummary {
+  scanned: number;
+  recovered: number;
+  escalatedToManual: number;
+  failed: number;
+  examIds: string[];
+}
+
+/**
+ * Durable crash/restart recovery for exams left in `status = 'submitted'`.
+ * - Runs on server startup (picking up all `submitted` exams from before restart) and periodically for stale heartbeats.
+ * - Enforces `maxRetries`: exhausted jobs cleanly escalate remaining `not_graded` items to `pending_grade` (never 0 score).
+ * - Skips all already `graded` / `manual_graded` items so AI calls, usage logs, and mastery stats are NEVER duplicated.
+ */
+export async function recoverInterruptedExamGradingJobs(options?: {
+  forceOnStartup?: boolean;
+  staleTimeoutMs?: number;
+  maxRetries?: number;
+  itemTimeoutMs?: number;
+}): Promise<RecoverExamGradingSummary> {
+  const staleTimeoutMs = options?.staleTimeoutMs ?? GRADING_STALE_TIMEOUT_MS;
+  const maxRetries = options?.maxRetries ?? MAX_GRADING_RECOVERY_RETRIES;
+  const staleBeforeIso = new Date(Date.now() - staleTimeoutMs).toISOString();
+
+  const candidates = findInterruptedSubmittedExams({
+    forceOnStartup: options?.forceOnStartup,
+    staleBeforeIso,
+  });
+
+  const summary: RecoverExamGradingSummary = {
+    scanned: candidates.length,
+    recovered: 0,
+    escalatedToManual: 0,
+    failed: 0,
+    examIds: [],
+  };
+
+  for (const cand of candidates) {
+    if (inFlightExamSubmits.has(cand.id)) continue;
+
+    const claim = claimExamGradingRecoveryTransaction({
+      examId: cand.id,
+      userId: cand.user_id,
+      maxRetries,
+      now: nowIso(),
+    });
+
+    if (claim.action === 'skip') continue;
+
+    if (claim.action === 'escalate_manual') {
+      const { earnedScore, pendingCount, status } = recomputeExamSummaryScore(cand.id);
+      const examRow = findExamRowById(cand.id);
+      const totalScore = Number(examRow?.total_score || 100);
+      const msg =
+        pendingCount > 0
+          ? `阅卷任务在达到最大自动恢复次数（${maxRetries} 次）后仍未全部完成，当前已批改得分 **${earnedScore} / ${totalScore}**，剩余 **${pendingCount} 道题**已转为「待批改」状态（未计 0 分），可点击重试 AI 批改或人工自评。`
+          : `本次考试总分 **${earnedScore} / ${totalScore}**。`;
+      updateExamFinalSummary({
+        examId: cand.id,
+        earnedScore,
+        status,
+        aiSummaryMarkdown: String(examRow?.ai_summary_markdown || '').trim() || msg,
+        submittedAt: String(cand.submitted_at || nowIso()),
+        gradingJobStatus: 'needs_manual_review',
+        gradingLastError: `自动恢复已达上限（${maxRetries} 次），剩余 ${pendingCount} 题已转为待批改供人工处理`,
+        heartbeatAt: nowIso(),
+      });
+      summary.escalatedToManual += 1;
+      summary.examIds.push(cand.id);
+      continue;
+    }
+
+    inFlightExamSubmits.add(cand.id);
+    try {
+      const examRow = findExamRowById(cand.id);
+      if (!examRow) continue;
+      await runExamGradingPipeline({
+        userId: cand.user_id,
+        examId: cand.id,
+        examRow,
+        submittedAt: String(cand.submitted_at || nowIso()),
+        isRecovery: true,
+        itemTimeoutMs: options?.itemTimeoutMs,
+      });
+      summary.recovered += 1;
+      summary.examIds.push(cand.id);
+    } catch (err) {
+      summary.failed += 1;
+      recordExamGradingFailure(cand.id, cand.user_id, (err as Error)?.message || '恢复阅卷失败');
+    } finally {
+      inFlightExamSubmits.delete(cand.id);
+    }
+  }
+
+  return summary;
+}
+
+export function startExamGradingRecoveryScheduler(): void {
+  void recoverInterruptedExamGradingJobs({ forceOnStartup: true })
+    .then((res) => {
+      if (res.recovered > 0 || res.escalatedToManual > 0) {
+        console.log(
+          `[ExamRecovery] Startup sweep complete: recovered=${res.recovered}, escalated=${res.escalatedToManual}, failed=${res.failed}`
+        );
+      }
+    })
+    .catch((err) => {
+      console.error('[ExamRecovery] Startup sweep failed:', (err as Error).message);
+    });
+
+  if (recoverySweepTimer) return;
+  recoverySweepTimer = setInterval(() => {
+    void recoverInterruptedExamGradingJobs({ forceOnStartup: false }).catch(() => {});
+  }, 60_000);
+  recoverySweepTimer.unref?.();
 }
 
 export async function regradeExamPendingItemsForUser(userId: string, examId: string, itemId?: string) {

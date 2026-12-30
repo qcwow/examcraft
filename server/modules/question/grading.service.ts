@@ -18,6 +18,7 @@ import {
   serializeQuestion,
   updateDrillExamItemRow,
 } from './question.repository.ts';
+import { clearDrillDraftForQuestion } from './drillProgress.repository.ts';
 import type { GradeDrillInput, SerializedQuestion } from './question.types.ts';
 
 export function normalizeObjectiveAnswer(type: string, raw: string): string {
@@ -423,6 +424,10 @@ export async function gradeDrillQuestion(user: AuthUser, input: GradeDrillInput)
     });
   });
 
+  if (sourceMode === 'type_drill') {
+    clearDrillDraftForQuestion(userId, question.courseId, question.id);
+  }
+
   return {
     ...result,
     maxScore: safeMax,
@@ -431,6 +436,7 @@ export async function gradeDrillQuestion(user: AuthUser, input: GradeDrillInput)
     standardAnswer: question.answer,
     explanation: question.explanation,
     knowledgePoints: question.knowledgePoints,
+    attemptedAt,
   };
 }
 

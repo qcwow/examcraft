@@ -1,10 +1,13 @@
-import type { AuthUser } from '../../../../shared/contracts/index.ts';
+import type { AuthUser, ControlledUiAction } from '../../../../shared/contracts/index.ts';
 import { buildCourseContext } from '../../../services/courseContext.ts';
+import { getMyAiUsageSummaryForTool } from '../../../services/globalTutorStore.ts';
 import { listPersonalMasteryForCourse } from '../../../services/mastery.ts';
 import { buildScopePromptInstruction, listCourseScopeRules } from '../../../services/scopeEngine.ts';
 import { computeCoursePersonalStats, computeGlobalPersonalStats } from '../../../services/stats.ts';
+import { sanitizeControlledUiAction, searchSystemHelp } from '../../../services/systemHelpCatalog.ts';
+import { upsertBookmarkForUser } from '../../bookmarks/index.ts';
 import { createMockExamForUser } from '../../exam/index.ts';
-import { listMistakesForUser } from '../../mistakes/index.ts';
+import { listMistakesForUser, updateMistakeForUser } from '../../mistakes/index.ts';
 import { generateTargetedQuestions, listQuestionsForUser } from '../../question/index.ts';
 import { generateDailyPlanForUser } from '../../study-plan/index.ts';
 
@@ -21,12 +24,14 @@ export interface AgentToolDefinition {
   description: string;
   permission: AgentToolPermission;
   requiresConfirmation: boolean;
+  /** Whether this tool is allowed while a formal mock exam is in progress (only non-spoiler system/usage tools). */
+  allowedDuringFormalExam?: boolean;
   inputSchema: Record<string, unknown>;
   execute: (ctx: AgentToolContext, validatedArgs: Record<string, unknown>) => Promise<unknown> | unknown;
 }
 
 /**
- * Pure registry of controlled business tools for the future AI Agent.
+ * Pure registry of controlled business tools for the ExamCraft AI Agent.
  * Guarantees:
  * 1. ZERO direct database imports or raw SQL — every tool delegates strictly to public domain services.
  * 2. Every personal read/write receives `ctx.user` and operates strictly inside that user's boundary.
@@ -143,6 +148,130 @@ export const AGENT_TOOLS: readonly AgentToolDefinition[] = [
         global: computeGlobalPersonalStats(ctx.user.id),
         course: courseId ? computeCoursePersonalStats(ctx.user.id, courseId) : null,
       };
+    },
+  },
+  {
+    name: 'get_my_ai_usage',
+    description: '查询当前登录用户自己的今日/本月 DeepSeek 与 Gemini Token 消耗、分币种费用与剩余额度',
+    permission: 'read_personal',
+    requiresConfirmation: false,
+    allowedDuringFormalExam: true,
+    inputSchema: {
+      type: 'object',
+      properties: {},
+    },
+    execute: (ctx) => {
+      return getMyAiUsageSummaryForTool(ctx.user.id);
+    },
+  },
+  {
+    name: 'get_system_help',
+    description: '查询 ExamCraft 系统真实页面说明、导航位置、按钮含义、权限限制及常见问题（严禁编造功能）',
+    permission: 'read_public',
+    requiresConfirmation: false,
+    allowedDuringFormalExam: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string' },
+        pageId: { type: 'string' },
+      },
+    },
+    execute: (ctx, args) => {
+      return searchSystemHelp(
+        typeof args.query === 'string' ? args.query : undefined,
+        typeof args.pageId === 'string' ? args.pageId : undefined,
+        ctx.user.role
+      );
+    },
+  },
+  {
+    name: 'navigate_ui',
+    description: '生成受控的系统页面跳转或页面按钮高亮引导按钮（如打开错题本、前往上传资料并高亮按钮）',
+    permission: 'read_public',
+    requiresConfirmation: false,
+    allowedDuringFormalExam: true,
+    inputSchema: {
+      type: 'object',
+      required: ['type', 'label'],
+      properties: {
+        type: { type: 'string', enum: ['navigate', 'highlight', 'open_modal'] },
+        label: { type: 'string' },
+        tab: { type: 'string' },
+        courseId: { type: 'string' },
+        chapterId: { type: 'string' },
+        kpId: { type: 'string' },
+        targetElementId: { type: 'string' },
+        hint: { type: 'string' },
+      },
+    },
+    execute: (ctx, args) => {
+      const action = sanitizeControlledUiAction(
+        {
+          type: args.type as ControlledUiAction['type'],
+          label: String(args.label),
+          tab: typeof args.tab === 'string' ? args.tab : undefined,
+          courseId: typeof args.courseId === 'string' ? args.courseId : undefined,
+          chapterId: typeof args.chapterId === 'string' ? args.chapterId : undefined,
+          kpId: typeof args.kpId === 'string' ? args.kpId : undefined,
+          targetElementId: typeof args.targetElementId === 'string' ? args.targetElementId : undefined,
+          hint: typeof args.hint === 'string' ? args.hint : undefined,
+        },
+        ctx.user.role
+      );
+      if (!action) {
+        return { accepted: false, reason: '该页面或操作标识不在受控白名单内，或当前账号无权限打开' };
+      }
+      return { accepted: true, uiAction: action };
+    },
+  },
+  {
+    name: 'save_personal_note',
+    description: '为当前用户保存或追加个人学习笔记/收藏（关联题目、章节或知识点）',
+    permission: 'write_personal',
+    requiresConfirmation: true,
+    inputSchema: {
+      type: 'object',
+      required: ['courseId', 'targetType', 'targetId'],
+      properties: {
+        courseId: { type: 'string' },
+        targetType: { type: 'string', enum: ['chapter', 'question', 'kp'] },
+        targetId: { type: 'string' },
+        isBookmarked: { type: 'boolean' },
+        noteMarkdown: { type: 'string' },
+      },
+    },
+    execute: (ctx, args) => {
+      return upsertBookmarkForUser(ctx.user.id, {
+        courseId: String(args.courseId),
+        targetType: args.targetType as 'chapter' | 'question' | 'kp',
+        targetId: String(args.targetId),
+        isBookmarked: typeof args.isBookmarked === 'boolean' ? args.isBookmarked : undefined,
+        noteMarkdown: typeof args.noteMarkdown === 'string' ? args.noteMarkdown : undefined,
+      });
+    },
+  },
+  {
+    name: 'schedule_mistake_retest',
+    description: '更新当前用户某道错题的错因分类、错因笔记或下次复测时间',
+    permission: 'write_personal',
+    requiresConfirmation: true,
+    inputSchema: {
+      type: 'object',
+      required: ['mistakeId'],
+      properties: {
+        mistakeId: { type: 'string' },
+        errorCategory: { type: 'string' },
+        errorReason: { type: 'string' },
+        nextRetestAt: { type: 'string' },
+      },
+    },
+    execute: (ctx, args) => {
+      return updateMistakeForUser(ctx.user.id, String(args.mistakeId), {
+        errorCategory: typeof args.errorCategory === 'string' ? args.errorCategory : undefined,
+        errorReason: typeof args.errorReason === 'string' ? args.errorReason : undefined,
+        nextRetestAt: typeof args.nextRetestAt === 'string' ? args.nextRetestAt : undefined,
+      });
     },
   },
   {

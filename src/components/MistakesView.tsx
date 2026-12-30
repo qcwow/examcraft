@@ -14,6 +14,7 @@ import {
 import { drillApi } from '../features/drill';
 import { examApi } from '../features/exam';
 import { mistakesApi } from '../features/mistakes';
+import { useRegisterAiPageContext } from '../features/ai-agent';
 import {
   ERROR_CATEGORY_LABELS,
   QUESTION_TYPE_META,
@@ -58,6 +59,16 @@ export const MistakesView: React.FC<MistakesViewProps> = ({
   const [aiQuestion, setAiQuestion] = useState<{ id: string; label: string; userAnswer: string; feedback: string } | null>(null);
   const [pendingSelection, setPendingSelection] = useState<SelectionAskRequest | null>(null);
   const listContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useRegisterAiPageContext({
+    pageId: 'mistakes',
+    pageTitle: '错题与间隔复测',
+    courseId: course.id,
+    courseName: course.name,
+    questionId: aiQuestion?.id || records[0]?.questionId || null,
+    answerRevealed: true,
+    currentAction: `查看错题本（当前筛选 ${records.length} 道错题）`,
+  });
 
   const loadMistakes = () => {
     mistakesApi

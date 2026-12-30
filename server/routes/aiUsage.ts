@@ -12,6 +12,21 @@ import {
 
 const router = Router();
 
+const PROVIDER_LABELS: Record<string, string> = {
+  deepseek: 'DeepSeek',
+  gemini: 'Google Gemini',
+  openai: 'OpenAI',
+  anthropic: 'Anthropic',
+  custom: '自定义兼容接口',
+};
+
+function normalizeProviderKey(raw: unknown): string {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s || s === 'deepseek') return 'deepseek';
+  if (s === 'gemini' || s.includes('google')) return 'gemini';
+  return s;
+}
+
 function buildDateFilter(params: {
   range?: string;
   startDate?: string;
@@ -56,23 +71,117 @@ function buildDateFilter(params: {
       effectiveEnd: params.endDate?.slice(0, 10) || null,
     };
   }
-  // 'all'
   return { whereSql: '1=1', bind: [], effectiveStart: null, effectiveEnd: null };
 }
 
+function queryCostByCurrency(whereSql: string, binds: string[]): Record<string, number> {
+  const rows = db
+    .prepare(`
+      SELECT UPPER(COALESCE(NULLIF(l.currency, ''), 'CNY')) AS cur,
+             COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' AND l.estimated_cost IS NOT NULL THEN l.estimated_cost ELSE 0 END), 0) AS total_cost
+      FROM ai_usage_logs l
+      WHERE ${whereSql}
+      GROUP BY UPPER(COALESCE(NULLIF(l.currency, ''), 'CNY'))
+    `)
+    .all(...binds) as Array<{ cur: string; total_cost: number }>;
+
+  const map: Record<string, number> = {};
+  for (const r of rows) {
+    const v = Number(r.total_cost || 0);
+    if (v > 0 || rows.length === 1) {
+      map[String(r.cur || 'CNY')] = v;
+    }
+  }
+  return map;
+}
+
+function queryProviderBreakdown(whereSql: string, binds: string[]) {
+  const rows = db
+    .prepare(`
+      SELECT LOWER(COALESCE(NULLIF(l.provider, ''), 'deepseek')) AS prov,
+             UPPER(COALESCE(NULLIF(l.currency, ''), 'CNY')) AS cur,
+             COUNT(*) AS calls,
+             SUM(CASE WHEN l.status != 'success' THEN 1 ELSE 0 END) AS failed_calls,
+             SUM(CASE WHEN l.usage_source = 'unknown' THEN 1 ELSE 0 END) AS unknown_calls,
+             COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' THEN l.prompt_tokens ELSE 0 END), 0) AS prompt_tokens,
+             COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' THEN l.completion_tokens ELSE 0 END), 0) AS completion_tokens,
+             COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' THEN l.total_tokens ELSE 0 END), 0) AS total_tokens,
+             COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' THEN COALESCE(l.cache_hit_tokens, 0) ELSE 0 END), 0) AS cache_hit_tokens,
+             COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' THEN COALESCE(l.reasoning_tokens, 0) ELSE 0 END), 0) AS reasoning_tokens,
+             COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' AND l.estimated_cost IS NOT NULL THEN l.estimated_cost ELSE 0 END), 0) AS estimated_cost
+      FROM ai_usage_logs l
+      WHERE ${whereSql}
+      GROUP BY LOWER(COALESCE(NULLIF(l.provider, ''), 'deepseek')), UPPER(COALESCE(NULLIF(l.currency, ''), 'CNY'))
+    `)
+    .all(...binds) as Array<Record<string, unknown>>;
+
+  const grouped = new Map<
+    string,
+    {
+      provider: string;
+      label: string;
+      calls: number;
+      failedCalls: number;
+      unknownCalls: number;
+      promptTokens: number;
+      completionTokens: number;
+      totalTokens: number;
+      cacheHitTokens: number;
+      reasoningTokens: number;
+      costByCurrency: Record<string, number>;
+    }
+  >();
+
+  for (const r of rows) {
+    const prov = normalizeProviderKey(r.prov);
+    const cur = String(r.cur || (prov === 'gemini' ? 'USD' : 'CNY'));
+    const entry = grouped.get(prov) || {
+      provider: prov,
+      label: PROVIDER_LABELS[prov] || prov,
+      calls: 0,
+      failedCalls: 0,
+      unknownCalls: 0,
+      promptTokens: 0,
+      completionTokens: 0,
+      totalTokens: 0,
+      cacheHitTokens: 0,
+      reasoningTokens: 0,
+      costByCurrency: {},
+    };
+    entry.calls += Number(r.calls || 0);
+    entry.failedCalls += Number(r.failed_calls || 0);
+    entry.unknownCalls += Number(r.unknown_calls || 0);
+    entry.promptTokens += Number(r.prompt_tokens || 0);
+    entry.completionTokens += Number(r.completion_tokens || 0);
+    entry.totalTokens += Number(r.total_tokens || 0);
+    entry.cacheHitTokens += Number(r.cache_hit_tokens || 0);
+    entry.reasoningTokens += Number(r.reasoning_tokens || 0);
+    const cost = Number(r.estimated_cost || 0);
+    if (cost > 0 || !(cur in entry.costByCurrency)) {
+      entry.costByCurrency[cur] = (entry.costByCurrency[cur] || 0) + cost;
+    }
+    grouped.set(prov, entry);
+  }
+
+  return Array.from(grouped.values()).sort((a, b) => b.totalTokens - a.totalTokens);
+}
+
 function serializeLogRow(r: Record<string, unknown>) {
+  const prov = normalizeProviderKey(r.provider);
   return {
     id: String(r.id),
     userId: r.user_id ? String(r.user_id) : null,
     username: r.username ? String(r.username) : r.user_id ? String(r.user_id) : 'system',
     displayName: r.display_name ? String(r.display_name) : r.user_id ? String(r.user_id) : '系统任务',
-    provider: String(r.provider || ''),
+    provider: prov,
+    providerLabel: PROVIDER_LABELS[prov] || prov,
     model: String(r.model || ''),
     feature: String(r.feature || 'other'),
     featureLabel: AI_FEATURE_LABELS[String(r.feature || 'other')] || String(r.feature || 'other'),
     courseId: r.course_id ? String(r.course_id) : null,
     courseName: r.course_name ? String(r.course_name) : null,
     questionId: r.question_id ? String(r.question_id) : null,
+    conversationId: r.conversation_id ? String(r.conversation_id) : null,
     requestId: String(r.request_id || ''),
     providerRequestId: String(r.provider_request_id || ''),
     jobId: r.job_id ? String(r.job_id) : null,
@@ -84,8 +193,9 @@ function serializeLogRow(r: Record<string, unknown>) {
     cacheHitTokens: r.cache_hit_tokens === null ? null : Number(r.cache_hit_tokens),
     cacheMissTokens: r.cache_miss_tokens === null ? null : Number(r.cache_miss_tokens),
     reasoningTokens: r.reasoning_tokens === null ? null : Number(r.reasoning_tokens),
+    modalityTokens: safeJsonParse<Record<string, number>>(String(r.modality_tokens_json || '{}'), {}),
     estimatedCost: r.estimated_cost === null ? null : Number(r.estimated_cost),
-    currency: String(r.currency || 'CNY'),
+    currency: String(r.currency || (prov === 'gemini' ? 'USD' : 'CNY')),
     pricingSnapshot: safeJsonParse<Record<string, unknown>>(String(r.pricing_snapshot || '{}'), {}),
     usageSource: String(r.usage_source || 'unknown'),
     status: String(r.status || 'success'),
@@ -116,12 +226,19 @@ router.get('/me', (req, res) => {
        COALESCE(SUM(CASE WHEN usage_source = 'provider_usage' THEN total_tokens ELSE 0 END), 0) AS total_tokens,
        COALESCE(SUM(CASE WHEN usage_source = 'provider_usage' THEN COALESCE(cache_hit_tokens, 0) ELSE 0 END), 0) AS cache_hit_tokens,
        COALESCE(SUM(CASE WHEN usage_source = 'provider_usage' THEN COALESCE(estimated_cost, 0) ELSE 0 END), 0) AS estimated_cost
-     FROM ai_usage_logs
-     WHERE user_id = ? ${extraWhere}`;
+     FROM ai_usage_logs l
+     WHERE l.user_id = ? ${extraWhere}`;
 
-  const todayAgg = db.prepare(aggSql('AND shanghai_date = ?')).get(userId, today) as Record<string, number>;
-  const monthAgg = db.prepare(aggSql('AND shanghai_month = ?')).get(userId, thisMonth) as Record<string, number>;
+  const todayAgg = db.prepare(aggSql('AND l.shanghai_date = ?')).get(userId, today) as Record<string, number>;
+  const monthAgg = db.prepare(aggSql('AND l.shanghai_month = ?')).get(userId, thisMonth) as Record<string, number>;
   const allAgg = db.prepare(aggSql('')).get(userId) as Record<string, number>;
+
+  const todayCostByCurrency = queryCostByCurrency('l.user_id = ? AND l.shanghai_date = ?', [userId, today]);
+  const monthCostByCurrency = queryCostByCurrency('l.user_id = ? AND l.shanghai_month = ?', [userId, thisMonth]);
+  const allCostByCurrency = queryCostByCurrency('l.user_id = ?', [userId]);
+
+  const todayByProvider = queryProviderBreakdown('l.user_id = ? AND l.shanghai_date = ?', [userId, today]);
+  const monthByProvider = queryProviderBreakdown('l.user_id = ? AND l.shanghai_month = ?', [userId, thisMonth]);
 
   const quotaStatus = getUserQuotaStatus(userId);
 
@@ -154,6 +271,8 @@ router.get('/me', (req, res) => {
                COALESCE(SUM(CASE WHEN usage_source = 'provider_usage' THEN prompt_tokens ELSE 0 END), 0) AS prompt_tokens,
                COALESCE(SUM(CASE WHEN usage_source = 'provider_usage' THEN completion_tokens ELSE 0 END), 0) AS completion_tokens,
                COALESCE(SUM(CASE WHEN usage_source = 'provider_usage' THEN total_tokens ELSE 0 END), 0) AS total_tokens,
+               COALESCE(SUM(CASE WHEN usage_source = 'provider_usage' AND LOWER(provider) = 'deepseek' THEN total_tokens ELSE 0 END), 0) AS deepseek_tokens,
+               COALESCE(SUM(CASE WHEN usage_source = 'provider_usage' AND LOWER(provider) = 'gemini' THEN total_tokens ELSE 0 END), 0) AS gemini_tokens,
                COALESCE(SUM(CASE WHEN usage_source = 'provider_usage' THEN COALESCE(estimated_cost, 0) ELSE 0 END), 0) AS estimated_cost
         FROM ai_usage_logs
         WHERE user_id = ? AND shanghai_date >= ?
@@ -167,6 +286,8 @@ router.get('/me', (req, res) => {
     promptTokens: Number(r.prompt_tokens || 0),
     completionTokens: Number(r.completion_tokens || 0),
     totalTokens: Number(r.total_tokens || 0),
+    deepseekTokens: Number(r.deepseek_tokens || 0),
+    geminiTokens: Number(r.gemini_tokens || 0),
     estimatedCost: Number(r.estimated_cost || 0),
   }));
 
@@ -198,6 +319,8 @@ router.get('/me', (req, res) => {
       totalTokens: Number(todayAgg?.total_tokens || 0),
       cacheHitTokens: Number(todayAgg?.cache_hit_tokens || 0),
       estimatedCost: Number(todayAgg?.estimated_cost || 0),
+      costByCurrency: todayCostByCurrency,
+      byProvider: todayByProvider,
     },
     month: {
       calls: Number(monthAgg?.calls || 0),
@@ -207,12 +330,15 @@ router.get('/me', (req, res) => {
       totalTokens: Number(monthAgg?.total_tokens || 0),
       cacheHitTokens: Number(monthAgg?.cache_hit_tokens || 0),
       estimatedCost: Number(monthAgg?.estimated_cost || 0),
+      costByCurrency: monthCostByCurrency,
+      byProvider: monthByProvider,
     },
     allTime: {
       calls: Number(allAgg?.calls || 0),
       unknownCalls: Number(allAgg?.unknown_calls || 0),
       totalTokens: Number(allAgg?.total_tokens || 0),
       estimatedCost: Number(allAgg?.estimated_cost || 0),
+      costByCurrency: allCostByCurrency,
     },
     quotaStatus,
     byFeature,
@@ -232,6 +358,7 @@ router.get('/admin/overview', requireAdmin, (req, res) => {
     endDate,
     userId,
     courseId,
+    provider,
     model,
     feature,
     sortBy = 'totalTokens',
@@ -239,18 +366,21 @@ router.get('/admin/overview', requireAdmin, (req, res) => {
 
   const { date: today, month: thisMonth } = getShanghaiDateParts();
 
-  // Global KPI header (unfiltered by range so admin always sees Today / Month / Cumulative)
   const kpiSql = (where: string) =>
     `SELECT
        COUNT(*) AS calls,
        SUM(CASE WHEN usage_source = 'unknown' THEN 1 ELSE 0 END) AS unknown_calls,
        COALESCE(SUM(CASE WHEN usage_source = 'provider_usage' THEN total_tokens ELSE 0 END), 0) AS total_tokens,
        COALESCE(SUM(CASE WHEN usage_source = 'provider_usage' THEN COALESCE(estimated_cost, 0) ELSE 0 END), 0) AS estimated_cost
-     FROM ai_usage_logs WHERE ${where}`;
+     FROM ai_usage_logs l WHERE ${where}`;
 
-  const kpiToday = db.prepare(kpiSql('shanghai_date = ?')).get(today) as Record<string, number>;
-  const kpiMonth = db.prepare(kpiSql('shanghai_month = ?')).get(thisMonth) as Record<string, number>;
+  const kpiToday = db.prepare(kpiSql('l.shanghai_date = ?')).get(today) as Record<string, number>;
+  const kpiMonth = db.prepare(kpiSql('l.shanghai_month = ?')).get(thisMonth) as Record<string, number>;
   const kpiAll = db.prepare(kpiSql('1=1')).get() as Record<string, number>;
+
+  const kpiTodayCostByCurrency = queryCostByCurrency('l.shanghai_date = ?', [today]);
+  const kpiMonthCostByCurrency = queryCostByCurrency('l.shanghai_month = ?', [thisMonth]);
+  const kpiAllCostByCurrency = queryCostByCurrency('1=1', []);
 
   // Filtered query clauses
   const df = buildDateFilter({ range, startDate, endDate });
@@ -259,7 +389,7 @@ router.get('/admin/overview', requireAdmin, (req, res) => {
 
   if (userId && userId !== 'all') {
     if (userId === 'system') {
-      conds.push('(l.user_id IS NULL OR l.user_id = \'system\')');
+      conds.push("(l.user_id IS NULL OR l.user_id = 'system')");
     } else {
       conds.push('l.user_id = ?');
       binds.push(userId);
@@ -268,6 +398,10 @@ router.get('/admin/overview', requireAdmin, (req, res) => {
   if (courseId && courseId !== 'all') {
     conds.push('l.course_id = ?');
     binds.push(courseId);
+  }
+  if (provider && provider !== 'all') {
+    conds.push('LOWER(l.provider) = ?');
+    binds.push(provider.toLowerCase());
   }
   if (model && model !== 'all') {
     conds.push('l.model = ?');
@@ -302,13 +436,16 @@ router.get('/admin/overview', requireAdmin, (req, res) => {
     `)
     .get(...binds) as Record<string, number>;
 
+  const filteredCostByCurrency = queryCostByCurrency(whereClause, binds);
+  const byProvider = queryProviderBreakdown(whereClause, binds);
+
   const totalPrompt = Number(summary?.prompt_tokens || 0);
   const totalCacheHit = Number(summary?.cache_hit_tokens || 0);
   const totalTokensSum = Number(summary?.total_tokens || 0);
   const totalCostSum = Number(summary?.estimated_cost || 0);
   const cacheHitRate = totalPrompt > 0 ? Math.round((totalCacheHit / totalPrompt) * 1000) / 10 : 0;
 
-  // Per-user breakdown
+  // Per-user breakdown including DeepSeek vs Gemini split
   const userRows = db
     .prepare(`
       SELECT
@@ -322,8 +459,12 @@ router.get('/admin/overview', requireAdmin, (req, res) => {
         COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' THEN l.prompt_tokens ELSE 0 END), 0) AS prompt_tokens,
         COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' THEN l.completion_tokens ELSE 0 END), 0) AS completion_tokens,
         COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' THEN l.total_tokens ELSE 0 END), 0) AS total_tokens,
+        COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' AND LOWER(l.provider) = 'deepseek' THEN l.total_tokens ELSE 0 END), 0) AS deepseek_tokens,
+        COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' AND LOWER(l.provider) = 'gemini' THEN l.total_tokens ELSE 0 END), 0) AS gemini_tokens,
         COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' THEN COALESCE(l.cache_hit_tokens, 0) ELSE 0 END), 0) AS cache_hit_tokens,
         COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' THEN COALESCE(l.estimated_cost, 0) ELSE 0 END), 0) AS estimated_cost,
+        COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' AND LOWER(l.provider) = 'deepseek' THEN COALESCE(l.estimated_cost, 0) ELSE 0 END), 0) AS deepseek_cost,
+        COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' AND LOWER(l.provider) = 'gemini' THEN COALESCE(l.estimated_cost, 0) ELSE 0 END), 0) AS gemini_cost,
         MAX(l.created_at) AS last_used_at
       FROM ai_usage_logs l
       LEFT JOIN users u ON l.user_id = u.id
@@ -332,11 +473,37 @@ router.get('/admin/overview', requireAdmin, (req, res) => {
     `)
     .all(...binds) as Array<Record<string, unknown>>;
 
+  // Fetch per-user per-currency breakdown in one query
+  const userCurrencyRows = db
+    .prepare(`
+      SELECT COALESCE(l.user_id, 'system') AS uid_key,
+             LOWER(COALESCE(NULLIF(l.provider, ''), 'deepseek')) AS prov,
+             UPPER(COALESCE(NULLIF(l.currency, ''), 'CNY')) AS cur,
+             COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' AND l.estimated_cost IS NOT NULL THEN l.estimated_cost ELSE 0 END), 0) AS cost
+      FROM ai_usage_logs l
+      WHERE ${whereClause}
+      GROUP BY COALESCE(l.user_id, 'system'), LOWER(COALESCE(NULLIF(l.provider, ''), 'deepseek')), UPPER(COALESCE(NULLIF(l.currency, ''), 'CNY'))
+    `)
+    .all(...binds) as Array<{ uid_key: string; prov: string; cur: string; cost: number }>;
+
+  const userCurrencyMap = new Map<string, { all: Record<string, number>; deepseek: Record<string, number>; gemini: Record<string, number> }>();
+  for (const r of userCurrencyRows) {
+    const bucket = userCurrencyMap.get(r.uid_key) || { all: {}, deepseek: {}, gemini: {} };
+    const c = Number(r.cost || 0);
+    if (c > 0) {
+      bucket.all[r.cur] = (bucket.all[r.cur] || 0) + c;
+      if (r.prov === 'deepseek') bucket.deepseek[r.cur] = (bucket.deepseek[r.cur] || 0) + c;
+      if (r.prov === 'gemini') bucket.gemini[r.cur] = (bucket.gemini[r.cur] || 0) + c;
+    }
+    userCurrencyMap.set(r.uid_key, bucket);
+  }
+
   const usersBreakdown = userRows.map((r) => {
     const uidKey = String(r.uid_key);
     const t = Number(r.total_tokens || 0);
     const cost = Number(r.estimated_cost || 0);
     const calls = Number(r.calls || 0);
+    const curBucket = userCurrencyMap.get(uidKey) || { all: {}, deepseek: {}, gemini: {} };
     return {
       userId: uidKey,
       username: r.username ? String(r.username) : uidKey === 'system' ? 'system' : uidKey,
@@ -348,8 +515,15 @@ router.get('/admin/overview', requireAdmin, (req, res) => {
       promptTokens: Number(r.prompt_tokens || 0),
       completionTokens: Number(r.completion_tokens || 0),
       totalTokens: t,
+      deepseekTokens: Number(r.deepseek_tokens || 0),
+      geminiTokens: Number(r.gemini_tokens || 0),
       cacheHitTokens: Number(r.cache_hit_tokens || 0),
       estimatedCost: cost,
+      deepseekCost: Number(r.deepseek_cost || 0),
+      geminiCost: Number(r.gemini_cost || 0),
+      costByCurrency: curBucket.all,
+      deepseekCostByCurrency: curBucket.deepseek,
+      geminiCostByCurrency: curBucket.gemini,
       tokenSharePercent: totalTokensSum > 0 ? Math.round((t / totalTokensSum) * 1000) / 10 : 0,
       costSharePercent: totalCostSum > 0 ? Math.round((cost / totalCostSum) * 1000) / 10 : 0,
       avgCostPerCall: calls > 0 ? cost / calls : 0,
@@ -362,11 +536,15 @@ router.get('/admin/overview', requireAdmin, (req, res) => {
     usersBreakdown.sort((a, b) => b.estimatedCost - a.estimatedCost);
   } else if (sortBy === 'calls') {
     usersBreakdown.sort((a, b) => b.calls - a.calls);
+  } else if (sortBy === 'geminiTokens') {
+    usersBreakdown.sort((a, b) => b.geminiTokens - a.geminiTokens);
+  } else if (sortBy === 'deepseekTokens') {
+    usersBreakdown.sort((a, b) => b.deepseekTokens - a.deepseekTokens);
   } else {
     usersBreakdown.sort((a, b) => b.totalTokens - a.totalTokens);
   }
 
-  // Daily trend
+  // Daily trend (with DeepSeek & Gemini breakdown)
   const dailyTrend = (
     db
       .prepare(`
@@ -375,6 +553,8 @@ router.get('/admin/overview', requireAdmin, (req, res) => {
                COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' THEN l.prompt_tokens ELSE 0 END), 0) AS prompt_tokens,
                COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' THEN l.completion_tokens ELSE 0 END), 0) AS completion_tokens,
                COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' THEN l.total_tokens ELSE 0 END), 0) AS total_tokens,
+               COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' AND LOWER(l.provider) = 'deepseek' THEN l.total_tokens ELSE 0 END), 0) AS deepseek_tokens,
+               COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' AND LOWER(l.provider) = 'gemini' THEN l.total_tokens ELSE 0 END), 0) AS gemini_tokens,
                COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' THEN COALESCE(l.cache_hit_tokens, 0) ELSE 0 END), 0) AS cache_hit_tokens,
                COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' THEN COALESCE(l.estimated_cost, 0) ELSE 0 END), 0) AS estimated_cost
         FROM ai_usage_logs l
@@ -389,78 +569,109 @@ router.get('/admin/overview', requireAdmin, (req, res) => {
     promptTokens: Number(r.prompt_tokens || 0),
     completionTokens: Number(r.completion_tokens || 0),
     totalTokens: Number(r.total_tokens || 0),
+    deepseekTokens: Number(r.deepseek_tokens || 0),
+    geminiTokens: Number(r.gemini_tokens || 0),
     cacheHitTokens: Number(r.cache_hit_tokens || 0),
     estimatedCost: Number(r.estimated_cost || 0),
   }));
 
-  // By feature
-  const byFeature = (
-    db
-      .prepare(`
-        SELECT l.feature,
-               COUNT(*) AS calls,
-               COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' THEN l.total_tokens ELSE 0 END), 0) AS total_tokens,
-               COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' THEN COALESCE(l.estimated_cost, 0) ELSE 0 END), 0) AS estimated_cost
-        FROM ai_usage_logs l
-        WHERE ${whereClause}
-        GROUP BY l.feature
-        ORDER BY estimated_cost DESC, total_tokens DESC
-      `)
-      .all(...binds) as Array<Record<string, unknown>>
-  ).map((r) => ({
-    feature: String(r.feature),
-    label: AI_FEATURE_LABELS[String(r.feature)] || String(r.feature),
-    calls: Number(r.calls || 0),
-    totalTokens: Number(r.total_tokens || 0),
-    estimatedCost: Number(r.estimated_cost || 0),
-  }));
+  // By feature (multi-currency safe)
+  const featureRows = db
+    .prepare(`
+      SELECT l.feature,
+             UPPER(COALESCE(NULLIF(l.currency, ''), 'CNY')) AS cur,
+             COUNT(*) AS calls,
+             COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' THEN l.total_tokens ELSE 0 END), 0) AS total_tokens,
+             COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' AND l.estimated_cost IS NOT NULL THEN l.estimated_cost ELSE 0 END), 0) AS estimated_cost
+      FROM ai_usage_logs l
+      WHERE ${whereClause}
+      GROUP BY l.feature, UPPER(COALESCE(NULLIF(l.currency, ''), 'CNY'))
+    `)
+    .all(...binds) as Array<Record<string, unknown>>;
+
+  const featureMap = new Map<string, { feature: string; label: string; calls: number; totalTokens: number; estimatedCost: number; costByCurrency: Record<string, number> }>();
+  for (const r of featureRows) {
+    const f = String(r.feature);
+    const cur = String(r.cur || 'CNY');
+    const item = featureMap.get(f) || {
+      feature: f,
+      label: AI_FEATURE_LABELS[f] || f,
+      calls: 0,
+      totalTokens: 0,
+      estimatedCost: 0,
+      costByCurrency: {},
+    };
+    item.calls += Number(r.calls || 0);
+    item.totalTokens += Number(r.total_tokens || 0);
+    const cost = Number(r.estimated_cost || 0);
+    item.estimatedCost += cost;
+    if (cost > 0) item.costByCurrency[cur] = (item.costByCurrency[cur] || 0) + cost;
+    featureMap.set(f, item);
+  }
+  const byFeature = Array.from(featureMap.values()).sort((a, b) => b.totalTokens - a.totalTokens);
 
   // By course
-  const byCourse = (
-    db
-      .prepare(`
-        SELECT COALESCE(l.course_id, 'global') AS cid,
-               COALESCE(c.name, '全局/系统') AS course_name,
-               COUNT(*) AS calls,
-               COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' THEN l.total_tokens ELSE 0 END), 0) AS total_tokens,
-               COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' THEN COALESCE(l.estimated_cost, 0) ELSE 0 END), 0) AS estimated_cost
-        FROM ai_usage_logs l
-        LEFT JOIN courses c ON l.course_id = c.id
-        WHERE ${whereClause}
-        GROUP BY COALESCE(l.course_id, 'global')
-        ORDER BY estimated_cost DESC, total_tokens DESC
-      `)
-      .all(...binds) as Array<Record<string, unknown>>
-  ).map((r) => ({
-    courseId: String(r.cid),
-    courseName: String(r.course_name),
-    calls: Number(r.calls || 0),
-    totalTokens: Number(r.total_tokens || 0),
-    estimatedCost: Number(r.estimated_cost || 0),
-  }));
+  const courseRows = db
+    .prepare(`
+      SELECT COALESCE(l.course_id, 'global') AS cid,
+             COALESCE(c.name, '全局/系统') AS course_name,
+             UPPER(COALESCE(NULLIF(l.currency, ''), 'CNY')) AS cur,
+             COUNT(*) AS calls,
+             COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' THEN l.total_tokens ELSE 0 END), 0) AS total_tokens,
+             COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' AND l.estimated_cost IS NOT NULL THEN l.estimated_cost ELSE 0 END), 0) AS estimated_cost
+      FROM ai_usage_logs l
+      LEFT JOIN courses c ON l.course_id = c.id
+      WHERE ${whereClause}
+      GROUP BY COALESCE(l.course_id, 'global'), UPPER(COALESCE(NULLIF(l.currency, ''), 'CNY'))
+    `)
+    .all(...binds) as Array<Record<string, unknown>>;
 
-  // By model
+  const courseMap = new Map<string, { courseId: string; courseName: string; calls: number; totalTokens: number; estimatedCost: number; costByCurrency: Record<string, number> }>();
+  for (const r of courseRows) {
+    const cid = String(r.cid);
+    const cur = String(r.cur || 'CNY');
+    const item = courseMap.get(cid) || {
+      courseId: cid,
+      courseName: String(r.course_name),
+      calls: 0,
+      totalTokens: 0,
+      estimatedCost: 0,
+      costByCurrency: {},
+    };
+    item.calls += Number(r.calls || 0);
+    item.totalTokens += Number(r.total_tokens || 0);
+    const cost = Number(r.estimated_cost || 0);
+    item.estimatedCost += cost;
+    if (cost > 0) item.costByCurrency[cur] = (item.costByCurrency[cur] || 0) + cost;
+    courseMap.set(cid, item);
+  }
+  const byCourse = Array.from(courseMap.values()).sort((a, b) => b.totalTokens - a.totalTokens);
+
+  // By model (grouped by provider + model)
   const byModel = (
     db
       .prepare(`
-        SELECT l.model,
+        SELECT LOWER(COALESCE(NULLIF(l.provider, ''), 'deepseek')) AS prov,
+               l.model,
+               UPPER(COALESCE(NULLIF(l.currency, ''), 'CNY')) AS cur,
                COUNT(*) AS calls,
                COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' THEN l.total_tokens ELSE 0 END), 0) AS total_tokens,
-               COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' THEN COALESCE(l.estimated_cost, 0) ELSE 0 END), 0) AS estimated_cost
+               COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' AND l.estimated_cost IS NOT NULL THEN l.estimated_cost ELSE 0 END), 0) AS estimated_cost
         FROM ai_usage_logs l
         WHERE ${whereClause}
-        GROUP BY l.model
+        GROUP BY LOWER(COALESCE(NULLIF(l.provider, ''), 'deepseek')), l.model, UPPER(COALESCE(NULLIF(l.currency, ''), 'CNY'))
         ORDER BY total_tokens DESC
       `)
       .all(...binds) as Array<Record<string, unknown>>
   ).map((r) => ({
+    provider: normalizeProviderKey(r.prov),
     model: String(r.model),
+    currency: String(r.cur || 'CNY'),
     calls: Number(r.calls || 0),
     totalTokens: Number(r.total_tokens || 0),
     estimatedCost: Number(r.estimated_cost || 0),
   }));
 
-  // Recent individual logs (for inspection)
   const recentLogs = (
     db
       .prepare(`
@@ -475,12 +686,20 @@ router.get('/admin/overview', requireAdmin, (req, res) => {
       .all(...binds) as Array<Record<string, unknown>>
   ).map(serializeLogRow);
 
-  // Filter dropdown options
   const allUsers = db.prepare('SELECT id, username, display_name, role FROM users ORDER BY created_at ASC').all();
   const allCourses = db.prepare('SELECT id, name FROM courses ORDER BY name ASC').all();
   const distinctModels = (
     db.prepare('SELECT DISTINCT model FROM ai_usage_logs ORDER BY model ASC').all() as Array<{ model: string }>
   ).map((m) => m.model);
+  const distinctProviders = Array.from(
+    new Set([
+      'deepseek',
+      'gemini',
+      ...(db.prepare('SELECT DISTINCT LOWER(provider) AS provider FROM ai_usage_logs WHERE provider != \'\'').all() as Array<{ provider: string }>).map(
+        (p) => p.provider
+      ),
+    ])
+  );
 
   res.json({
     timezone: 'Asia/Shanghai',
@@ -488,12 +707,15 @@ router.get('/admin/overview', requireAdmin, (req, res) => {
     kpi: {
       todayTokens: Number(kpiToday?.total_tokens || 0),
       todayCost: Number(kpiToday?.estimated_cost || 0),
+      todayCostByCurrency: kpiTodayCostByCurrency,
       todayCalls: Number(kpiToday?.calls || 0),
       monthTokens: Number(kpiMonth?.total_tokens || 0),
       monthCost: Number(kpiMonth?.estimated_cost || 0),
+      monthCostByCurrency: kpiMonthCostByCurrency,
       monthCalls: Number(kpiMonth?.calls || 0),
       allTimeTokens: Number(kpiAll?.total_tokens || 0),
       allTimeCost: Number(kpiAll?.estimated_cost || 0),
+      allTimeCostByCurrency: kpiAllCostByCurrency,
       allTimeCalls: Number(kpiAll?.calls || 0),
     },
     filteredSummary: {
@@ -512,7 +734,9 @@ router.get('/admin/overview', requireAdmin, (req, res) => {
       reasoningTokens: Number(summary?.reasoning_tokens || 0),
       cacheHitRate,
       estimatedCost: totalCostSum,
+      costByCurrency: filteredCostByCurrency,
     },
+    byProvider,
     usersBreakdown,
     dailyTrend,
     byFeature,
@@ -522,6 +746,7 @@ router.get('/admin/overview', requireAdmin, (req, res) => {
     filterOptions: {
       users: allUsers,
       courses: allCourses,
+      providers: distinctProviders.map((key) => ({ key, label: PROVIDER_LABELS[key] || key })),
       models: distinctModels,
       features: Object.entries(AI_FEATURE_LABELS).map(([key, label]) => ({ key, label })),
     },
@@ -534,12 +759,17 @@ router.get('/admin/overview', requireAdmin, (req, res) => {
 
 router.get('/admin/user/:userId', requireAdmin, (req, res) => {
   const targetUserId = req.params.userId;
-  const { range = '30d', startDate, endDate } = req.query as Record<string, string | undefined>;
+  const { range = '30d', startDate, endDate, provider } = req.query as Record<string, string | undefined>;
   const df = buildDateFilter({ range, startDate, endDate });
 
   const userCond = targetUserId === 'system' ? "(l.user_id IS NULL OR l.user_id = 'system')" : 'l.user_id = ?';
-  const binds = targetUserId === 'system' ? [...df.bind] : [...df.bind, targetUserId];
-  const whereClause = `${df.whereSql} AND ${userCond}`;
+  const conds: string[] = [df.whereSql, userCond];
+  const binds: string[] = targetUserId === 'system' ? [...df.bind] : [...df.bind, targetUserId];
+  if (provider && provider !== 'all') {
+    conds.push('LOWER(l.provider) = ?');
+    binds.push(provider.toLowerCase());
+  }
+  const whereClause = conds.join(' AND ');
 
   const userInfo =
     targetUserId === 'system'
@@ -568,11 +798,16 @@ router.get('/admin/user/:userId', requireAdmin, (req, res) => {
     `)
     .get(...binds) as Record<string, number>;
 
+  const costByCurrency = queryCostByCurrency(whereClause, binds);
+  const byProvider = queryProviderBreakdown(whereClause, binds);
+
   const dailyTrend = (
     db
       .prepare(`
         SELECT l.shanghai_date AS date, COUNT(*) AS calls,
                COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' THEN l.total_tokens ELSE 0 END), 0) AS total_tokens,
+               COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' AND LOWER(l.provider) = 'deepseek' THEN l.total_tokens ELSE 0 END), 0) AS deepseek_tokens,
+               COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' AND LOWER(l.provider) = 'gemini' THEN l.total_tokens ELSE 0 END), 0) AS gemini_tokens,
                COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' THEN COALESCE(l.estimated_cost, 0) ELSE 0 END), 0) AS estimated_cost
         FROM ai_usage_logs l
         WHERE ${whereClause}
@@ -583,6 +818,8 @@ router.get('/admin/user/:userId', requireAdmin, (req, res) => {
     date: String(r.date),
     calls: Number(r.calls || 0),
     totalTokens: Number(r.total_tokens || 0),
+    deepseekTokens: Number(r.deepseek_tokens || 0),
+    geminiTokens: Number(r.gemini_tokens || 0),
     estimatedCost: Number(r.estimated_cost || 0),
   }));
 
@@ -627,15 +864,21 @@ router.get('/admin/user/:userId', requireAdmin, (req, res) => {
   const byModel = (
     db
       .prepare(`
-        SELECT l.model, COUNT(*) AS calls,
+        SELECT LOWER(COALESCE(NULLIF(l.provider, ''), 'deepseek')) AS prov,
+               l.model,
+               UPPER(COALESCE(NULLIF(l.currency, ''), 'CNY')) AS cur,
+               COUNT(*) AS calls,
                COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' THEN l.total_tokens ELSE 0 END), 0) AS total_tokens,
                COALESCE(SUM(CASE WHEN l.usage_source = 'provider_usage' THEN COALESCE(l.estimated_cost, 0) ELSE 0 END), 0) AS estimated_cost
         FROM ai_usage_logs l WHERE ${whereClause}
-        GROUP BY l.model ORDER BY total_tokens DESC
+        GROUP BY LOWER(COALESCE(NULLIF(l.provider, ''), 'deepseek')), l.model, UPPER(COALESCE(NULLIF(l.currency, ''), 'CNY'))
+        ORDER BY total_tokens DESC
       `)
       .all(...binds) as Array<Record<string, unknown>>
   ).map((r) => ({
+    provider: normalizeProviderKey(r.prov),
     model: String(r.model),
+    currency: String(r.cur || 'CNY'),
     calls: Number(r.calls || 0),
     totalTokens: Number(r.total_tokens || 0),
     estimatedCost: Number(r.estimated_cost || 0),
@@ -674,8 +917,10 @@ router.get('/admin/user/:userId', requireAdmin, (req, res) => {
       totalTokens: Number(summary?.total_tokens || 0),
       cacheHitTokens: Number(summary?.cache_hit_tokens || 0),
       estimatedCost: cost,
+      costByCurrency,
       avgCostPerCall: calls > 0 ? cost / calls : 0,
     },
+    byProvider,
     quotaStatus: targetUserId !== 'system' ? getUserQuotaStatus(targetUserId) : null,
     dailyTrend,
     byCourse,
@@ -690,7 +935,7 @@ router.get('/admin/user/:userId', requireAdmin, (req, res) => {
 // =========================================================================
 
 router.get('/admin/export.csv', requireAdmin, (req, res) => {
-  const { range = '30d', startDate, endDate, userId, courseId, model, feature } = req.query as Record<
+  const { range = '30d', startDate, endDate, userId, courseId, provider, model, feature } = req.query as Record<
     string,
     string | undefined
   >;
@@ -708,6 +953,10 @@ router.get('/admin/export.csv', requireAdmin, (req, res) => {
   if (courseId && courseId !== 'all') {
     conds.push('l.course_id = ?');
     binds.push(courseId);
+  }
+  if (provider && provider !== 'all') {
+    conds.push('LOWER(l.provider) = ?');
+    binds.push(provider.toLowerCase());
   }
   if (model && model !== 'all') {
     conds.push('l.model = ?');
@@ -740,6 +989,7 @@ router.get('/admin/export.csv', requireAdmin, (req, res) => {
     '统计日期(Asia/Shanghai)',
     '用户名',
     '姓名',
+    '服务商',
     '功能',
     '课程',
     '模型',
@@ -768,6 +1018,7 @@ router.get('/admin/export.csv', requireAdmin, (req, res) => {
         item.shanghaiDate,
         item.username,
         item.displayName,
+        item.providerLabel,
         item.featureLabel,
         item.courseName || '',
         item.model,
@@ -819,8 +1070,9 @@ router.put('/admin/pricing', requireAdmin, (req, res) => {
   } = (req.body || {}) as Record<string, unknown>;
 
   const pattern = String(modelPattern).trim();
+  const normalizedProv = normalizeProviderKey(provider);
   if (!pattern) {
-    res.status(400).json({ error: '请输入模型名称或匹配模式（如 deepseek-chat 或 *）' });
+    res.status(400).json({ error: '请输入模型名称或匹配模式（如 deepseek-chat、gemini-2.5-flash 或 *）' });
     return;
   }
 
@@ -840,8 +1092,7 @@ router.put('/admin/pricing', requireAdmin, (req, res) => {
       INSERT INTO ai_model_pricing
         (id, model_pattern, provider, currency, cache_hit_per_1m, cache_miss_per_1m, output_per_1m, is_high_cost, effective_from, notes, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(model_pattern) DO UPDATE SET
-        provider = excluded.provider,
+      ON CONFLICT(provider, model_pattern) DO UPDATE SET
         currency = excluded.currency,
         cache_hit_per_1m = excluded.cache_hit_per_1m,
         cache_miss_per_1m = excluded.cache_miss_per_1m,
@@ -853,8 +1104,8 @@ router.put('/admin/pricing', requireAdmin, (req, res) => {
     `).run(
       uid(),
       pattern,
-      String(provider || 'deepseek'),
-      String(currency || 'CNY').toUpperCase(),
+      normalizedProv,
+      String(currency || (normalizedProv === 'gemini' ? 'USD' : 'CNY')).toUpperCase(),
       hit,
       miss,
       out,
@@ -876,7 +1127,7 @@ router.delete('/admin/pricing/:id', requireAdmin, (req, res) => {
 });
 
 // =========================================================================
-// 6. PER-USER QUOTA CONFIG (ADMIN ONLY)
+// 6. PER-USER QUOTA & PROVIDER PERMISSION CONFIG (ADMIN ONLY)
 // =========================================================================
 
 router.get('/admin/quotas', requireAdmin, (_req, res) => {
@@ -905,31 +1156,46 @@ router.put('/admin/quotas/:userId', requireAdmin, (req, res) => {
   }
 
   const body = (req.body || {}) as Record<string, unknown>;
-  const parseNullableNum = (v: unknown): number | null => {
-    if (v === null || v === undefined || v === '') return null;
+  const existing = getUserQuotaConfig(targetUserId);
+  const parseNullableNum = (v: unknown, fallback: number | null): number | null => {
+    if (v === undefined) return fallback;
+    if (v === null || v === '') return null;
     const n = Number(v);
     return Number.isFinite(n) && n >= 0 ? n : null;
   };
-  const parseNullableInt = (v: unknown): number | null => {
-    const n = parseNullableNum(v);
+  const parseNullableInt = (v: unknown, fallback: number | null): number | null => {
+    const n = parseNullableNum(v, fallback);
     return n === null ? null : Math.round(n);
   };
 
-  const dailyTokenLimit = parseNullableInt(body.dailyTokenLimit);
-  const monthlyTokenLimit = parseNullableInt(body.monthlyTokenLimit);
-  const dailyCostLimit = parseNullableNum(body.dailyCostLimit);
-  const monthlyCostLimit = parseNullableNum(body.monthlyCostLimit);
-  const allowBatchGenerate = body.allowBatchGenerate === undefined ? 1 : body.allowBatchGenerate ? 1 : 0;
-  const allowFullMockAi = body.allowFullMockAi === undefined ? 1 : body.allowFullMockAi ? 1 : 0;
-  const allowHighCostModel = body.allowHighCostModel === undefined ? 1 : body.allowHighCostModel ? 1 : 0;
+  const dailyTokenLimit = parseNullableInt(body.dailyTokenLimit, existing.dailyTokenLimit);
+  const monthlyTokenLimit = parseNullableInt(body.monthlyTokenLimit, existing.monthlyTokenLimit);
+  const dailyCostLimit = parseNullableNum(body.dailyCostLimit, existing.dailyCostLimit);
+  const monthlyCostLimit = parseNullableNum(body.monthlyCostLimit, existing.monthlyCostLimit);
+  const allowBatchGenerate = body.allowBatchGenerate === undefined ? (existing.allowBatchGenerate ? 1 : 0) : body.allowBatchGenerate ? 1 : 0;
+  const allowFullMockAi = body.allowFullMockAi === undefined ? (existing.allowFullMockAi ? 1 : 0) : body.allowFullMockAi ? 1 : 0;
+  const allowHighCostModel = body.allowHighCostModel === undefined ? (existing.allowHighCostModel ? 1 : 0) : body.allowHighCostModel ? 1 : 0;
+  const allowDeepSeek = body.allowDeepSeek === undefined ? (existing.allowDeepSeek ? 1 : 0) : body.allowDeepSeek ? 1 : 0;
+  const allowGemini = body.allowGemini === undefined ? (existing.allowGemini ? 1 : 0) : body.allowGemini ? 1 : 0;
+  const allowedModels = Array.isArray(body.allowedModels)
+    ? Array.from(new Set(body.allowedModels.map((x) => String(x || '').trim()).filter(Boolean)))
+    : existing.allowedModels;
+  const deepseekDailyTokenLimit = parseNullableInt(body.deepseekDailyTokenLimit, existing.deepseekDailyTokenLimit);
+  const deepseekMonthlyTokenLimit = parseNullableInt(body.deepseekMonthlyTokenLimit, existing.deepseekMonthlyTokenLimit);
+  const geminiDailyTokenLimit = parseNullableInt(body.geminiDailyTokenLimit, existing.geminiDailyTokenLimit);
+  const geminiMonthlyTokenLimit = parseNullableInt(body.geminiMonthlyTokenLimit, existing.geminiMonthlyTokenLimit);
   const now = nowIso();
 
   withDbRetry(() => {
     db.prepare(`
       INSERT INTO ai_user_quotas (
         user_id, daily_token_limit, monthly_token_limit, daily_cost_limit, monthly_cost_limit,
-        allow_batch_generate, allow_full_mock_ai, allow_high_cost_model, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        allow_batch_generate, allow_full_mock_ai, allow_high_cost_model,
+        allow_deepseek, allow_gemini, allowed_models_json,
+        deepseek_daily_token_limit, deepseek_monthly_token_limit,
+        gemini_daily_token_limit, gemini_monthly_token_limit,
+        preferred_provider, preferred_model, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(user_id) DO UPDATE SET
         daily_token_limit = excluded.daily_token_limit,
         monthly_token_limit = excluded.monthly_token_limit,
@@ -938,6 +1204,13 @@ router.put('/admin/quotas/:userId', requireAdmin, (req, res) => {
         allow_batch_generate = excluded.allow_batch_generate,
         allow_full_mock_ai = excluded.allow_full_mock_ai,
         allow_high_cost_model = excluded.allow_high_cost_model,
+        allow_deepseek = excluded.allow_deepseek,
+        allow_gemini = excluded.allow_gemini,
+        allowed_models_json = excluded.allowed_models_json,
+        deepseek_daily_token_limit = excluded.deepseek_daily_token_limit,
+        deepseek_monthly_token_limit = excluded.deepseek_monthly_token_limit,
+        gemini_daily_token_limit = excluded.gemini_daily_token_limit,
+        gemini_monthly_token_limit = excluded.gemini_monthly_token_limit,
         updated_at = excluded.updated_at
     `).run(
       targetUserId,
@@ -948,6 +1221,15 @@ router.put('/admin/quotas/:userId', requireAdmin, (req, res) => {
       allowBatchGenerate,
       allowFullMockAi,
       allowHighCostModel,
+      allowDeepSeek,
+      allowGemini,
+      JSON.stringify(allowedModels),
+      deepseekDailyTokenLimit,
+      deepseekMonthlyTokenLimit,
+      geminiDailyTokenLimit,
+      geminiMonthlyTokenLimit,
+      existing.preferredProvider || '',
+      existing.preferredModel || '',
       now
     );
   });

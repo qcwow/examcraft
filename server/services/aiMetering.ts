@@ -1,9 +1,13 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { db, uid, nowIso, withDbRetry } from '../db.ts';
+import { db, uid, nowIso, safeJsonParse, withDbRetry } from '../db.ts';
 import { getShanghaiDateParts, shiftShanghaiDate } from './time.ts';
 export { getShanghaiDateParts, shiftShanghaiDate };
 
 export type AiFeatureKey =
+  | 'global_teacher'
+  | 'global_teacher_tool'
+  | 'global_teacher_compare'
+  | 'global_teacher_vision'
   | 'chapter_guide'
   | 'chapter_tutor'
   | 'question_tutor'
@@ -26,6 +30,10 @@ export type AiFeatureKey =
   | 'other';
 
 export const AI_FEATURE_LABELS: Record<string, string> = {
+  global_teacher: '全局 AI 私人教师',
+  global_teacher_tool: 'AI Agent 工具调用',
+  global_teacher_compare: '双模型老师对比',
+  global_teacher_vision: 'AI 看图答疑',
   chapter_guide: 'AI 章节精讲',
   chapter_tutor: '章节 AI 助教',
   question_tutor: '题目 AI 追问',
@@ -54,6 +62,7 @@ export interface AiRequestContextData {
   feature?: AiFeatureKey;
   courseId?: string | null;
   questionId?: string | null;
+  conversationId?: string | null;
   jobId?: string | null;
 }
 
@@ -62,6 +71,7 @@ export interface AiUsageContext {
   feature?: AiFeatureKey;
   courseId?: string | null;
   questionId?: string | null;
+  conversationId?: string | null;
   jobId?: string | null;
   skipQuotaCheck?: boolean;
 }
@@ -89,6 +99,15 @@ export interface UserAiQuota {
   allowBatchGenerate: boolean;
   allowFullMockAi: boolean;
   allowHighCostModel: boolean;
+  allowDeepSeek: boolean;
+  allowGemini: boolean;
+  allowedModels: string[];
+  deepseekDailyTokenLimit: number | null;
+  deepseekMonthlyTokenLimit: number | null;
+  geminiDailyTokenLimit: number | null;
+  geminiMonthlyTokenLimit: number | null;
+  preferredProvider: string;
+  preferredModel: string;
   updatedAt: string;
 }
 
@@ -99,6 +118,8 @@ export interface ParsedProviderUsage {
   cacheHitTokens: number | null;
   cacheMissTokens: number | null;
   reasoningTokens: number | null;
+  modalityTokens?: Record<string, number>;
+  rawUsage?: Record<string, unknown>;
   usageSource: 'provider_usage' | 'unknown' | 'estimated';
 }
 
@@ -106,6 +127,7 @@ export interface RecordedUsageSummary {
   logId: string;
   requestId: string;
   providerRequestId: string;
+  provider: string;
   model: string;
   feature: string;
   promptTokens: number | null;
@@ -114,6 +136,7 @@ export interface RecordedUsageSummary {
   cacheHitTokens: number | null;
   cacheMissTokens: number | null;
   reasoningTokens: number | null;
+  modalityTokens?: Record<string, number>;
   estimatedCost: number | null;
   currency: string;
   usageSource: 'provider_usage' | 'unknown' | 'estimated';
@@ -148,26 +171,26 @@ export function resolveEffectiveUsageContext(explicit?: AiUsageContext): Require
   userId: string | null;
   courseId: string | null;
   questionId: string | null;
+  conversationId: string | null;
   jobId: string | null;
   skipQuotaCheck: boolean;
 } {
   const ambient = getAmbientAiContext();
-  // Server session (ambient.userId) takes precedence unless explicit userId is passed by trusted server code (e.g. background job)
   const userId = explicit?.userId !== undefined ? explicit.userId : ambient.userId ?? null;
   return {
     userId,
     feature: explicit?.feature || ambient.feature || 'other',
     courseId: explicit?.courseId !== undefined ? explicit.courseId : ambient.courseId ?? null,
     questionId: explicit?.questionId !== undefined ? explicit.questionId : ambient.questionId ?? null,
+    conversationId: explicit?.conversationId !== undefined ? explicit.conversationId : ambient.conversationId ?? null,
     jobId: explicit?.jobId !== undefined ? explicit.jobId : ambient.jobId ?? null,
     skipQuotaCheck: Boolean(explicit?.skipQuotaCheck),
   };
 }
 
-// Time helpers imported & re-exported from ./time.ts above.
-
 export function detectProviderFromUrl(apiBaseUrl: string): string {
   const u = (apiBaseUrl || '').toLowerCase();
+  if (u.includes('generativelanguage.googleapis.com') || u.includes('aiplatform.googleapis.com')) return 'gemini';
   if (u.includes('deepseek.com')) return 'deepseek';
   if (u.includes('openai.com')) return 'openai';
   if (u.includes('dashscope.aliyuncs.com')) return 'dashscope';
@@ -182,10 +205,12 @@ export function detectProviderFromUrl(apiBaseUrl: string): string {
   }
 }
 
-// ===== PRICING LOOKUP & CALCULATION =====
+// ===== PRICING LOOKUP & CALCULATION (PROVIDER + MODEL SCOPED) =====
 export function listModelPricings(): ModelPricing[] {
   const rows = db
-    .prepare('SELECT * FROM ai_model_pricing ORDER BY CASE WHEN model_pattern = \'*\' THEN 1 ELSE 0 END, model_pattern ASC')
+    .prepare(
+      "SELECT * FROM ai_model_pricing ORDER BY provider ASC, CASE WHEN model_pattern = '*' THEN 1 ELSE 0 END, model_pattern ASC"
+    )
     .all() as Array<Record<string, unknown>>;
   return rows.map(rowToPricing);
 }
@@ -206,24 +231,43 @@ function rowToPricing(r: Record<string, unknown>): ModelPricing {
   };
 }
 
-export function findModelPricing(modelName: string): ModelPricing | null {
+/**
+ * Lookup pricing strictly prioritizing (provider, model_pattern) to avoid cross-provider collisions.
+ */
+export function findModelPricing(modelName: string, providerId?: string): ModelPricing | null {
   const target = (modelName || '').trim().toLowerCase();
   if (!target) return null;
+  const prov = (providerId || '').trim().toLowerCase();
   const all = listModelPricings();
-  // 1. Exact match (case-insensitive)
-  const exact = all.find((p) => p.modelPattern.toLowerCase() === target);
-  if (exact) return exact;
-  // 2. Longest prefix / substring match (e.g. deepseek-chat-0324 -> deepseek-chat)
-  const nonWildcard = all
-    .filter((p) => p.modelPattern !== '*')
-    .sort((a, b) => b.modelPattern.length - a.modelPattern.length);
-  for (const p of nonWildcard) {
-    const pat = p.modelPattern.toLowerCase();
-    if (target.startsWith(pat) || target.includes(pat)) return p;
+
+  const matchWithin = (subset: ModelPricing[]): ModelPricing | null => {
+    const exact = subset.find((p) => p.modelPattern.toLowerCase() === target);
+    if (exact) return exact;
+    const nonWildcard = subset
+      .filter((p) => p.modelPattern !== '*')
+      .sort((a, b) => b.modelPattern.length - a.modelPattern.length);
+    for (const p of nonWildcard) {
+      const pat = p.modelPattern.toLowerCase();
+      if (target.startsWith(pat) || target.includes(pat)) return p;
+    }
+    return subset.find((p) => p.modelPattern === '*') || null;
+  };
+
+  if (prov) {
+    const provRows = all.filter((p) => p.provider.toLowerCase() === prov);
+    const hit = matchWithin(provRows);
+    if (hit) return hit;
+    // Allow global '*' wildcard only if provider-specific rows had no match
+    const globalWildcard = all.find((p) => p.provider === '*' && p.modelPattern === '*');
+    if (globalWildcard) return globalWildcard;
+    // Backwards-compatible fallback when local mock server reports provider='local' with model='deepseek-chat'
+    if (prov === 'local' || prov === 'custom') {
+      return matchWithin(all);
+    }
+    return null;
   }
-  // 3. Wildcard fallback
-  const wildcard = all.find((p) => p.modelPattern === '*');
-  return wildcard || null;
+
+  return matchWithin(all);
 }
 
 /**
@@ -297,6 +341,7 @@ export function extractProviderUsage(rawUsage: unknown): ParsedProviderUsage {
     cacheHitTokens,
     cacheMissTokens,
     reasoningTokens,
+    rawUsage: u,
     usageSource: 'provider_usage',
   };
 }
@@ -304,16 +349,19 @@ export function extractProviderUsage(rawUsage: unknown): ParsedProviderUsage {
 export function calculateCostAndSnapshot(
   usage: ParsedProviderUsage,
   pricing: ModelPricing | null,
-  modelName: string
+  modelName: string,
+  providerId?: string
 ): { estimatedCost: number | null; currency: string; pricingSnapshot: Record<string, unknown> } {
+  const fallbackCurrency = pricing?.currency || (providerId === 'gemini' ? 'USD' : 'CNY');
   if (usage.usageSource !== 'provider_usage' || usage.promptTokens === null || usage.completionTokens === null) {
     return {
       estimatedCost: null,
-      currency: pricing?.currency || 'CNY',
+      currency: fallbackCurrency,
       pricingSnapshot: {
+        provider: providerId || pricing?.provider || null,
         model: modelName,
         matchedPattern: pricing?.modelPattern || null,
-        currency: pricing?.currency || 'CNY',
+        currency: fallbackCurrency,
         costBasis: 'usage_unknown',
       },
     };
@@ -322,11 +370,12 @@ export function calculateCostAndSnapshot(
   if (!pricing) {
     return {
       estimatedCost: null,
-      currency: 'CNY',
+      currency: fallbackCurrency,
       pricingSnapshot: {
+        provider: providerId || null,
         model: modelName,
         matchedPattern: null,
-        currency: 'CNY',
+        currency: fallbackCurrency,
         costBasis: 'price_missing',
       },
     };
@@ -336,7 +385,6 @@ export function calculateCostAndSnapshot(
   let costBasis: string;
 
   if (usage.cacheHitTokens !== null && usage.cacheMissTokens !== null) {
-    // Guard against provider reporting cache_hit + cache_miss slightly different from prompt_tokens
     const hit = Math.min(usage.promptTokens, usage.cacheHitTokens);
     const miss = Math.max(0, usage.promptTokens - hit);
     estimatedCost =
@@ -357,6 +405,7 @@ export function calculateCostAndSnapshot(
     estimatedCost,
     currency: pricing.currency,
     pricingSnapshot: {
+      provider: pricing.provider,
       model: modelName,
       matchedPattern: pricing.modelPattern,
       currency: pricing.currency,
@@ -369,12 +418,13 @@ export function calculateCostAndSnapshot(
   };
 }
 
-// ===== PER-USER QUOTA RESERVATION & ENFORCEMENT =====
+// ===== PER-USER QUOTA RESERVATION & ENFORCEMENT (GLOBAL + PER-PROVIDER) =====
 interface InFlightReservation {
   id: string;
   userId: string;
+  providerId: string;
   reservedTokens: number;
-  reservedCost: number;
+  reservedCostCny: number;
   createdAt: number;
 }
 
@@ -394,18 +444,37 @@ export function getUserQuotaConfig(userId: string): UserAiQuota {
       allowBatchGenerate: true,
       allowFullMockAi: true,
       allowHighCostModel: true,
+      allowDeepSeek: true,
+      allowGemini: true,
+      allowedModels: [],
+      deepseekDailyTokenLimit: null,
+      deepseekMonthlyTokenLimit: null,
+      geminiDailyTokenLimit: null,
+      geminiMonthlyTokenLimit: null,
+      preferredProvider: '',
+      preferredModel: '',
       updatedAt: '',
     };
   }
+  const toNullNum = (v: unknown) => (v === null || v === undefined ? null : Number(v));
   return {
     userId: String(row.user_id),
-    dailyTokenLimit: row.daily_token_limit === null ? null : Number(row.daily_token_limit),
-    monthlyTokenLimit: row.monthly_token_limit === null ? null : Number(row.monthly_token_limit),
-    dailyCostLimit: row.daily_cost_limit === null ? null : Number(row.daily_cost_limit),
-    monthlyCostLimit: row.monthly_cost_limit === null ? null : Number(row.monthly_cost_limit),
+    dailyTokenLimit: toNullNum(row.daily_token_limit),
+    monthlyTokenLimit: toNullNum(row.monthly_token_limit),
+    dailyCostLimit: toNullNum(row.daily_cost_limit),
+    monthlyCostLimit: toNullNum(row.monthly_cost_limit),
     allowBatchGenerate: Boolean(row.allow_batch_generate),
     allowFullMockAi: Boolean(row.allow_full_mock_ai),
     allowHighCostModel: Boolean(row.allow_high_cost_model),
+    allowDeepSeek: row.allow_deepseek === undefined ? true : Boolean(row.allow_deepseek),
+    allowGemini: row.allow_gemini === undefined ? true : Boolean(row.allow_gemini),
+    allowedModels: safeJsonParse<string[]>(String(row.allowed_models_json || '[]'), []),
+    deepseekDailyTokenLimit: toNullNum(row.deepseek_daily_token_limit),
+    deepseekMonthlyTokenLimit: toNullNum(row.deepseek_monthly_token_limit),
+    geminiDailyTokenLimit: toNullNum(row.gemini_daily_token_limit),
+    geminiMonthlyTokenLimit: toNullNum(row.gemini_monthly_token_limit),
+    preferredProvider: String(row.preferred_provider || ''),
+    preferredModel: String(row.preferred_model || ''),
     updatedAt: String(row.updated_at || ''),
   };
 }
@@ -414,28 +483,73 @@ export function getUserQuotaStatus(userId: string) {
   const quota = getUserQuotaConfig(userId);
   const { date: today, month: thisMonth } = getShanghaiDateParts();
 
-  const todayRow = db
+  const todayRows = db
     .prepare(`
-      SELECT COALESCE(SUM(total_tokens), 0) AS tokens,
+      SELECT provider, currency,
+             COALESCE(SUM(total_tokens), 0) AS tokens,
              COALESCE(SUM(estimated_cost), 0) AS cost,
              COUNT(*) AS calls
       FROM ai_usage_logs
       WHERE user_id = ? AND shanghai_date = ? AND usage_source = 'provider_usage'
+      GROUP BY provider, currency
     `)
-    .get(userId, today) as { tokens: number; cost: number; calls: number };
+    .all(userId, today) as Array<{ provider: string; currency: string; tokens: number; cost: number; calls: number }>;
 
-  const monthRow = db
+  const monthRows = db
     .prepare(`
-      SELECT COALESCE(SUM(total_tokens), 0) AS tokens,
+      SELECT provider, currency,
+             COALESCE(SUM(total_tokens), 0) AS tokens,
              COALESCE(SUM(estimated_cost), 0) AS cost,
              COUNT(*) AS calls
       FROM ai_usage_logs
       WHERE user_id = ? AND shanghai_month = ? AND usage_source = 'provider_usage'
+      GROUP BY provider, currency
     `)
-    .get(userId, thisMonth) as { tokens: number; cost: number; calls: number };
+    .all(userId, thisMonth) as Array<{ provider: string; currency: string; tokens: number; cost: number; calls: number }>;
+
+  let todayTokens = 0;
+  let monthTokens = 0;
+  let todayCost = 0;
+  let monthCost = 0;
+  const todayCostByCurrency: Record<string, number> = {};
+  const monthCostByCurrency: Record<string, number> = {};
+  const byProvider: Record<
+    string,
+    { todayTokens: number; monthTokens: number; todayCostByCurrency: Record<string, number>; monthCostByCurrency: Record<string, number> }
+  > = {
+    deepseek: { todayTokens: 0, monthTokens: 0, todayCostByCurrency: {}, monthCostByCurrency: {} },
+    gemini: { todayTokens: 0, monthTokens: 0, todayCostByCurrency: {}, monthCostByCurrency: {} },
+  };
+
+  for (const r of todayRows) {
+    const p = (r.provider || 'deepseek').toLowerCase();
+    const cur = (r.currency || 'CNY').toUpperCase();
+    const t = Number(r.tokens || 0);
+    const c = Number(r.cost || 0);
+    todayTokens += t;
+    if (cur === 'CNY') todayCost += c;
+    todayCostByCurrency[cur] = (todayCostByCurrency[cur] || 0) + c;
+    if (!byProvider[p]) byProvider[p] = { todayTokens: 0, monthTokens: 0, todayCostByCurrency: {}, monthCostByCurrency: {} };
+    byProvider[p].todayTokens += t;
+    byProvider[p].todayCostByCurrency[cur] = (byProvider[p].todayCostByCurrency[cur] || 0) + c;
+  }
+
+  for (const r of monthRows) {
+    const p = (r.provider || 'deepseek').toLowerCase();
+    const cur = (r.currency || 'CNY').toUpperCase();
+    const t = Number(r.tokens || 0);
+    const c = Number(r.cost || 0);
+    monthTokens += t;
+    if (cur === 'CNY') monthCost += c;
+    monthCostByCurrency[cur] = (monthCostByCurrency[cur] || 0) + c;
+    if (!byProvider[p]) byProvider[p] = { todayTokens: 0, monthTokens: 0, todayCostByCurrency: {}, monthCostByCurrency: {} };
+    byProvider[p].monthTokens += t;
+    byProvider[p].monthCostByCurrency[cur] = (byProvider[p].monthCostByCurrency[cur] || 0) + c;
+  }
 
   let reservedTokens = 0;
   let reservedCost = 0;
+  const reservedByProvider: Record<string, number> = {};
   const now = Date.now();
   for (const [id, r] of activeReservations.entries()) {
     if (now - r.createdAt > 5 * 60_000) {
@@ -444,14 +558,10 @@ export function getUserQuotaStatus(userId: string) {
     }
     if (r.userId === userId) {
       reservedTokens += r.reservedTokens;
-      reservedCost += r.reservedCost;
+      reservedCost += r.reservedCostCny;
+      reservedByProvider[r.providerId] = (reservedByProvider[r.providerId] || 0) + r.reservedTokens;
     }
   }
-
-  const todayTokens = Number(todayRow?.tokens || 0);
-  const todayCost = Number(todayRow?.cost || 0);
-  const monthTokens = Number(monthRow?.tokens || 0);
-  const monthCost = Number(monthRow?.cost || 0);
 
   const warnings: Array<{ metric: string; level: 80 | 90 | 100; percent: number; message: string }> = [];
   const checkMetric = (label: string, used: number, limit: number | null, unit: string) => {
@@ -466,10 +576,14 @@ export function getUserQuotaStatus(userId: string) {
     }
   };
 
-  checkMetric('今日 Token 额度', todayTokens, quota.dailyTokenLimit, ' Tokens');
-  checkMetric('本月 Token 额度', monthTokens, quota.monthlyTokenLimit, ' Tokens');
-  checkMetric('今日预估费用额度', todayCost, quota.dailyCostLimit, ' 元');
-  checkMetric('本月预估费用额度', monthCost, quota.monthlyCostLimit, ' 元');
+  checkMetric('今日总 Token 额度', todayTokens, quota.dailyTokenLimit, ' Tokens');
+  checkMetric('本月总 Token 额度', monthTokens, quota.monthlyTokenLimit, ' Tokens');
+  checkMetric('DeepSeek 今日 Token', byProvider.deepseek.todayTokens, quota.deepseekDailyTokenLimit, ' Tokens');
+  checkMetric('DeepSeek 本月 Token', byProvider.deepseek.monthTokens, quota.deepseekMonthlyTokenLimit, ' Tokens');
+  checkMetric('Gemini 今日 Token', byProvider.gemini.todayTokens, quota.geminiDailyTokenLimit, ' Tokens');
+  checkMetric('Gemini 本月 Token', byProvider.gemini.monthTokens, quota.geminiMonthlyTokenLimit, ' Tokens');
+  checkMetric('今日人民币预估费用额度', todayCost, quota.dailyCostLimit, ' 元');
+  checkMetric('本月人民币预估费用额度', monthCost, quota.monthlyCostLimit, ' 元');
 
   return {
     quota,
@@ -477,10 +591,14 @@ export function getUserQuotaStatus(userId: string) {
     thisMonth,
     todayTokens,
     todayCost,
+    todayCostByCurrency,
     monthTokens,
     monthCost,
+    monthCostByCurrency,
+    byProvider,
     reservedTokens,
     reservedCost,
+    reservedByProvider,
     remainingDailyTokens: quota.dailyTokenLimit !== null ? Math.max(0, quota.dailyTokenLimit - todayTokens) : null,
     remainingMonthlyTokens: quota.monthlyTokenLimit !== null ? Math.max(0, quota.monthlyTokenLimit - monthTokens) : null,
     remainingDailyCost: quota.dailyCostLimit !== null ? Math.max(0, quota.dailyCostLimit - todayCost) : null,
@@ -494,10 +612,12 @@ export function reserveUserQuota(params: {
   userId: string | null;
   feature: AiFeatureKey;
   modelName: string;
+  providerId?: string;
   isHighCostModel: boolean;
   estimatedReserveTokens?: number;
 }): { release: () => void } {
   const { userId, feature, modelName, isHighCostModel } = params;
+  const prov = (params.providerId || 'deepseek').toLowerCase();
   if (!userId || userId === 'system') {
     return { release: () => {} };
   }
@@ -505,7 +625,6 @@ export function reserveUserQuota(params: {
   const status = getUserQuotaStatus(userId);
   const q = status.quota;
 
-  // Feature-level switches
   if (feature === 'batch_generate' && !q.allowBatchGenerate) {
     throw new AiQuotaExceededError('管理员已限制当前账号使用「AI 批量出题」功能，仍可正常浏览讲义与刷已有题库。');
   }
@@ -516,7 +635,26 @@ export function reserveUserQuota(params: {
     throw new AiQuotaExceededError(`管理员已限制当前账号使用高成本推理模型（${modelName}），请联系管理员调整权限。`);
   }
 
-  // Hard quota checks (including concurrent in-flight reservations)
+  // Provider-specific token limits
+  const provTodayUsed = (status.byProvider[prov]?.todayTokens || 0) + (status.reservedByProvider[prov] || 0);
+  const provMonthUsed = (status.byProvider[prov]?.monthTokens || 0) + (status.reservedByProvider[prov] || 0);
+  if (prov === 'deepseek') {
+    if (q.deepseekDailyTokenLimit !== null && provTodayUsed >= q.deepseekDailyTokenLimit) {
+      throw new AiQuotaExceededError(`DeepSeek 今日 Token 额度已达上限（${status.byProvider.deepseek.todayTokens} / ${q.deepseekDailyTokenLimit}），可切换其他可用老师或明日再试。`);
+    }
+    if (q.deepseekMonthlyTokenLimit !== null && provMonthUsed >= q.deepseekMonthlyTokenLimit) {
+      throw new AiQuotaExceededError(`DeepSeek 本月 Token 额度已达上限（${status.byProvider.deepseek.monthTokens} / ${q.deepseekMonthlyTokenLimit}）。`);
+    }
+  } else if (prov === 'gemini') {
+    if (q.geminiDailyTokenLimit !== null && provTodayUsed >= q.geminiDailyTokenLimit) {
+      throw new AiQuotaExceededError(`Gemini 今日 Token 额度已达上限（${status.byProvider.gemini.todayTokens} / ${q.geminiDailyTokenLimit}），可切换其他可用老师或明日再试。`);
+    }
+    if (q.geminiMonthlyTokenLimit !== null && provMonthUsed >= q.geminiMonthlyTokenLimit) {
+      throw new AiQuotaExceededError(`Gemini 本月 Token 额度已达上限（${status.byProvider.gemini.monthTokens} / ${q.geminiMonthlyTokenLimit}）。`);
+    }
+  }
+
+  // Global hard quota checks
   const effectiveTodayTokens = status.todayTokens + status.reservedTokens;
   const effectiveMonthTokens = status.monthTokens + status.reservedTokens;
   const effectiveTodayCost = status.todayCost + status.reservedCost;
@@ -544,15 +682,16 @@ export function reserveUserQuota(params: {
   }
 
   const reserveTokens = Math.max(256, Math.min(4096, params.estimatedReserveTokens || 1024));
-  const pricing = findModelPricing(modelName);
-  const reserveCost = pricing ? (reserveTokens * pricing.outputPer1M) / 1_000_000 : 0;
+  const pricing = findModelPricing(modelName, prov);
+  const reserveCostCny = pricing && pricing.currency === 'CNY' ? (reserveTokens * pricing.outputPer1M) / 1_000_000 : 0;
 
   const reservationId = uid();
   activeReservations.set(reservationId, {
     id: reservationId,
     userId,
+    providerId: prov,
     reservedTokens: reserveTokens,
-    reservedCost: reserveCost,
+    reservedCostCny: reserveCostCny,
     createdAt: Date.now(),
   });
 
@@ -575,11 +714,13 @@ export function recordAiUsageLog(params: {
   feature: AiFeatureKey;
   courseId?: string | null;
   questionId?: string | null;
+  conversationId?: string | null;
   jobId?: string | null;
   providerRequestId?: string;
   isStream: boolean;
   attemptNo?: number;
   rawUsage?: unknown;
+  normalizedUsage?: ParsedProviderUsage;
   status: 'success' | 'error' | 'aborted' | 'timeout';
   errorMessage?: string;
   durationMs: number;
@@ -587,20 +728,26 @@ export function recordAiUsageLog(params: {
   const logId = uid();
   const now = nowIso();
   const { date: shanghaiDate, month: shanghaiMonth } = getShanghaiDateParts();
-  const parsed = extractProviderUsage(params.rawUsage);
-  const pricing = findModelPricing(params.model);
-  const { estimatedCost, currency, pricingSnapshot } = calculateCostAndSnapshot(parsed, pricing, params.model);
+  const parsed = params.normalizedUsage ?? extractProviderUsage(params.rawUsage);
+  const pricing = findModelPricing(params.model, params.provider);
+  const { estimatedCost, currency, pricingSnapshot } = calculateCostAndSnapshot(
+    parsed,
+    pricing,
+    params.model,
+    params.provider
+  );
 
   withDbRetry(() => {
     db.prepare(`
       INSERT OR IGNORE INTO ai_usage_logs (
-        id, user_id, provider, model, feature, course_id, question_id,
+        id, user_id, provider, model, feature, course_id, question_id, conversation_id,
         request_id, provider_request_id, job_id, is_stream, attempt_no,
         prompt_tokens, completion_tokens, total_tokens,
         cache_hit_tokens, cache_miss_tokens, reasoning_tokens,
         estimated_cost, currency, pricing_snapshot, usage_source,
+        raw_usage_json, modality_tokens_json,
         status, error_message, duration_ms, shanghai_date, shanghai_month, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       logId,
       params.userId ?? null,
@@ -609,6 +756,7 @@ export function recordAiUsageLog(params: {
       params.feature,
       params.courseId ?? null,
       params.questionId ?? null,
+      params.conversationId ?? null,
       params.requestId,
       params.providerRequestId || '',
       params.jobId ?? null,
@@ -624,6 +772,8 @@ export function recordAiUsageLog(params: {
       currency,
       JSON.stringify(pricingSnapshot),
       parsed.usageSource,
+      JSON.stringify(parsed.rawUsage || {}),
+      JSON.stringify(parsed.modalityTokens || {}),
       params.status,
       (params.errorMessage || '').slice(0, 500),
       Math.max(0, Math.round(params.durationMs)),
@@ -637,6 +787,7 @@ export function recordAiUsageLog(params: {
     logId,
     requestId: params.requestId,
     providerRequestId: params.providerRequestId || '',
+    provider: params.provider,
     model: params.model,
     feature: params.feature,
     promptTokens: parsed.promptTokens,
@@ -645,6 +796,7 @@ export function recordAiUsageLog(params: {
     cacheHitTokens: parsed.cacheHitTokens,
     cacheMissTokens: parsed.cacheMissTokens,
     reasoningTokens: parsed.reasoningTokens,
+    modalityTokens: parsed.modalityTokens,
     estimatedCost,
     currency,
     usageSource: parsed.usageSource,

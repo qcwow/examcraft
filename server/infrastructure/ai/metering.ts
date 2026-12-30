@@ -6,6 +6,9 @@ export {
   recordAiUsageLog,
   detectProviderFromUrl,
   findModelPricing,
+  getUserQuotaConfig,
+  getUserQuotaStatus,
+  listModelPricings,
   type AiUsageContext,
   type RecordedUsageSummary,
 } from '../../services/aiMetering.ts';

@@ -27,8 +27,11 @@ export const examApi = {
     api.post<{ isPaused: boolean; remainingSeconds: number | null; expiresAt: string | null }>(`/api/exams/${examId}/resume`, {}),
   saveProgress: (examId: string, payload: SaveProgressPayload) =>
     api.put<SaveProgressResponse>(`/api/exams/${examId}/progress`, payload),
-  submit: (examId: string, items: Array<Record<string, unknown>>) =>
-    api.post<Record<string, unknown>>(`/api/exams/${examId}/submit`, { items }),
+  submit: (examId: string, items: Array<Record<string, unknown>>, draftVersion?: number) =>
+    api.post<Record<string, unknown>>(
+      `/api/exams/${examId}/submit`,
+      draftVersion !== undefined ? { items, draftVersion } : { items }
+    ),
   regrade: (examId: string, itemId?: string) =>
     api.post<Record<string, unknown>>(`/api/exams/${examId}/regrade`, itemId ? { itemId } : {}),
   manualGradeItem: (examId: string, itemId: string, earnedScore: number, comment?: string) =>

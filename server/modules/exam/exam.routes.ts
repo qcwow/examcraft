@@ -118,11 +118,20 @@ router.put('/:id/progress', (req, res, next) => {
 router.post('/:id/submit', async (req, res, next) => {
   try {
     const userId = getReqUserId(req);
-    const { items } = (req.body || {}) as {
+    const { items, draftVersion } = (req.body || {}) as {
       items?: Array<{ id: string; userAnswer?: string; flagged?: boolean; userImageData?: string; userDiagramCode?: string }>;
+      draftVersion?: number;
     };
-    res.json(await submitExamForUser(userId, req.params.id, items));
+    res.json(
+      await submitExamForUser(userId, req.params.id, items, {
+        draftVersion: typeof draftVersion === 'number' ? draftVersion : undefined,
+      })
+    );
   } catch (err) {
+    if (err instanceof HttpError && (err as HttpError & { conflictPayload?: Record<string, unknown> }).conflictPayload) {
+      res.status(err.statusCode).json((err as HttpError & { conflictPayload?: Record<string, unknown> }).conflictPayload);
+      return;
+    }
     next(err);
   }
 });

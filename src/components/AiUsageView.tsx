@@ -32,6 +32,26 @@ interface QuotaConfig {
   allowBatchGenerate: boolean;
   allowFullMockAi: boolean;
   allowHighCostModel: boolean;
+  allowDeepSeek?: boolean;
+  allowGemini?: boolean;
+  deepseekDailyTokenLimit?: number | null;
+  deepseekMonthlyTokenLimit?: number | null;
+  geminiDailyTokenLimit?: number | null;
+  geminiMonthlyTokenLimit?: number | null;
+}
+
+interface ProviderBreakdownItem {
+  provider: string;
+  label: string;
+  calls: number;
+  failedCalls: number;
+  unknownCalls: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  cacheHitTokens: number;
+  reasoningTokens: number;
+  costByCurrency: Record<string, number>;
 }
 
 interface QuotaWarning {
@@ -103,12 +123,15 @@ interface AdminOverviewData {
   kpi: {
     todayTokens: number;
     todayCost: number;
+    todayCostByCurrency?: Record<string, number>;
     todayCalls: number;
     monthTokens: number;
     monthCost: number;
+    monthCostByCurrency?: Record<string, number>;
     monthCalls: number;
     allTimeTokens: number;
     allTimeCost: number;
+    allTimeCostByCurrency?: Record<string, number>;
     allTimeCalls: number;
   };
   filteredSummary: {
@@ -127,7 +150,9 @@ interface AdminOverviewData {
     reasoningTokens: number;
     cacheHitRate: number;
     estimatedCost: number;
+    costByCurrency?: Record<string, number>;
   };
+  byProvider?: ProviderBreakdownItem[];
   usersBreakdown: Array<{
     userId: string;
     username: string;
@@ -139,8 +164,13 @@ interface AdminOverviewData {
     promptTokens: number;
     completionTokens: number;
     totalTokens: number;
+    deepseekTokens?: number;
+    geminiTokens?: number;
     cacheHitTokens: number;
     estimatedCost: number;
+    costByCurrency?: Record<string, number>;
+    deepseekCostByCurrency?: Record<string, number>;
+    geminiCostByCurrency?: Record<string, number>;
     tokenSharePercent: number;
     costSharePercent: number;
     avgCostPerCall: number;
@@ -153,16 +183,19 @@ interface AdminOverviewData {
     promptTokens: number;
     completionTokens: number;
     totalTokens: number;
+    deepseekTokens?: number;
+    geminiTokens?: number;
     cacheHitTokens: number;
     estimatedCost: number;
   }>;
-  byFeature: Array<{ feature: string; label: string; calls: number; totalTokens: number; estimatedCost: number }>;
-  byCourse: Array<{ courseId: string; courseName: string; calls: number; totalTokens: number; estimatedCost: number }>;
-  byModel: Array<{ model: string; calls: number; totalTokens: number; estimatedCost: number }>;
+  byFeature: Array<{ feature: string; label: string; calls: number; totalTokens: number; estimatedCost: number; costByCurrency?: Record<string, number> }>;
+  byCourse: Array<{ courseId: string; courseName: string; calls: number; totalTokens: number; estimatedCost: number; costByCurrency?: Record<string, number> }>;
+  byModel: Array<{ provider?: string; model: string; currency?: string; calls: number; totalTokens: number; estimatedCost: number }>;
   recentLogs: UsageLogItem[];
   filterOptions: {
     users: Array<{ id: string; username: string; display_name: string; role: string }>;
     courses: Array<{ id: string; name: string }>;
+    providers?: Array<{ key: string; label: string }>;
     models: string[];
     features: Array<{ key: string; label: string }>;
   };
@@ -180,18 +213,23 @@ interface PersonalUsageData {
     totalTokens: number;
     cacheHitTokens: number;
     estimatedCost: number;
+    costByCurrency?: Record<string, number>;
+    byProvider?: ProviderBreakdownItem[];
   };
   month: {
     calls: number;
     unknownCalls: number;
     totalTokens: number;
     estimatedCost: number;
+    costByCurrency?: Record<string, number>;
+    byProvider?: ProviderBreakdownItem[];
   };
   allTime: {
     calls: number;
     unknownCalls: number;
     totalTokens: number;
     estimatedCost: number;
+    costByCurrency?: Record<string, number>;
   };
   quotaStatus: QuotaStatus;
   byFeature: Array<{ feature: string; label: string; calls: number; totalTokens: number; estimatedCost: number }>;
@@ -231,6 +269,17 @@ function fmtCost(c: number | null | undefined, currency = 'CNY'): string {
   if (c === 0) return `${sym}0.0000`;
   if (c < 0.01) return `${sym}${c.toFixed(5)}`;
   return `${sym}${c.toFixed(4)}`;
+}
+
+/** Formats multi-currency costs separately (CNY & USD are NEVER naively summed). */
+function fmtMultiCurrency(map?: Record<string, number>, fallbackCost?: number): string {
+  if (map && Object.keys(map).length > 0) {
+    const entries = Object.entries(map).filter(([, v]) => Number.isFinite(v));
+    if (entries.length > 0) {
+      return entries.map(([cur, val]) => fmtCost(val, cur)).join(' + ');
+    }
+  }
+  return fmtCost(fallbackCost ?? 0, 'CNY');
 }
 
 const MiniTrendSvg: React.FC<{
@@ -314,6 +363,7 @@ export const AiUsageView: React.FC<AiUsageViewProps> = ({ isAdmin }) => {
   const [endDate, setEndDate] = useState('');
   const [filterUserId, setFilterUserId] = useState('all');
   const [filterCourseId, setFilterCourseId] = useState('all');
+  const [filterProvider, setFilterProvider] = useState('all');
   const [filterModel, setFilterModel] = useState('all');
   const [filterFeature, setFilterFeature] = useState('all');
   const [sortBy, setSortBy] = useState<'totalTokens' | 'estimatedCost' | 'calls'>('totalTokens');
@@ -353,11 +403,12 @@ export const AiUsageView: React.FC<AiUsageViewProps> = ({ isAdmin }) => {
     if (range === 'custom' && endDate) p.set('endDate', endDate);
     if (filterUserId !== 'all') p.set('userId', filterUserId);
     if (filterCourseId !== 'all') p.set('courseId', filterCourseId);
+    if (filterProvider !== 'all') p.set('provider', filterProvider);
     if (filterModel !== 'all') p.set('model', filterModel);
     if (filterFeature !== 'all') p.set('feature', filterFeature);
     p.set('sortBy', sortBy);
     return p.toString();
-  }, [range, startDate, endDate, filterUserId, filterCourseId, filterModel, filterFeature, sortBy]);
+  }, [range, startDate, endDate, filterUserId, filterCourseId, filterProvider, filterModel, filterFeature, sortBy]);
 
   const loadPersonal = async () => {
     setLoading(true);
@@ -414,6 +465,24 @@ export const AiUsageView: React.FC<AiUsageViewProps> = ({ isAdmin }) => {
           allowBatchGenerate: item.quota.allowBatchGenerate,
           allowFullMockAi: item.quota.allowFullMockAi,
           allowHighCostModel: item.quota.allowHighCostModel,
+          allowDeepSeek: item.quota.allowDeepSeek !== false,
+          allowGemini: item.quota.allowGemini !== false,
+          deepseekDailyTokenLimit:
+            item.quota.deepseekDailyTokenLimit !== null && item.quota.deepseekDailyTokenLimit !== undefined
+              ? String(item.quota.deepseekDailyTokenLimit)
+              : '',
+          deepseekMonthlyTokenLimit:
+            item.quota.deepseekMonthlyTokenLimit !== null && item.quota.deepseekMonthlyTokenLimit !== undefined
+              ? String(item.quota.deepseekMonthlyTokenLimit)
+              : '',
+          geminiDailyTokenLimit:
+            item.quota.geminiDailyTokenLimit !== null && item.quota.geminiDailyTokenLimit !== undefined
+              ? String(item.quota.geminiDailyTokenLimit)
+              : '',
+          geminiMonthlyTokenLimit:
+            item.quota.geminiMonthlyTokenLimit !== null && item.quota.geminiMonthlyTokenLimit !== undefined
+              ? String(item.quota.geminiMonthlyTokenLimit)
+              : '',
         };
       }
       setQuotaDrafts(drafts);
@@ -490,6 +559,12 @@ export const AiUsageView: React.FC<AiUsageViewProps> = ({ isAdmin }) => {
         allowBatchGenerate: Boolean(d.allowBatchGenerate),
         allowFullMockAi: Boolean(d.allowFullMockAi),
         allowHighCostModel: Boolean(d.allowHighCostModel),
+        allowDeepSeek: d.allowDeepSeek !== false,
+        allowGemini: d.allowGemini !== false,
+        deepseekDailyTokenLimit: d.deepseekDailyTokenLimit === '' ? null : Number(d.deepseekDailyTokenLimit),
+        deepseekMonthlyTokenLimit: d.deepseekMonthlyTokenLimit === '' ? null : Number(d.deepseekMonthlyTokenLimit),
+        geminiDailyTokenLimit: d.geminiDailyTokenLimit === '' ? null : Number(d.geminiDailyTokenLimit),
+        geminiMonthlyTokenLimit: d.geminiMonthlyTokenLimit === '' ? null : Number(d.geminiMonthlyTokenLimit),
       });
       showToast('用户 AI 额度与权限已更新');
       await loadQuotas();
@@ -547,21 +622,31 @@ export const AiUsageView: React.FC<AiUsageViewProps> = ({ isAdmin }) => {
           </div>
 
           <div className="rounded-2xl border border-slate-200 bg-white p-4">
-            <div className="text-xs font-semibold text-slate-500">今日 / 本月预估费用</div>
-            <div className="mt-1.5 text-xl font-extrabold text-emerald-700">
-              {fmtCost(personal.today.estimatedCost)} <span className="text-xs font-normal text-slate-400">/</span>{' '}
-              {fmtCost(personal.month.estimatedCost)}
+            <div className="text-xs font-semibold text-slate-500">今日 / 本月预估费用（分币种）</div>
+            <div className="mt-1.5 text-base font-extrabold text-emerald-700">
+              {fmtMultiCurrency(personal.today.costByCurrency, personal.today.estimatedCost)}{' '}
+              <span className="text-xs font-normal text-slate-400">/</span>{' '}
+              {fmtMultiCurrency(personal.month.costByCurrency, personal.month.estimatedCost)}
             </div>
             <div className="mt-1 text-[11px] text-slate-500">
-              {qs.remainingDailyCost !== null ? `今日剩余 ${fmtCost(qs.remainingDailyCost)}` : '系统内部参考估算，非官方账单'}
+              {qs.remainingDailyCost !== null ? `今日剩余 ${fmtCost(qs.remainingDailyCost)}` : '人民币与美元分别展示，不混加'}
             </div>
           </div>
 
           <div className="rounded-2xl border border-slate-200 bg-white p-4">
-            <div className="text-xs font-semibold text-slate-500">累计消耗 & 权限状态</div>
-            <div className="mt-1.5 text-xl font-extrabold text-slate-900">{fmtNum(personal.allTime.totalTokens)}</div>
-            <div className="mt-1 text-[11px] text-slate-500">
-              累计预估 {fmtCost(personal.allTime.estimatedCost)} · 未知用量 {personal.allTime.unknownCalls} 次
+            <div className="text-xs font-semibold text-slate-500">今日分服务商消耗</div>
+            <div className="mt-1.5 space-y-1 text-xs">
+              {(['deepseek', 'gemini'] as const).map((pid) => {
+                const hit = personal.today.byProvider?.find((x) => x.provider === pid);
+                return (
+                  <div key={pid} className="flex items-center justify-between">
+                    <span className="font-bold text-slate-700">{pid === 'gemini' ? 'Gemini' : 'DeepSeek'}</span>
+                    <span className="font-mono text-slate-600">
+                      {fmtNum(hit?.totalTokens || 0)} Tok · {fmtMultiCurrency(hit?.costByCurrency, 0)}
+                    </span>
+                  </div>
+                );
+              })}
             </div>
           </div>
         </div>
@@ -756,23 +841,29 @@ export const AiUsageView: React.FC<AiUsageViewProps> = ({ isAdmin }) => {
           {/* Global KPI Row */}
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
             <div className="rounded-2xl border border-slate-200 bg-white p-4">
-              <div className="text-[11px] font-semibold text-slate-500">今日 Token / 预估费用</div>
+              <div className="text-[11px] font-semibold text-slate-500">今日 Token / 分币种预估</div>
               <div className="mt-1 text-xl font-extrabold text-slate-900">{fmtNum(overview.kpi.todayTokens)}</div>
-              <div className="mt-0.5 text-xs font-bold text-emerald-700">{fmtCost(overview.kpi.todayCost)}</div>
+              <div className="mt-0.5 text-xs font-bold text-emerald-700">
+                {fmtMultiCurrency(overview.kpi.todayCostByCurrency, overview.kpi.todayCost)}
+              </div>
               <div className="text-[11px] text-slate-400">{overview.kpi.todayCalls} 次上游调用</div>
             </div>
 
             <div className="rounded-2xl border border-slate-200 bg-white p-4">
-              <div className="text-[11px] font-semibold text-slate-500">本月 Token / 预估费用</div>
+              <div className="text-[11px] font-semibold text-slate-500">本月 Token / 分币种预估</div>
               <div className="mt-1 text-xl font-extrabold text-indigo-700">{fmtNum(overview.kpi.monthTokens)}</div>
-              <div className="mt-0.5 text-xs font-bold text-emerald-700">{fmtCost(overview.kpi.monthCost)}</div>
+              <div className="mt-0.5 text-xs font-bold text-emerald-700">
+                {fmtMultiCurrency(overview.kpi.monthCostByCurrency, overview.kpi.monthCost)}
+              </div>
               <div className="text-[11px] text-slate-400">{overview.kpi.monthCalls} 次上游调用</div>
             </div>
 
             <div className="rounded-2xl border border-slate-200 bg-white p-4">
-              <div className="text-[11px] font-semibold text-slate-500">累计 Token / 预估费用</div>
+              <div className="text-[11px] font-semibold text-slate-500">累计 Token / 分币种预估</div>
               <div className="mt-1 text-xl font-extrabold text-slate-900">{fmtNum(overview.kpi.allTimeTokens)}</div>
-              <div className="mt-0.5 text-xs font-bold text-emerald-700">{fmtCost(overview.kpi.allTimeCost)}</div>
+              <div className="mt-0.5 text-xs font-bold text-emerald-700">
+                {fmtMultiCurrency(overview.kpi.allTimeCostByCurrency, overview.kpi.allTimeCost)}
+              </div>
               <div className="text-[11px] text-slate-400">{overview.kpi.allTimeCalls} 次上游调用</div>
             </div>
 
@@ -880,6 +971,16 @@ export const AiUsageView: React.FC<AiUsageViewProps> = ({ isAdmin }) => {
             </select>
 
             <select
+              value={filterProvider}
+              onChange={(e) => setFilterProvider(e.target.value)}
+              className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium"
+            >
+              <option value="all">全部服务商</option>
+              <option value="deepseek">DeepSeek</option>
+              <option value="gemini">Google Gemini</option>
+            </select>
+
+            <select
               value={filterModel}
               onChange={(e) => setFilterModel(e.target.value)}
               className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium"
@@ -898,6 +999,54 @@ export const AiUsageView: React.FC<AiUsageViewProps> = ({ isAdmin }) => {
       {/* ADMIN OVERVIEW CHARTS */}
       {isAdmin && subTab === 'overview' && overview && (
         <div className="space-y-4">
+          {/* Dual-Provider Breakdown (DeepSeek vs Google Gemini — multi-currency separated) */}
+          <div className="grid gap-3 sm:grid-cols-2">
+            {(['deepseek', 'gemini'] as const).map((pid) => {
+              const pData = overview.byProvider?.find((x) => x.provider === pid);
+              const isGemini = pid === 'gemini';
+              return (
+                <div
+                  key={pid}
+                  className={`rounded-2xl border p-4 bg-white ${
+                    isGemini ? 'border-sky-200/80' : 'border-indigo-200/80'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`inline-flex h-7 w-7 items-center justify-center rounded-lg text-[11px] font-black text-white ${
+                          isGemini ? 'bg-sky-500' : 'bg-indigo-600'
+                        }`}
+                      >
+                        {isGemini ? 'GM' : 'DS'}
+                      </span>
+                      <div>
+                        <div className="text-sm font-extrabold text-slate-900">
+                          {isGemini ? 'Google Gemini 消耗' : 'DeepSeek 消耗'}
+                        </div>
+                        <div className="text-[11px] text-slate-400">
+                          筛选期调用 {pData?.calls ?? 0} 次 · 失败 {pData?.failedCalls ?? 0} 次
+                        </div>
+                      </div>
+                    </div>
+                    <div className="text-right">
+                      <div className="text-lg font-extrabold text-slate-900">{fmtNum(pData?.totalTokens ?? 0)}</div>
+                      <div className={`text-xs font-bold ${isGemini ? 'text-sky-700' : 'text-emerald-700'}`}>
+                        {fmtMultiCurrency(pData?.costByCurrency, 0)}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="mt-2.5 flex flex-wrap gap-3 text-[11px] text-slate-500 border-t border-slate-100 pt-2">
+                    <span>输入 {fmtNum(pData?.promptTokens ?? 0)}</span>
+                    <span>输出 {fmtNum(pData?.completionTokens ?? 0)}</span>
+                    <span>缓存命中 {fmtNum(pData?.cacheHitTokens ?? 0)}</span>
+                    <span>推理 {fmtNum(pData?.reasoningTokens ?? 0)}</span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
           <div className="grid gap-4 lg:grid-cols-2">
             <div className="rounded-2xl border border-slate-200 bg-white p-4">
               <div className="mb-2 flex items-center justify-between">
@@ -1122,11 +1271,11 @@ export const AiUsageView: React.FC<AiUsageViewProps> = ({ isAdmin }) => {
                     <tr className="border-b border-slate-200 text-slate-500">
                       <th className="py-2 pr-3">用户名</th>
                       <th className="py-2 pr-3">调用次数</th>
-                      <th className="py-2 pr-3">输入 Token</th>
-                      <th className="py-2 pr-3">输出 Token</th>
+                      <th className="py-2 pr-3">DeepSeek Token</th>
+                      <th className="py-2 pr-3">Gemini Token</th>
                       <th className="py-2 pr-3">总 Token</th>
-                      <th className="py-2 pr-3">缓存命中</th>
-                      <th className="py-2 pr-3">预估费用</th>
+                      <th className="py-2 pr-3">DeepSeek 预估</th>
+                      <th className="py-2 pr-3">Gemini 预估</th>
                       <th className="py-2 pr-3">占比</th>
                       <th className="py-2 pr-3">最后使用时间</th>
                       <th className="py-2">明细</th>
@@ -1147,11 +1296,15 @@ export const AiUsageView: React.FC<AiUsageViewProps> = ({ isAdmin }) => {
                           <span className="font-semibold">{u.calls}</span>
                           {u.failedCalls > 0 && <span className="ml-1 text-rose-600">({u.failedCalls}失败)</span>}
                         </td>
-                        <td className="py-2.5 pr-3">{fmtNum(u.promptTokens)}</td>
-                        <td className="py-2.5 pr-3">{fmtNum(u.completionTokens)}</td>
-                        <td className="py-2.5 pr-3 font-extrabold text-indigo-700">{fmtNum(u.totalTokens)}</td>
-                        <td className="py-2.5 pr-3 text-emerald-700">{fmtNum(u.cacheHitTokens)}</td>
-                        <td className="py-2.5 pr-3 font-bold text-emerald-700">{fmtCost(u.estimatedCost)}</td>
+                        <td className="py-2.5 pr-3 font-mono text-indigo-700">{fmtNum(u.deepseekTokens ?? 0)}</td>
+                        <td className="py-2.5 pr-3 font-mono text-sky-700">{fmtNum(u.geminiTokens ?? 0)}</td>
+                        <td className="py-2.5 pr-3 font-extrabold text-slate-900">{fmtNum(u.totalTokens)}</td>
+                        <td className="py-2.5 pr-3 font-semibold text-emerald-700">
+                          {fmtMultiCurrency(u.deepseekCostByCurrency, 0)}
+                        </td>
+                        <td className="py-2.5 pr-3 font-semibold text-sky-700">
+                          {fmtMultiCurrency(u.geminiCostByCurrency, 0)}
+                        </td>
                         <td className="py-2.5 pr-3">{u.tokenSharePercent}%</td>
                         <td className="py-2.5 pr-3 whitespace-nowrap text-slate-500">
                           {u.lastUsedAt ? u.lastUsedAt.slice(0, 19).replace('T', ' ') : '-'}
@@ -1540,8 +1693,95 @@ export const AiUsageView: React.FC<AiUsageViewProps> = ({ isAdmin }) => {
                     </div>
                   </div>
 
+                  <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4 text-xs">
+                    <div>
+                      <label className="mb-1 block text-indigo-700">DeepSeek 每日 Token 上限</label>
+                      <input
+                        type="number"
+                        min="0"
+                        placeholder="不限制"
+                        value={String(d.deepseekDailyTokenLimit ?? '')}
+                        onChange={(e) =>
+                          setQuotaDrafts((prev) => ({
+                            ...prev,
+                            [q.userId]: { ...prev[q.userId], deepseekDailyTokenLimit: e.target.value },
+                          }))
+                        }
+                        className="w-full rounded-lg border border-indigo-200 px-2.5 py-1.5"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-indigo-700">DeepSeek 每月 Token 上限</label>
+                      <input
+                        type="number"
+                        min="0"
+                        placeholder="不限制"
+                        value={String(d.deepseekMonthlyTokenLimit ?? '')}
+                        onChange={(e) =>
+                          setQuotaDrafts((prev) => ({
+                            ...prev,
+                            [q.userId]: { ...prev[q.userId], deepseekMonthlyTokenLimit: e.target.value },
+                          }))
+                        }
+                        className="w-full rounded-lg border border-indigo-200 px-2.5 py-1.5"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-sky-700">Gemini 每日 Token 上限</label>
+                      <input
+                        type="number"
+                        min="0"
+                        placeholder="不限制"
+                        value={String(d.geminiDailyTokenLimit ?? '')}
+                        onChange={(e) =>
+                          setQuotaDrafts((prev) => ({
+                            ...prev,
+                            [q.userId]: { ...prev[q.userId], geminiDailyTokenLimit: e.target.value },
+                          }))
+                        }
+                        className="w-full rounded-lg border border-sky-200 px-2.5 py-1.5"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-sky-700">Gemini 每月 Token 上限</label>
+                      <input
+                        type="number"
+                        min="0"
+                        placeholder="不限制"
+                        value={String(d.geminiMonthlyTokenLimit ?? '')}
+                        onChange={(e) =>
+                          setQuotaDrafts((prev) => ({
+                            ...prev,
+                            [q.userId]: { ...prev[q.userId], geminiMonthlyTokenLimit: e.target.value },
+                          }))
+                        }
+                        className="w-full rounded-lg border border-sky-200 px-2.5 py-1.5"
+                      />
+                    </div>
+                  </div>
+
                   <div className="flex flex-wrap items-center justify-between gap-3 pt-1 text-xs">
                     <div className="flex flex-wrap items-center gap-4">
+                      <label className="flex items-center gap-1.5 font-semibold text-indigo-700">
+                        <input
+                          type="checkbox"
+                          checked={d.allowDeepSeek !== false}
+                          onChange={(e) =>
+                            setQuotaDrafts((prev) => ({ ...prev, [q.userId]: { ...prev[q.userId], allowDeepSeek: e.target.checked } }))
+                          }
+                        />
+                        允许 DeepSeek 老师
+                      </label>
+                      <label className="flex items-center gap-1.5 font-semibold text-sky-700">
+                        <input
+                          type="checkbox"
+                          checked={d.allowGemini !== false}
+                          onChange={(e) =>
+                            setQuotaDrafts((prev) => ({ ...prev, [q.userId]: { ...prev[q.userId], allowGemini: e.target.checked } }))
+                          }
+                        />
+                        允许 Gemini 老师
+                      </label>
                       <label className="flex items-center gap-1.5 text-slate-700">
                         <input
                           type="checkbox"
