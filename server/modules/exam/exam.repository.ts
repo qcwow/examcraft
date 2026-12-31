@@ -752,7 +752,7 @@ export function findExamItemQuestionRef(examId: string, itemId: string) {
 export function findExamExportItems(examId: string): Array<Record<string, unknown>> {
   return db
     .prepare(
-      `SELECT ei.idx, ei.max_score, q.type, q.stem, q.options_json, q.answer, q.explanation, q.rubric_json, q.sub_questions_json
+      `SELECT ei.question_id, ei.idx, ei.max_score, q.type, q.stem, q.options_json, q.answer, q.explanation, q.rubric_json, q.sub_questions_json
        FROM exam_items ei
        JOIN questions q ON ei.question_id = q.id
        WHERE ei.exam_id = ?

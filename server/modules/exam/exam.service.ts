@@ -1949,6 +1949,10 @@ export function manualGradeExamItemForUser(
 export function exportExamMarkdownForUser(userId: string, examId: string, includeAnswers: boolean): string {
   const exam = assertExamOwned(examId, userId);
   const items = findExamExportItems(examId);
+  const mediaMap = getQuestionMediaMap(
+    items.map((it) => String(it.question_id)),
+    includeAnswers
+  );
 
   const lines: string[] = [
     `# ${exam.title}`,
@@ -1960,12 +1964,31 @@ export function exportExamMarkdownForUser(userId: string, examId: string, includ
     const typeLabel = QUESTION_TYPE_LABELS[String(it.type)] || String(it.type);
     const opts = safeJsonParse<string[]>(String(it.options_json || '[]'), []);
     const subs = safeJsonParse<Array<{ prompt: string; score: number }>>(String(it.sub_questions_json || '[]'), []);
+    const qMedia = mediaMap.get(String(it.question_id)) || [];
+    const stemMedia = qMedia.filter((m) => m.role === 'stem' || m.role === 'sub_question');
+    const optionMedia = qMedia.filter((m) => m.role === 'option');
+    const answerMedia = includeAnswers ? qMedia.filter((m) => m.role === 'reference_answer') : [];
+    const explMedia = includeAnswers ? qMedia.filter((m) => m.role === 'explanation') : [];
+
     lines.push(`### ${idx + 1}. 【${typeLabel}】（${it.max_score} 分）`);
     lines.push('');
     lines.push(String(it.stem));
+    if (stemMedia.length > 0) {
+      lines.push('');
+      stemMedia.forEach((m, mi) => {
+        const cap = m.caption || `题干配图 ${mi + 1}`;
+        lines.push(`![${cap}](${m.url})`);
+      });
+    }
     if (opts.length > 0) {
       lines.push('');
-      opts.forEach((o) => lines.push(`- ${o}`));
+      opts.forEach((o, oi) => {
+        lines.push(`- ${o}`);
+        const letter = o.trim().match(/^([A-F])[.、\s]/i)?.[1]?.toUpperCase() || String.fromCharCode(65 + oi);
+        optionMedia
+          .filter((m) => (m.optionKey || '').toUpperCase() === letter)
+          .forEach((m) => lines.push(`  ![选项${letter}配图：${m.caption || ''}](${m.url})`));
+      });
     }
     if (subs.length > 0) {
       lines.push('');
@@ -1974,9 +1997,21 @@ export function exportExamMarkdownForUser(userId: string, examId: string, includ
     if (includeAnswers) {
       lines.push('');
       lines.push(`**【标准答案】** ${it.answer}`);
+      if (answerMedia.length > 0) {
+        lines.push('');
+        answerMedia.forEach((m, mi) => {
+          lines.push(`![参考答案图 ${mi + 1}${m.caption ? `：${m.caption}` : ''}](${m.url})`);
+        });
+      }
       if (it.explanation) {
         lines.push('');
         lines.push(`**【解析】** ${it.explanation}`);
+      }
+      if (explMedia.length > 0) {
+        lines.push('');
+        explMedia.forEach((m, mi) => {
+          lines.push(`![解析配图 ${mi + 1}${m.caption ? `：${m.caption}` : ''}](${m.url})`);
+        });
       }
     }
     lines.push('\n---\n');

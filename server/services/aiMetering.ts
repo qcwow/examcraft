@@ -19,6 +19,7 @@ export type AiFeatureKey =
   | 'subjective_grade'
   | 'exam_grade'
   | 'mistake_variant'
+  | 'skim_hint'
   | 'kp_extract'
   | 'material_analyze'
   | 'past_exam_extract'
@@ -45,6 +46,7 @@ export const AI_FEATURE_LABELS: Record<string, string> = {
   subjective_grade: 'AI 主观题批改',
   exam_grade: 'AI 整卷批改与诊断',
   mistake_variant: 'AI 错题变式',
+  skim_hint: 'AI 看刷渐进提示',
   kp_extract: 'AI 知识点提取',
   material_analyze: 'AI 资料与蓝图分析',
   past_exam_extract: 'AI 真题提取',

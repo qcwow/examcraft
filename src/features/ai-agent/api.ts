@@ -90,7 +90,15 @@ export const aiAgentApi = {
   toggleMessageBookmark: (msgId: string) =>
     api.patch<{ isBookmarked: boolean }>(`/api/question-ai/messages/${msgId}/bookmark`),
   addMessageToNote: (msgId: string) =>
-    api.post<{ addedToNote: boolean; noteMarkdown: string }>(`/api/question-ai/messages/${msgId}/add-to-note`),
+    api.post<{
+      addedToNote: boolean;
+      courseId?: string;
+      targetType?: 'question' | 'chapter' | 'kp';
+      targetId?: string;
+      isBookmarked?: boolean;
+      noteMarkdown: string;
+      updatedAt?: string;
+    }>(`/api/question-ai/messages/${msgId}/add-to-note`),
 
   // Global AI Private Teacher & Multi-Provider endpoints
   getTeachers: () => api.get<TeachersStateResponse>('/api/ai-agent/teachers'),
@@ -147,9 +155,15 @@ export const aiAgentApi = {
   toggleGlobalMessageBookmark: (messageId: string) =>
     api.patch<{ isBookmarked: boolean }>(`/api/ai-agent/messages/${encodeURIComponent(messageId)}/bookmark`),
   addGlobalMessageToNote: (messageId: string) =>
-    api.post<{ ok: boolean; targetType: string; targetId: string }>(
-      `/api/ai-agent/messages/${encodeURIComponent(messageId)}/add-to-note`
-    ),
+    api.post<{
+      ok: boolean;
+      courseId?: string;
+      targetType: 'question' | 'chapter' | 'kp';
+      targetId: string;
+      isBookmarked?: boolean;
+      noteMarkdown?: string;
+      updatedAt?: string;
+    }>(`/api/ai-agent/messages/${encodeURIComponent(messageId)}/add-to-note`),
 
   listAvailableTools: () =>
     api.get<{ tools: Array<{ name: string; description: string; permission: string; requiresConfirmation: boolean }> }>(

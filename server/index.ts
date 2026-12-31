@@ -19,6 +19,7 @@ import questionAiRoutes from './routes/questionAi.ts';
 import mediaRoutes from './routes/media.ts';
 import { aiAgentRoutes } from './modules/ai-agent/index.ts';
 import { resumePendingOcrJobs } from './services/ocr.ts';
+import { recoverInterruptedBatchFillJobs } from './services/batchFill.service.ts';
 import { AiQuotaExceededError } from './services/aiMetering.ts';
 import { HttpError } from './services/permissions.ts';
 import { getClientIp, getClientUserAgent, logSecurityAudit } from './services/securityAudit.ts';
@@ -241,4 +242,5 @@ app.listen(PORT, HOST, () => {
   }
   resumePendingOcrJobs();
   startExamGradingRecoveryScheduler();
+  recoverInterruptedBatchFillJobs();
 });

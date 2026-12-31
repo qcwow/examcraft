@@ -6,6 +6,12 @@ import type {
   DrillSessionStateResponse,
   GradeResult,
   Question,
+  QuestionFeedbackIssueType,
+  SkimFilterMode,
+  SkimHintLevel,
+  SkimHintPayload,
+  SkimQuestionRecord,
+  SkimStateResponse,
 } from '../../shared/types';
 
 export interface QuestionBookmarkItem {
@@ -95,9 +101,38 @@ export const drillApi = {
   submitFeedback: (
     questionId: string,
     payload: {
-      issueType: 'wrong_answer' | 'typo' | 'out_of_scope' | 'duplicate' | 'unclear' | 'other';
+      issueType: QuestionFeedbackIssueType;
       description: string;
       suggestedAnswer?: string;
     }
   ) => api.post<{ id: string; status: string }>(`/api/questions/${questionId}/feedback`, payload),
+  getSkimState: (courseId: string) =>
+    api.get<SkimStateResponse>(`/api/questions/course/${courseId}/skim-state`),
+  recordSkimInteraction: (
+    courseId: string,
+    payload: {
+      questionId: string;
+      viewed?: boolean;
+      hintLevel?: 0 | 1 | 2;
+      answerRevealed?: boolean;
+      hasIdea?: boolean;
+      isImportant?: boolean;
+      incrementViewCount?: boolean;
+      thinkingDeltaSeconds?: number;
+      currentQuestionId?: string | null;
+      filterMode?: SkimFilterMode;
+    }
+  ) =>
+    api.put<{ ok: true; roundId: string; roundNo: number; record: SkimQuestionRecord }>(
+      `/api/questions/course/${courseId}/skim-state/record`,
+      payload
+    ),
+  saveSkimMeta: (
+    courseId: string,
+    payload: { currentQuestionId?: string | null; filterMode?: SkimFilterMode }
+  ) => api.put<{ ok: true; roundId: string; updatedAt: string }>(`/api/questions/course/${courseId}/skim-state/meta`, payload),
+  resetSkimRound: (courseId: string, payload?: { filterMode?: SkimFilterMode }) =>
+    api.post<SkimStateResponse>(`/api/questions/course/${courseId}/skim-state/reset`, payload || {}),
+  getSkimHint: (questionId: string, level: SkimHintLevel) =>
+    api.post<SkimHintPayload>(`/api/questions/${questionId}/skim-hint`, { level }),
 };

@@ -401,7 +401,7 @@ export const geminiProviderAdapter: AiProviderAdapter = {
     const body = buildGeminiBody(req);
     const timeoutMs = req.timeoutMs ?? 120000;
 
-    const { response, attemptNo, attemptStarted } = await fetchGeminiWithRetry(
+    let { response, attemptNo, attemptStarted } = await fetchGeminiWithRetry(
       url,
       () => ({
         method: 'POST',
@@ -418,7 +418,38 @@ export const geminiProviderAdapter: AiProviderAdapter = {
       onFailedAttempt
     );
 
-    const rawText = await response.text();
+    let rawText = await response.text();
+    // Graceful degradation when a Gemini model does not support responseMimeType=application/json
+    if (
+      !response.ok &&
+      req.jsonMode &&
+      response.status === 400 &&
+      /response_mime_type|responseMimeType|json mode|unsupported|mime/i.test(rawText)
+    ) {
+      const genCfg = body.generationConfig as Record<string, unknown> | undefined;
+      if (genCfg) delete genCfg.responseMimeType;
+      const retryRes = await fetchGeminiWithRetry(
+        url,
+        () => ({
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': req.runtime.apiKey,
+            ...buildGatewayAuthHeaders(req.runtime.gatewayToken),
+          },
+          body: JSON.stringify(body),
+          signal: buildCombinedSignal(timeoutMs, req.signal),
+        }),
+        req.runtime.apiKey,
+        req.signal,
+        onFailedAttempt
+      );
+      response = retryRes.response;
+      attemptNo = retryRes.attemptNo;
+      attemptStarted = retryRes.attemptStarted;
+      rawText = await response.text();
+    }
+
     if (!response.ok) {
       throw new Error(
         sanitizeProviderError(`Gemini 接口请求失败 (${response.status}): ${rawText}`, req.runtime.apiKey, [

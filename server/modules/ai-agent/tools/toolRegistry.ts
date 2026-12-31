@@ -265,6 +265,7 @@ export const AGENT_TOOLS: readonly AgentToolDefinition[] = [
         targetId: { type: 'string' },
         isBookmarked: { type: 'boolean' },
         noteMarkdown: { type: 'string' },
+        mode: { type: 'string', enum: ['append', 'replace'], default: 'append' },
       },
     },
     execute: (ctx, args) => {
@@ -274,6 +275,7 @@ export const AGENT_TOOLS: readonly AgentToolDefinition[] = [
         targetId: String(args.targetId),
         isBookmarked: typeof args.isBookmarked === 'boolean' ? args.isBookmarked : undefined,
         noteMarkdown: typeof args.noteMarkdown === 'string' ? args.noteMarkdown : undefined,
+        mode: args.mode === 'replace' ? 'replace' : 'append',
       });
     },
   },

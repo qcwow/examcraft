@@ -418,9 +418,11 @@ export const MistakesView: React.FC<MistakesViewProps> = ({
                       <div className="font-bold text-rose-700 mb-1">最近错误作答</div>
                       <RichContent content={m.lastUserAnswer || '（未作答）'} />
                     </div>
-                    <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-3.5">
+                    <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-3.5 space-y-2">
                       <div className="font-bold text-emerald-700 mb-1">标准答案</div>
                       <RichContent content={m.question.answer || ''} />
+                      <QuestionMedia media={m.question.media} role="reference_answer" compact />
+                      <QuestionMedia media={m.question.media} role="explanation" compact />
                     </div>
                   </div>
                 )}
@@ -477,6 +479,16 @@ export const MistakesView: React.FC<MistakesViewProps> = ({
             </div>
             <div className="p-6 overflow-y-auto space-y-4">
               <RichContent content={variantModalQ.stem} />
+              <QuestionMedia
+                media={variantModalQ.media}
+                role={['stem', 'option', 'sub_question']}
+                hideAnswerMedia={!showVariantAns}
+                compact
+              />
+              {variantModalQ.needsImage &&
+                !(variantModalQ.media || []).some(
+                  (x) => x.role === 'stem' || x.role === 'option' || x.role === 'sub_question'
+                ) && <MissingImageNotice reason={variantModalQ.missingImageReason} />}
               {!showVariantAns ? (
                 <button
                   onClick={() => setShowVariantAns(true)}
@@ -488,7 +500,9 @@ export const MistakesView: React.FC<MistakesViewProps> = ({
                 <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 space-y-2 text-sm">
                   <div className="font-bold text-emerald-800">标准答案：</div>
                   <RichContent content={variantModalQ.answer || ''} />
+                  <QuestionMedia media={variantModalQ.media} role="reference_answer" compact />
                   {variantModalQ.explanation && <RichContent content={variantModalQ.explanation} className="text-xs pt-2" />}
+                  <QuestionMedia media={variantModalQ.media} role="explanation" compact />
                 </div>
               )}
             </div>

@@ -220,15 +220,45 @@ interface ChoiceGradeImpactPreview {
 
 interface BatchJob {
   id: string;
-  status: string;
+  jobType?: string;
+  status: 'pending' | 'running' | 'pausing' | 'paused' | 'partial_completed' | 'completed' | 'failed' | 'cancelled' | string;
   totalItems: number;
   completedItems: number;
+  remainingItems?: number;
   failedItems: number;
+  failedAttempts?: number;
+  currentBatch?: number;
+  estimatedTotalBatches?: number;
   estimatedTokens: number;
-  estimatedCostCny: number;
+  estimatedCostCny: number | null;
+  estimatedCostUsd?: number | null;
+  estimatedCostAvailable?: boolean;
+  actualTokens?: number;
+  actualCost?: number;
+  currency?: string;
+  provider?: string;
+  config?: { items?: Array<{ type: string; count: number; kpName?: string }>; batchSize?: number };
   errorMessage: string;
-  progress: { cursor?: number; logs?: string[] };
+  progress: {
+    cursor?: number;
+    currentBatch?: number;
+    estimatedTotalBatches?: number;
+    failedAttempts?: number;
+    skippedDuplicates?: number;
+    logs?: string[];
+  };
 }
+
+const GAP_FILL_STATUS_META: Record<string, { label: string; cls: string }> = {
+  pending: { label: '等待中', cls: 'bg-slate-100 text-slate-600 border border-slate-200' },
+  running: { label: '生成中', cls: 'bg-indigo-50 text-indigo-700 border border-indigo-200' },
+  pausing: { label: '暂停中', cls: 'bg-amber-50 text-amber-700 border border-amber-200' },
+  paused: { label: '已暂停', cls: 'bg-amber-100/80 text-amber-800 border border-amber-300' },
+  partial_completed: { label: '部分完成', cls: 'bg-sky-50 text-sky-700 border border-sky-200' },
+  failed: { label: '失败', cls: 'bg-rose-50 text-rose-700 border border-rose-200' },
+  completed: { label: '已完成', cls: 'bg-emerald-50 text-emerald-700 border border-emerald-200' },
+  cancelled: { label: '已取消', cls: 'bg-slate-200 text-slate-600 border border-slate-300' },
+};
 
 interface KnowledgeMapViewProps {
   course: Course;
@@ -266,6 +296,7 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
   const [scopeRules, setScopeRules] = useState<ScopeRule[]>([]);
   const [health, setHealth] = useState<BankHealth | null>(null);
   const [jobs, setJobs] = useState<BatchJob[]>([]);
+  const [jobBusyId, setJobBusyId] = useState<string | null>(null);
   const [filter, setFilter] = useState<string>('all');
   const [busy, setBusy] = useState<string | null>(null);
   const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -296,13 +327,25 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
     loadAll().catch(() => {});
   }, [course.id]);
 
-  // Poll batch jobs while running
-  const hasRunningJob = jobs.some((j) => j.status === 'running' || j.status === 'pending');
+  // Poll batch jobs while running/pausing/pending, and auto-refresh matrix + health when they finish!
+  const hasRunningJob = jobs.some((j) => j.status === 'running' || j.status === 'pending' || j.status === 'pausing');
   useEffect(() => {
     if (!hasRunningJob) return;
     const t = setInterval(() => {
-      masteryApi.getBatchJobs<BatchJob>(course.id).then(setJobs).catch(() => {});
-    }, 3000);
+      masteryApi
+        .getBatchJobs<BatchJob>(course.id)
+        .then((nextJobs) => {
+          setJobs(nextJobs);
+          const stillActive = nextJobs.some(
+            (j) => j.status === 'running' || j.status === 'pending' || j.status === 'pausing'
+          );
+          if (!stillActive) {
+            void loadAll();
+            onRefreshCourse();
+          }
+        })
+        .catch(() => {});
+    }, 2500);
     return () => clearInterval(t);
   }, [hasRunningJob, course.id]);
 
@@ -1487,55 +1530,164 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
             </div>
           )}
 
-          {/* Resumable Batch Jobs Panel */}
+          {/* Resumable Batch Jobs Panel (gap_fill only; strictly separate from kp_smart_match) */}
           {jobs.length > 0 && (
-            <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-3">
-              <h3 className="text-sm font-bold text-slate-900">批量补题任务与断点续传记录</h3>
-              <div className="space-y-2">
-                {jobs.map((j) => (
-                  <div key={j.id} className="rounded-xl border border-slate-200 p-3.5 text-xs space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <span className="font-bold text-slate-800">补题任务 {j.id.slice(0, 8)}</span>
-                        <span className="rounded bg-slate-100 px-2 py-0.5 font-semibold">{j.status}</span>
-                        <span className="text-slate-500">
-                          进度 {j.completedItems}/{j.totalItems}（失败 {j.failedItems}）· 预估 ¥{j.estimatedCostCny}
-                        </span>
+            <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-bold text-slate-900">批量补题任务与断点续传记录</h3>
+                <span className="text-[11px] text-slate-400">仅展示补题任务（知识点智能匹配请在「关联管理」页查看）</span>
+              </div>
+              <div className="space-y-2.5">
+                {jobs.map((j) => {
+                  const statusMeta = GAP_FILL_STATUS_META[j.status] || {
+                    label: j.status,
+                    cls: 'bg-slate-100 text-slate-700',
+                  };
+                  const remaining = j.remainingItems ?? Math.max(0, j.totalItems - j.completedItems);
+                  const pct = j.totalItems > 0 ? Math.min(100, Math.round((j.completedItems / j.totalItems) * 100)) : 0;
+                  const curBatch = j.currentBatch ?? j.progress?.currentBatch ?? j.progress?.cursor ?? 0;
+                  const estBatches = j.estimatedTotalBatches ?? j.progress?.estimatedTotalBatches ?? 1;
+                  const isActionBusy = jobBusyId === j.id;
+                  const currencySym = (j.currency || 'CNY') === 'USD' ? '$' : '¥';
+                  const estCostText =
+                    j.estimatedCostAvailable === false
+                      ? '暂无法估算'
+                      : j.estimatedCostUsd !== null && j.estimatedCostUsd !== undefined
+                        ? `$${j.estimatedCostUsd.toFixed(4)}`
+                        : j.estimatedCostCny !== null && j.estimatedCostCny !== undefined
+                          ? `¥${j.estimatedCostCny.toFixed(4)}`
+                          : '暂无法估算';
+                  const actualTokens = j.actualTokens ?? 0;
+                  const actualCost = j.actualCost ?? 0;
+                  const latestLog = j.progress?.logs?.length ? j.progress.logs[j.progress.logs.length - 1] : '';
+                  const typeSummary = (j.config?.items || [])
+                    .map((it) => `${QUESTION_TYPE_META[it.type as QuestionType]?.label || it.type}×${it.count}`)
+                    .join('、');
+
+                  return (
+                    <div key={j.id} className="rounded-xl border border-slate-200 bg-slate-50/40 p-3.5 text-xs space-y-2.5">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                          <span className="font-bold text-slate-900">补题任务 {j.id.slice(0, 8)}</span>
+                          <span className={`rounded-full px-2 py-0.5 text-[11px] font-bold ${statusMeta.cls}`}>
+                            {j.status === 'running' && <Loader2 className="inline h-3 w-3 animate-spin mr-1 -mt-0.5" />}
+                            {statusMeta.label}
+                          </span>
+                          {typeSummary && (
+                            <span className="rounded bg-white border border-slate-200 px-1.5 py-0.5 text-[11px] text-slate-600 truncate max-w-[240px]">
+                              {typeSummary}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                          {j.status === 'running' && (
+                            <button
+                              disabled={isActionBusy}
+                              onClick={async () => {
+                                setJobBusyId(j.id);
+                                setMsg(null);
+                                try {
+                                  await masteryApi.pauseBatchJob(j.id);
+                                  await loadAll();
+                                } catch (err) {
+                                  setMsg({ type: 'err', text: (err as Error).message });
+                                } finally {
+                                  setJobBusyId(null);
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1 font-semibold text-amber-800 hover:bg-amber-100 disabled:opacity-50"
+                            >
+                              {isActionBusy ? <Loader2 className="h-3 w-3 animate-spin" /> : <Pause className="h-3 w-3" />}
+                              暂停
+                            </button>
+                          )}
+                          {j.status === 'pausing' && (
+                            <span className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50/70 px-2.5 py-1 text-[11px] font-semibold text-amber-700">
+                              <Loader2 className="h-3 w-3 animate-spin" /> 正在安全暂停当前批次…
+                            </span>
+                          )}
+                          {(j.status === 'paused' || j.status === 'failed' || j.status === 'partial_completed') && (
+                            <button
+                              disabled={isActionBusy}
+                              onClick={async () => {
+                                setJobBusyId(j.id);
+                                setMsg(null);
+                                try {
+                                  await masteryApi.resumeBatchJob(j.id);
+                                  await loadAll();
+                                } catch (err) {
+                                  setMsg({ type: 'err', text: (err as Error).message });
+                                } finally {
+                                  setJobBusyId(null);
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+                            >
+                              {isActionBusy ? <Loader2 className="h-3 w-3 animate-spin" /> : <Play className="h-3 w-3" />}
+                              断点继续/重试
+                            </button>
+                          )}
+                        </div>
                       </div>
-                      <div className="flex items-center gap-1.5">
-                        {j.status === 'running' && (
-                          <button
-                            onClick={async () => {
-                              await masteryApi.pauseBatchJob(j.id);
-                              await loadAll();
-                            }}
-                            className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1 font-semibold text-amber-800"
-                          >
-                            <Pause className="h-3 w-3" /> 暂停
-                          </button>
-                        )}
-                        {(j.status === 'paused' || j.status === 'failed') && (
-                          <button
-                            onClick={async () => {
-                              await masteryApi.resumeBatchJob(j.id);
-                              await loadAll();
-                            }}
-                            className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 font-semibold text-white"
-                          >
-                            <Play className="h-3 w-3" /> 断点继续/重试
-                          </button>
-                        )}
+
+                      {/* Structured Metrics Row */}
+                      <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 rounded-lg bg-white border border-slate-200/80 px-2.5 py-2 text-[11px]">
+                        <div>
+                          <span className="text-slate-400">目标 / 入库：</span>
+                          <strong className="text-slate-900">
+                            {j.completedItems}/{j.totalItems}
+                          </strong>
+                        </div>
+                        <div>
+                          <span className="text-slate-400">剩余待补：</span>
+                          <strong className={remaining > 0 ? 'text-indigo-700' : 'text-emerald-600'}>{remaining}</strong>
+                        </div>
+                        <div>
+                          <span className="text-slate-400">失败待补：</span>
+                          <strong className={j.failedItems > 0 ? 'text-rose-600' : 'text-slate-600'}>{j.failedItems}</strong>
+                        </div>
+                        <div>
+                          <span className="text-slate-400">当前批次：</span>
+                          <strong className="text-slate-800">
+                            {curBatch}/{estBatches}
+                          </strong>
+                        </div>
+                        <div className="col-span-2 sm:col-span-1">
+                          <span className="text-slate-400">预估 / 实耗：</span>
+                          <strong className="text-slate-800">{estCostText}</strong>
+                          <span className="text-slate-400">
+                            {' '}
+                            / {actualTokens.toLocaleString()} tok
+                            {actualCost > 0 ? ` (${currencySym}${actualCost.toFixed(4)})` : ''}
+                          </span>
+                        </div>
                       </div>
+
+                      <div className="h-1.5 w-full rounded-full bg-slate-200/80 overflow-hidden">
+                        <div
+                          className={`h-full transition-all duration-300 ${
+                            j.status === 'completed'
+                              ? 'bg-emerald-500'
+                              : j.status === 'failed'
+                                ? 'bg-rose-500'
+                                : j.status === 'partial_completed'
+                                  ? 'bg-sky-500'
+                                  : 'bg-indigo-600'
+                          }`}
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+
+                      {latestLog && <div className="text-[11px] text-slate-500">最新进度：{latestLog}</div>}
+                      {j.errorMessage && (
+                        <div className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-700">
+                          {j.errorMessage}
+                        </div>
+                      )}
                     </div>
-                    <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
-                      <div
-                        className="h-full bg-indigo-600 transition-all"
-                        style={{ width: `${j.totalItems > 0 ? Math.round((j.completedItems / j.totalItems) * 100) : 0}%` }}
-                      />
-                    </div>
-                    {j.errorMessage && <div className="text-rose-600">{j.errorMessage}</div>}
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}

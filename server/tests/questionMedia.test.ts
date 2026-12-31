@@ -36,9 +36,12 @@ const {
   reviewShareQuestionByAdmin,
 } = await import('../modules/question/index.ts');
 const { insertQuestionRecord } = await import('../modules/question/question.repository.ts');
-const { createMockExamForUser, examRoutes, getExamDetailForUser } = await import('../modules/exam/index.ts');
+const { createMockExamForUser, examRoutes, exportExamMarkdownForUser, getExamDetailForUser } = await import(
+  '../modules/exam/index.ts'
+);
 const authRoutes = (await import('../routes/auth.ts')).default;
 const mediaRoutes = (await import('../routes/media.ts')).default;
+const specialtiesRoutes = (await import('../routes/specialties.ts')).default;
 const { authMiddleware } = await import('../shared/authContext.ts');
 
 /**
@@ -153,6 +156,7 @@ before(async () => {
   app.use('/api/media', authMiddleware, mediaRoutes);
   app.use('/api/questions', authMiddleware, questionRoutes);
   app.use('/api/exams', authMiddleware, examRoutes);
+  app.use('/api/specialties', authMiddleware, specialtiesRoutes);
   app.use(
     (
       err: Error & { statusCode?: number; status?: number; code?: string },
@@ -672,5 +676,216 @@ describe('Question Media, Extraction, Missing-Image Protection & Multimodal Supp
     assert.equal(aiStemOnly.length, 1);
     assert.equal(aiStemOnly[0].roleLabel, '题目原图');
     assert.match(aiStemOnly[0].dataUrl, /^data:image\/png;base64,/);
+  });
+
+  it('7. Specialty API returns full media, hides reference_answer during active mock exam, and exam export includes stem media without leaking answer media', async () => {
+    const now = nowIso();
+    const specQId = uid();
+    insertQuestionRecord({
+      id: specQId,
+      courseId,
+      chapterId: null,
+      source: 'extracted_past_exam',
+      type: 'calculation',
+      difficulty: 'medium',
+      stem: '某校园网拓扑如下图所示，请根据路由器接口 IP 计算子网划分结果。',
+      options: [],
+      answer: '子网1：202.115.3.0/26；子网2：202.115.3.64/26',
+      rubric: ['写出子网划分'],
+      explanation: '按主机数从大到小分配子网。',
+      knowledgePoints: ['子网划分'],
+      tags: ['网络拓扑'],
+      verifiedStatus: 'human_verified',
+      verifyNote: '',
+      scopeStatus: 'in_scope',
+      isAiGenerated: false,
+      sourceBasis: '测试真题',
+      commonMistake: '',
+      specialtyTag: 'cn_calc_subnet',
+      stemHash: computeStemHash('specialty-media-test-q'),
+      ownerUserId: null,
+      visibility: 'public',
+      createdAt: now,
+    });
+
+    const stemItem = saveQuestionMediaBuffer({
+      questionId: specQId,
+      buffer: makeValidPng(640, 360, 0x33),
+      role: 'stem',
+      caption: '校园网拓扑图（原卷第2页）',
+      sourceMaterialId: materialId,
+      sourcePage: 2,
+      bbox: [0.12, 0.27, 0.94, 0.625],
+      extractionMethod: 'pdf_crop',
+    });
+    const refAnsItem = saveQuestionMediaBuffer({
+      questionId: specQId,
+      buffer: makeValidPng(500, 300, 0x44),
+      role: 'reference_answer',
+      caption: '标准答案路由表图示',
+      sourceMaterialId: materialId,
+      sourcePage: 5,
+      extractionMethod: 'pdf_crop',
+    });
+
+    // Verify traceable bbox metadata serialized properly
+    assert.deepEqual(stemItem.bbox, [0.12, 0.27, 0.94, 0.625]);
+    assert.equal(stemItem.sourceMaterialId, materialId);
+    assert.equal(stemItem.sourcePage, 2);
+
+    // 1) Create a custom specialty targeting this question and verify GET /questions returns media!
+    const createSpec = await req(`/api/specialties/course/${courseId}/custom`, {
+      method: 'POST',
+      cookie: adminCookie,
+      body: {
+        title: '带图拓扑子网专项测试',
+        allowedTypes: ['calculation'],
+        matchKeywords: ['校园网拓扑'],
+      },
+    });
+    assert.equal(createSpec.status, 201);
+    const specId = String((createSpec.json.id || (createSpec.json.module as { id?: string } | undefined)?.id) ?? '');
+    assert.ok(specId, 'Custom specialty id must be returned');
+
+    const specQsRes = await req(`/api/specialties/course/${courseId}/${specId}/questions`, {
+      cookie: studentACookie,
+    });
+    assert.equal(specQsRes.status, 200, JSON.stringify(specQsRes.json));
+    const specQs = specQsRes.json.questions as Array<{
+      id: string;
+      media?: Array<{ id: string; role: string; bbox?: number[] | null }>;
+    }>;
+    const hitQ = specQs.find((q) => q.id === specQId);
+    assert.ok(hitQ, 'Specialty endpoint must return the matching question');
+    assert.equal(hitQ?.media?.length, 2, 'Specialty endpoint must attach full media when no active mock exam');
+    assert.ok(hitQ?.media?.some((m) => m.id === stemItem.id && m.role === 'stem'));
+    assert.ok(hitQ?.media?.some((m) => m.id === refAnsItem.id && m.role === 'reference_answer'));
+
+    // 2) Start an active mock exam containing specQId -> specialty API MUST strip reference_answer media!
+    const activeExamId = uid();
+    db.prepare(
+      `INSERT INTO exams (id, user_id, course_id, title, mode, config_json, duration_minutes, total_score, status, started_at)
+       VALUES (?, ?, ?, '防剧透测试模拟考', 'mock_exam', '{}', 60, 10, 'in_progress', ?)`
+    ).run(activeExamId, studentA.id, courseId, now);
+    db.prepare(
+      `INSERT INTO exam_items (id, exam_id, question_id, idx, max_score) VALUES (?, ?, ?, 0, 10)`
+    ).run(uid(), activeExamId, specQId);
+
+    const lockedSpecRes = await req(`/api/specialties/course/${courseId}/${specId}/questions`, {
+      cookie: studentACookie,
+    });
+    assert.equal(lockedSpecRes.status, 200);
+    const lockedQ = (lockedSpecRes.json.questions as Array<{ id: string; media?: Array<{ role: string }> }>).find(
+      (q) => q.id === specQId
+    );
+    assert.ok(lockedQ?.media?.some((m) => m.role === 'stem'), 'Stem image remains visible');
+    assert.ok(
+      !lockedQ?.media?.some((m) => m.role === 'reference_answer' || m.role === 'explanation'),
+      'Reference answer media MUST be hidden during active mock exam'
+    );
+
+    // 3) Exam Markdown export: includeAnswers=false emits ONLY stem media; includeAnswers=true emits BOTH!
+    const mdNoAns = exportExamMarkdownForUser(studentA.id, activeExamId, false);
+    assert.ok(mdNoAns.includes(`/api/media/questions/${stemItem.id}`), 'Export without answers must include stem image');
+    assert.ok(
+      !mdNoAns.includes(`/api/media/questions/${refAnsItem.id}`),
+      'Export without answers must NOT leak reference_answer image'
+    );
+    const mdWithAns = exportExamMarkdownForUser(studentA.id, activeExamId, true);
+    assert.ok(mdWithAns.includes(`/api/media/questions/${stemItem.id}`), 'Export with answers includes stem image');
+    assert.ok(mdWithAns.includes(`/api/media/questions/${refAnsItem.id}`), 'Export with answers includes reference_answer image');
+
+    // Clean up active exam so studentA is unlocked
+    db.prepare("UPDATE exams SET status = 'graded' WHERE id = ?").run(activeExamId);
+  });
+
+  it('8. Admin 5-state image quality governance (wrong_image / cropped_incomplete / verified), role switch, and student image-issue feedback', async () => {
+    const now = nowIso();
+    const govQId = uid();
+    insertQuestionRecord({
+      id: govQId,
+      courseId,
+      chapterId: null,
+      source: 'extracted_past_exam',
+      type: 'short_answer',
+      difficulty: 'medium',
+      stem: '考虑下图所示路由器互联网络，写出各网段 MAC 与 IP 地址。',
+      options: [],
+      answer: 'A->R1, R2->D',
+      rubric: ['写出源目的MAC'],
+      explanation: '路由器转发修改 MAC 不改 IP。',
+      knowledgePoints: ['IP转发'],
+      tags: [],
+      verifiedStatus: 'unverified',
+      verifyNote: '',
+      scopeStatus: 'in_scope',
+      isAiGenerated: false,
+      sourceBasis: '',
+      commonMistake: '',
+      stemHash: computeStemHash('gov-media-feedback-test-q'),
+      ownerUserId: null,
+      visibility: 'public',
+      createdAt: now,
+    });
+
+    const m = saveQuestionMediaBuffer({
+      questionId: govQId,
+      buffer: makeValidPng(500, 220, 0x55),
+      role: 'stem',
+      caption: '初版裁切图',
+    });
+
+    // Student reports image-related feedback (cropped_image & answer_leaked_in_image)
+    const fbRes = await req(`/api/questions/${govQId}/feedback`, {
+      method: 'POST',
+      cookie: studentACookie,
+      body: {
+        issueType: 'cropped_image',
+        description: '右下角 IP 地址 192.168.234.234 被裁切了',
+      },
+    });
+    assert.equal(fbRes.status, 201);
+    assert.equal(fbRes.json.issueType, 'cropped_image');
+
+    // Admin marks cropped_incomplete, then wrong_image (gates needs_image=1), then switches role & verifies!
+    const markCrop = await req(`/api/media/questions/${govQId}/resolve-missing`, {
+      method: 'POST',
+      cookie: adminCookie,
+      body: { status: 'cropped_incomplete', reason: '右下角 IP 被截断' },
+    });
+    assert.equal(markCrop.status, 200);
+    assert.equal(markCrop.json.imageReviewStatus, 'cropped_incomplete');
+    assert.equal(markCrop.json.needsImage, false);
+
+    const markWrong = await req(`/api/media/questions/${govQId}/resolve-missing`, {
+      method: 'POST',
+      cookie: adminCookie,
+      body: { status: 'wrong_image', reason: '复用错图待替换' },
+    });
+    assert.equal(markWrong.status, 200);
+    assert.equal(markWrong.json.imageReviewStatus, 'wrong_image');
+    assert.equal(markWrong.json.needsImage, true);
+
+    // Admin switches role to reference_answer and updates bbox/page traceability
+    const switchRole = await req(`/api/media/questions/${m.id}`, {
+      method: 'PATCH',
+      cookie: adminCookie,
+      body: { role: 'reference_answer', sourceMaterialId: materialId, sourcePage: 3, bbox: [0.24, 0.216, 0.82, 0.338] },
+    });
+    assert.equal(switchRole.status, 200);
+    const updatedItem = switchRole.json.item as { role: string; sourcePage: number; bbox: number[] };
+    assert.equal(updatedItem.role, 'reference_answer');
+    assert.equal(updatedItem.sourcePage, 3);
+    assert.deepEqual(updatedItem.bbox, [0.24, 0.216, 0.82, 0.338]);
+
+    // Admin marks verified
+    const markVerified = await req(`/api/media/questions/${govQId}/resolve-missing`, {
+      method: 'POST',
+      cookie: adminCookie,
+      body: { status: 'verified' },
+    });
+    assert.equal(markVerified.status, 200);
+    assert.equal(markVerified.json.imageReviewStatus, 'verified');
+    assert.equal(markVerified.json.needsImage, false);
   });
 });

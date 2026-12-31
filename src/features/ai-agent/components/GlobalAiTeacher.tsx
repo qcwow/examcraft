@@ -38,6 +38,7 @@ import {
 } from 'lucide-react';
 import { RichContent } from '../../../components/RichContent';
 import { mediaApi } from '../../../shared/api/media';
+import { syncBookmarkFromServerResult } from '../../../shared/stores/personalNotesStore';
 import { QuestionMedia } from '../../../shared/components/QuestionMedia';
 import type { QuestionMediaItem } from '../../../../shared/contracts/index';
 import type {
@@ -203,7 +204,19 @@ export const GlobalAiTeacher: React.FC<{
   const [streamingTools, setStreamingTools] = useState<Array<{ name: string; label: string; status: 'running' | 'ok' | 'error' }>>([]);
   const [pendingConfirmations, setPendingConfirmations] = useState<PendingToolConfirmation[]>([]);
   const [confirmRunning, setConfirmRunning] = useState<string | null>(null);
-  const [confirmResults, setConfirmResults] = useState<Record<string, { ok: boolean; text: string }>>({});
+  const [confirmResults, setConfirmResults] = useState<
+    Record<
+      string,
+      {
+        ok: boolean;
+        text: string;
+        savedNote?: { courseId: string; targetType: 'question' | 'chapter' | 'kp'; targetId: string };
+      }
+    >
+  >({});
+  const [addedNoteTargets, setAddedNoteTargets] = useState<
+    Record<string, { courseId: string; targetType: 'question' | 'chapter' | 'kp'; targetId: string }>
+  >({});
   const [errorBanner, setErrorBanner] = useState<{ message: string; code?: string } | null>(null);
   const [expandedUsageMsgId, setExpandedUsageMsgId] = useState<string | null>(null);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
@@ -639,14 +652,68 @@ export const GlobalAiTeacher: React.FC<{
     }
   }, [pendingRequest, consumePendingRequest, sendMessage]);
 
+  const handleOpenSavedNote = (target: {
+    courseId: string;
+    targetType: 'question' | 'chapter' | 'kp';
+    targetId: string;
+  }) => {
+    if (target.targetType === 'question') {
+      executeUiAction({
+        id: `view-note-${target.targetId}`,
+        type: 'navigate',
+        label: '查看笔记',
+        tab: 'drill',
+        courseId: target.courseId,
+        targetElementId: `open_notes:${target.targetId}`,
+      });
+    } else if (target.targetType === 'chapter') {
+      executeUiAction({
+        id: `view-note-${target.targetId}`,
+        type: 'navigate',
+        label: '查看笔记',
+        tab: 'textbook',
+        courseId: target.courseId,
+        chapterId: target.targetId,
+      });
+    } else {
+      executeUiAction({
+        id: `view-note-${target.targetId}`,
+        type: 'navigate',
+        label: '查看笔记',
+        tab: 'my_notes',
+        courseId: target.courseId,
+        kpId: target.targetId,
+      });
+    }
+  };
+
   const handleConfirmTool = async (conf: PendingToolConfirmation) => {
     const key = `${conf.toolName}:${JSON.stringify(conf.args)}`;
     setConfirmRunning(key);
     try {
       const res = await aiAgentApi.executeAgentTool(conf.toolName, conf.args, true);
+      let savedNote: { courseId: string; targetType: 'question' | 'chapter' | 'kp'; targetId: string } | undefined;
+      if (conf.toolName === 'save_personal_note' && res.data && typeof res.data === 'object') {
+        const d = res.data as {
+          courseId?: string;
+          targetType?: 'question' | 'chapter' | 'kp';
+          targetId?: string;
+          isBookmarked?: boolean;
+          noteMarkdown?: string;
+          updatedAt?: string;
+        };
+        syncBookmarkFromServerResult(userId, d);
+        if (d.targetId) {
+          savedNote = {
+            courseId: d.courseId || String(conf.args.courseId || ''),
+            targetType: d.targetType || (conf.args.targetType as 'question' | 'chapter' | 'kp') || 'question',
+            targetId: d.targetId,
+          };
+        }
+      }
       setConfirmResults((prev) => ({
         ...prev,
-        [key]: { ok: true, text: `已成功执行「${conf.title}」（耗时 ${res.durationMs}ms）` },
+        [key]: { ok: true, text: `已成功执行「${conf.title}」（耗时 ${res.durationMs}ms）`, savedNote },
       }));
       onUsageUpdated?.();
     } catch (err) {
@@ -1399,12 +1466,23 @@ export const GlobalAiTeacher: React.FC<{
                                     type="button"
                                     onClick={async () => {
                                       try {
-                                        await aiAgentApi.addGlobalMessageToNote(m.id);
+                                        const added = await aiAgentApi.addGlobalMessageToNote(m.id);
+                                        syncBookmarkFromServerResult(userId, added);
                                         setMessages((prev) =>
                                           prev.map((x) => (x.id === m.id ? { ...x, addedToNote: true } : x))
                                         );
-                                      } catch {
-                                        // ignore
+                                        if (added.targetId) {
+                                          setAddedNoteTargets((prev) => ({
+                                            ...prev,
+                                            [m.id]: {
+                                              courseId: added.courseId || effectiveContext.courseId || '',
+                                              targetType: added.targetType,
+                                              targetId: added.targetId,
+                                            },
+                                          }));
+                                        }
+                                      } catch (err) {
+                                        setErrorBanner({ message: `加入笔记失败：${(err as Error).message}` });
                                       }
                                     }}
                                     className={`rounded-md px-1.5 py-0.5 text-[10px] inline-flex items-center gap-0.5 ${
@@ -1415,6 +1493,15 @@ export const GlobalAiTeacher: React.FC<{
                                   >
                                     <BookMarked className="h-3 w-3" /> {m.addedToNote ? '已入笔记' : '加入笔记'}
                                   </button>
+                                  {addedNoteTargets[m.id] && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleOpenSavedNote(addedNoteTargets[m.id])}
+                                      className="rounded-md bg-indigo-50 px-1.5 py-0.5 text-[10px] font-bold text-indigo-700 hover:bg-indigo-100"
+                                    >
+                                      查看笔记
+                                    </button>
+                                  )}
 
                                   <button
                                     type="button"
@@ -1499,12 +1586,23 @@ export const GlobalAiTeacher: React.FC<{
                       {JSON.stringify(conf.args, null, 2)}
                     </pre>
                     {res ? (
-                      <div
-                        className={`rounded-lg px-2.5 py-1.5 text-[11px] font-semibold inline-flex items-center gap-1.5 ${
-                          res.ok ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800'
-                        }`}
-                      >
-                        <CheckCircle2 className="h-3.5 w-3.5" /> {res.text}
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div
+                          className={`rounded-lg px-2.5 py-1.5 text-[11px] font-semibold inline-flex items-center gap-1.5 ${
+                            res.ok ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800'
+                          }`}
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5" /> {res.text}
+                        </div>
+                        {res.ok && res.savedNote && (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenSavedNote(res.savedNote!)}
+                            className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-indigo-700 shadow-2xs"
+                          >
+                            <BookMarked className="h-3.5 w-3.5" /> 查看笔记
+                          </button>
+                        )}
                       </div>
                     ) : (
                       <div className="flex items-center gap-2">

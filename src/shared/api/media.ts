@@ -49,7 +49,16 @@ export const mediaApi = {
 
   updateQuestionMediaMeta: (
     mediaId: string,
-    patch: { role?: QuestionMediaRole; optionKey?: string; subQuestionId?: string; sortOrder?: number; caption?: string }
+    patch: {
+      role?: QuestionMediaRole;
+      optionKey?: string;
+      subQuestionId?: string;
+      sortOrder?: number;
+      caption?: string;
+      sourceMaterialId?: string | null;
+      sourcePage?: number | null;
+      bbox?: [number, number, number, number] | null;
+    }
   ) => api.patch<{ ok: boolean; item: QuestionMediaItem }>(`/api/media/questions/${mediaId}`, patch),
 
   deleteQuestionMedia: (mediaId: string) => api.delete<{ ok: boolean; questionId: string }>(`/api/media/questions/${mediaId}`),
@@ -61,8 +70,11 @@ export const mediaApi = {
 
   resolveMissingImage: (
     questionId: string,
-    payload: { status: 'text_complete' | 'verified' | 'needs_image'; reason?: string }
-  ) => api.post<{ ok: boolean; needsImage: boolean }>(`/api/media/questions/${questionId}/resolve-missing`, payload),
+    payload: {
+      status: 'text_complete' | 'verified' | 'needs_image' | 'wrong_image' | 'cropped_incomplete';
+      reason?: string;
+    }
+  ) => api.post<{ ok: boolean; needsImage: boolean; imageReviewStatus: string }>(`/api/media/questions/${questionId}/resolve-missing`, payload),
 
   runMissingImageGovernance: (payload: { courseId?: string; autoRecoverFromMaterials?: boolean; dryRun?: boolean }) =>
     api.post<{ ok: boolean; dryRun: boolean; markedNeedsImageCount: number; autoRecoveredCount: number; backupDbPath: string | null }>(

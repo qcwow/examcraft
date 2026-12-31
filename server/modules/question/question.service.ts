@@ -181,7 +181,7 @@ ${ctx.pastExamStyleText || '（无）'}
 【课本/讲义内容】
 ${ctx.textbookExcerpt}
 
-严格返回 JSON：
+严格返回 JSON（注意：生成的题目必须**纯文字自洽**，把所有拓扑连接、路由表、数值或交互过程在题干文字/Markdown 表格中写清楚，禁止出现无配图的“如图所示/见下图”）：
 {
   "questions": [
     {
@@ -392,7 +392,7 @@ ${orig.options.join('\n') || '无'}
 答案：${orig.answer}
 知识点：${orig.knowledgePoints.join('、')}
 
-严格返回 JSON：
+严格返回 JSON（注意：生成的题目必须**纯文字自洽**，把所有拓扑连接、路由表、数值或交互过程在题干文字/Markdown 表格中写清楚，禁止出现无配图的“如图所示/见下图”）：
 {
   "stem": "新变式题题干（公式用 $...$）",
   "options": [],
@@ -630,7 +630,7 @@ ${q.stem}
 【选项】
 ${q.options.join('\n') || '无'}
 
-严格返回 JSON：
+严格返回 JSON（注意：生成的题目必须**纯文字自洽**，把所有拓扑连接、路由表、数值或交互过程在题干文字/Markdown 表格中写清楚，禁止出现无配图的“如图所示/见下图”）：
 {
   "independentAnswer": "你的独立计算最终答案",
   "derivationMarkdown": "你的完整验算步骤（Markdown + LaTeX）",
@@ -671,7 +671,7 @@ ${q.answer}
 【独立复核答案】
 ${blindSolve.independentAnswer}
 
-严格返回 JSON：{ "isEquivalent": true, "summary": "简明对比结论" }`,
+严格返回 JSON（注意：生成的题目必须**纯文字自洽**，把所有拓扑连接、路由表、数值或交互过程在题干文字/Markdown 表格中写清楚，禁止出现无配图的“如图所示/见下图”）：{ "isEquivalent": true, "summary": "简明对比结论" }`,
         },
       ],
       { temperature: 0.1, maxTokens: 800, usageContext: { feature: 'question_verify', courseId: q.courseId, questionId: q.id } }

@@ -21,6 +21,9 @@ import {
   BookOpen,
 } from 'lucide-react';
 import { aiAgentApi } from '../features/ai-agent';
+import { mediaApi } from '../shared/api/media';
+import { QuestionMedia } from '../shared/components/QuestionMedia';
+import type { QuestionMediaItem } from '../../shared/contracts/index';
 import { RichContent } from './RichContent';
 
 export type TutorMode = 'hint' | 'detailed' | 'exam_fast';
@@ -186,7 +189,11 @@ interface QuestionAiDrawerProps {
   examId?: string;
   pendingSelection?: SelectionAskRequest | null;
   onClearPendingSelection?: () => void;
-  onNoteAdded?: (questionId: string, noteMarkdown: string) => void;
+  onNoteAdded?: (
+    questionId: string,
+    noteMarkdown: string,
+    meta?: { courseId?: string; isBookmarked?: boolean; updatedAt?: string }
+  ) => void;
 }
 
 function formatUsageFooter(u: QuestionAiUsageInfo | null): string | null {
@@ -222,6 +229,8 @@ export const QuestionAiDrawer: React.FC<QuestionAiDrawerProps> = ({
   const [conversations, setConversations] = useState<QuestionAiConversation[]>([]);
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
   const [messages, setMessages] = useState<QuestionAiMessage[]>([]);
+  const [questionMedia, setQuestionMedia] = useState<QuestionMediaItem[]>([]);
+  const [showMediaRef, setShowMediaRef] = useState(true);
   const [quickPrompts, setQuickPrompts] = useState<QuickPromptItem[]>([]);
   const [mode, setMode] = useState<TutorMode>(answerRevealed ? 'detailed' : 'hint');
   const [loadingState, setLoadingState] = useState(false);
@@ -259,11 +268,22 @@ export const QuestionAiDrawer: React.FC<QuestionAiDrawerProps> = ({
     setConversations([]);
     setActiveConvId(null);
     setMessages([]);
+    setQuestionMedia([]);
 
     if (open && questionId) {
       void loadQuestionState(questionId);
+      mediaApi
+        .listQuestionMedia(questionId, answerRevealed)
+        .then((res) => {
+          if (activeQuestionRef.current === questionId) {
+            setQuestionMedia(res.items || []);
+          }
+        })
+        .catch(() => {
+          // non-blocking
+        });
     }
-  }, [questionId, open]);
+  }, [questionId, open, answerRevealed]);
 
   // Auto-scroll messages when streaming or new messages arrive
   useEffect(() => {
@@ -514,7 +534,11 @@ export const QuestionAiDrawer: React.FC<QuestionAiDrawerProps> = ({
     try {
       const res = await aiAgentApi.addMessageToNote(msgId);
       setMessages((prev) => prev.map((m) => (m.id === msgId ? { ...m, addedToNote: true } : m)));
-      onNoteAdded?.(questionId, res.noteMarkdown);
+      onNoteAdded?.(questionId, res.noteMarkdown, {
+        courseId: res.courseId,
+        isBookmarked: res.isBookmarked,
+        updatedAt: res.updatedAt,
+      });
       setNoteToast('已加入本题个人复习笔记！');
       setTimeout(() => setNoteToast(''), 2200);
     } catch (e) {
@@ -668,6 +692,28 @@ export const QuestionAiDrawer: React.FC<QuestionAiDrawerProps> = ({
           )}
         </div>
       </div>
+
+      {/* Question Media Strip (for visual reference while asking AI Teacher) */}
+      {questionMedia.length > 0 && (
+        <div className="border-b border-slate-100 bg-slate-50/50 px-3.5 py-2">
+          <button
+            type="button"
+            onClick={() => setShowMediaRef((v) => !v)}
+            className="text-[11px] font-semibold text-indigo-700 hover:text-indigo-900"
+          >
+            {showMediaRef ? '▼ 收起本题配图参考' : `▶ 展开本题配图参考（${questionMedia.length} 张）`}
+          </button>
+          {showMediaRef && (
+            <div className="mt-1.5">
+              <QuestionMedia
+                media={questionMedia}
+                hideAnswerMedia={!answerRevealed}
+                compact
+              />
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Quick Prompt Chips */}
       {quickPrompts.length > 0 && (

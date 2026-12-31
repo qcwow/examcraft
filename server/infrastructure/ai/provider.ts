@@ -1,7 +1,9 @@
 export {
+  AiJsonParseError,
   chatCompletion,
   chatJSON,
   extractJsonFromLLM,
+  type AiJsonErrorCategory,
   type ChatMessage,
   type ChatCompletionOptions,
 } from '../../services/llm.ts';

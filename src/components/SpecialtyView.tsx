@@ -14,13 +14,25 @@ import {
   FileText,
   ShieldAlert,
   MessageSquareText,
+  Flag,
+  X,
 } from 'lucide-react';
 import { api } from '../lib/api';
-import { QUESTION_TYPE_META, SCOPE_STATUS_META, type Course, type GradeResult, type Question, type ScopeStatus } from '../types';
+import { drillApi } from '../features/drill/api';
+import {
+  QUESTION_TYPE_META,
+  SCOPE_STATUS_META,
+  type Course,
+  type GradeResult,
+  type Question,
+  type QuestionFeedbackIssueType,
+  type ScopeStatus,
+} from '../types';
 import { AnswerPhoto, ReferenceDiagram } from './AnswerMedia';
 import { RichContent } from './RichContent';
 import { QuestionAiDrawer, SelectionAskPopover, type SelectionAskRequest } from './QuestionAiDrawer';
 import { MaterialSubScoresView } from './MaterialAnalysisSection';
+import { MissingImageNotice, QuestionMedia } from '../shared/components/QuestionMedia';
 
 interface SpecialtyModule {
   id: string;
@@ -63,6 +75,11 @@ export const SpecialtyView: React.FC<SpecialtyViewProps> = ({ course, isAdmin = 
   const [userDiagramCode, setUserDiagramCode] = useState('');
   const [userImageData, setUserImageData] = useState('');
   const [subAnswers, setSubAnswers] = useState<Record<string, string>>({});
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
+  const [feedbackReason, setFeedbackReason] = useState<QuestionFeedbackIssueType>('missing_image');
+  const [feedbackDetail, setFeedbackDetail] = useState('');
+  const [submittingFeedback, setSubmittingFeedback] = useState(false);
+  const [feedbackToast, setFeedbackToast] = useState('');
   const [gradeRes, setGradeRes] = useState<GradeResult | null>(null);
   const [grading, setGrading] = useState(false);
   const [manualScore, setManualScore] = useState<number>(8);
@@ -664,15 +681,51 @@ export const SpecialtyView: React.FC<SpecialtyViewProps> = ({ course, isAdmin = 
                               )}
                               {currentQ.sourceBasis && <span className="text-slate-400">依据：{currentQ.sourceBasis}</span>}
                             </div>
-                            <button
-                              onClick={() => setAiDrawerOpen((v) => !v)}
-                              className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1 text-xs font-bold text-white hover:bg-indigo-700"
-                            >
-                              <MessageSquareText className="h-3.5 w-3.5" /> 向AI提问
-                            </button>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setFeedbackReason(currentQ.needsImage ? 'missing_image' : 'wrong_image');
+                                  setFeedbackOpen(true);
+                                }}
+                                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-semibold text-slate-600 hover:border-amber-300 hover:bg-amber-50 hover:text-amber-700"
+                              >
+                                <Flag className="h-3.5 w-3.5" /> 纠错 / 图错反馈
+                              </button>
+                              <button
+                                onClick={() => setAiDrawerOpen((v) => !v)}
+                                className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1 text-xs font-bold text-white hover:bg-indigo-700"
+                              >
+                                <MessageSquareText className="h-3.5 w-3.5" /> 向AI提问
+                              </button>
+                            </div>
                           </div>
 
+                          {feedbackToast && (
+                            <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">
+                              {feedbackToast}
+                            </div>
+                          )}
+
                           <RichContent content={currentQ.stem} />
+
+                          <QuestionMedia
+                            media={currentQ.media}
+                            role={['stem', 'sub_question']}
+                            hideAnswerMedia={!gradeRes}
+                          />
+                          {currentQ.needsImage &&
+                            !(currentQ.media || []).some(
+                              (m) => m.role === 'stem' || m.role === 'option' || m.role === 'sub_question'
+                            ) && (
+                              <MissingImageNotice
+                                reason={currentQ.missingImageReason}
+                                onReport={() => {
+                                  setFeedbackReason('missing_image');
+                                  setFeedbackOpen(true);
+                                }}
+                              />
+                            )}
 
                           {/* 1. Objective Choice / True-False */}
                           {(currentQ.type === 'single_choice' || currentQ.type === 'true_false') && (
@@ -691,6 +744,13 @@ export const SpecialtyView: React.FC<SpecialtyViewProps> = ({ course, isAdmin = 
                                     }`}
                                   >
                                     <RichContent content={opt} />
+                                    <QuestionMedia
+                                      media={currentQ.media}
+                                      role="option"
+                                      optionKey={val}
+                                      hideAnswerMedia={!gradeRes}
+                                      compact
+                                    />
                                   </button>
                                 );
                               })}
@@ -882,6 +942,8 @@ export const SpecialtyView: React.FC<SpecialtyViewProps> = ({ course, isAdmin = 
                                   <RichContent content={currentQ.answer || gradeRes.standardAnswer} />
                                 )}
 
+                                <QuestionMedia media={currentQ.media} role="reference_answer" />
+
                                 {currentQ.conciseAnswer && (
                                   <div className="rounded bg-amber-50 p-2 text-amber-900">
                                     <strong>考场精简背诵版：</strong> {currentQ.conciseAnswer}
@@ -897,6 +959,13 @@ export const SpecialtyView: React.FC<SpecialtyViewProps> = ({ course, isAdmin = 
                                   <div className="pt-2 border-t border-slate-100">
                                     <div className="font-bold text-slate-600 mb-1">详细解析 / 状态追踪</div>
                                     <RichContent content={currentQ.explanation} />
+                                    <QuestionMedia media={currentQ.media} role="explanation" />
+                                  </div>
+                                )}
+                                {!currentQ.explanation && (currentQ.media || []).some((m) => m.role === 'explanation') && (
+                                  <div className="pt-2 border-t border-slate-100">
+                                    <div className="font-bold text-slate-600 mb-1">解析图示</div>
+                                    <QuestionMedia media={currentQ.media} role="explanation" />
                                   </div>
                                 )}
                               </div>
@@ -923,6 +992,85 @@ export const SpecialtyView: React.FC<SpecialtyViewProps> = ({ course, isAdmin = 
         pendingSelection={pendingSelection}
         onClearPendingSelection={() => setPendingSelection(null)}
       />
+
+      {feedbackOpen && currentQ && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white p-5 shadow-2xl border border-slate-200 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
+                <Flag className="h-4 w-4 text-amber-600" /> 专项题目纠错与图片反馈
+              </h3>
+              <button onClick={() => setFeedbackOpen(false)} className="rounded-lg p-1 text-slate-400 hover:bg-slate-100">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setSubmittingFeedback(true);
+                try {
+                  await drillApi.submitFeedback(currentQ.id, {
+                    issueType: feedbackReason,
+                    description: feedbackDetail.trim() || '题目或配图存在问题，请管理员复核',
+                  });
+                  setFeedbackOpen(false);
+                  setFeedbackDetail('');
+                  setFeedbackToast('已提交报错反馈，管理员将尽快在图片复核台处理。');
+                } finally {
+                  setSubmittingFeedback(false);
+                }
+              }}
+              className="space-y-3"
+            >
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">问题类型</label>
+                <select
+                  value={feedbackReason}
+                  onChange={(e) => setFeedbackReason(e.target.value as QuestionFeedbackIssueType)}
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs bg-white"
+                >
+                  <option value="missing_image">题目缺图（原题应有图但未显示）</option>
+                  <option value="wrong_image">配图错误（与题干不符或复用错图）</option>
+                  <option value="cropped_image">图片裁切不完整或混入邻题</option>
+                  <option value="answer_leaked_in_image">题干图片泄露参考答案</option>
+                  <option value="blurry_image">图片模糊看不清</option>
+                  <option value="wrong_answer">标准答案有误</option>
+                  <option value="unclear">题干/选项歧义或不完整</option>
+                  <option value="typo">公式/代码/排版错误</option>
+                  <option value="other">其他质量问题</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">问题描述</label>
+                <textarea
+                  rows={3}
+                  value={feedbackDetail}
+                  onChange={(e) => setFeedbackDetail(e.target.value)}
+                  placeholder="请简述图片缺失、裁切或答案问题..."
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs"
+                />
+              </div>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setFeedbackOpen(false)}
+                  className="rounded-xl px-3.5 py-1.5 text-xs text-slate-600 hover:bg-slate-100"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  disabled={submittingFeedback}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-amber-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
+                >
+                  {submittingFeedback && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  提交反馈
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

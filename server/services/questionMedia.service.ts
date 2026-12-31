@@ -186,6 +186,18 @@ export function serializeQuestionMediaRow(row: Record<string, unknown>): Questio
     sourceMaterialId: row.source_material_id ? String(row.source_material_id) : null,
     sourcePage: row.source_page !== null && row.source_page !== undefined ? Number(row.source_page) : null,
     sourceQuestionNo: row.source_question_no ? String(row.source_question_no) : undefined,
+    bbox: (() => {
+      if (!row.bbox_json) return null;
+      try {
+        const parsed = JSON.parse(String(row.bbox_json));
+        if (Array.isArray(parsed) && parsed.length === 4 && parsed.every((n) => typeof n === 'number')) {
+          return parsed as [number, number, number, number];
+        }
+      } catch {
+        // ignore invalid bbox_json
+      }
+      return null;
+    })(),
     extractionMethod: String(row.extraction_method || 'manual_upload'),
     visibility: String(row.visibility || 'public') === 'private' ? 'private' : 'public',
     createdAt: row.created_at ? String(row.created_at) : undefined,
@@ -644,6 +656,9 @@ export function updateQuestionMediaMeta(
     sortOrder?: number;
     caption?: string;
     altText?: string;
+    sourceMaterialId?: string | null;
+    sourcePage?: number | null;
+    bbox?: [number, number, number, number] | null;
   }
 ): QuestionMediaItem {
   const row = db.prepare('SELECT * FROM question_media WHERE id = ?').get(mediaId) as
@@ -663,7 +678,10 @@ export function updateQuestionMediaMeta(
         sub_question_id = COALESCE(?, sub_question_id),
         sort_order = COALESCE(?, sort_order),
         caption = COALESCE(?, caption),
-        alt_text = COALESCE(?, alt_text)
+        alt_text = COALESCE(?, alt_text),
+        source_material_id = CASE WHEN ? = 1 THEN ? ELSE source_material_id END,
+        source_page = CASE WHEN ? = 1 THEN ? ELSE source_page END,
+        bbox_json = CASE WHEN ? = 1 THEN ? ELSE bbox_json END
     WHERE id = ?
   `).run(
     patch.role ?? null,
@@ -672,6 +690,12 @@ export function updateQuestionMediaMeta(
     typeof patch.sortOrder === 'number' && Number.isFinite(patch.sortOrder) ? Math.floor(patch.sortOrder) : null,
     patch.caption !== undefined ? patch.caption.trim().slice(0, 240) : null,
     patch.altText !== undefined ? patch.altText.trim().slice(0, 240) : null,
+    patch.sourceMaterialId !== undefined ? 1 : 0,
+    patch.sourceMaterialId ?? null,
+    patch.sourcePage !== undefined ? 1 : 0,
+    patch.sourcePage ?? null,
+    patch.bbox !== undefined ? 1 : 0,
+    patch.bbox ? JSON.stringify(patch.bbox) : null,
     mediaId
   );
 
@@ -1181,12 +1205,16 @@ export function applyMissingImageGovernanceByAdmin(
 }
 
 /**
- * Admin manually confirms a question's missing-image state (e.g., confirm text_complete or mark needs_image).
+ * Admin manually confirms a question's image review state
+ * (needs_image | wrong_image | cropped_incomplete | verified | text_complete).
  */
 export function resolveQuestionMissingImageStatusByAdmin(
   admin: AuthUser,
   questionId: string,
-  payload: { status: 'text_complete' | 'verified' | 'needs_image'; reason?: string }
+  payload: {
+    status: 'text_complete' | 'verified' | 'needs_image' | 'wrong_image' | 'cropped_incomplete';
+    reason?: string;
+  }
 ) {
   if (admin.role !== 'admin') {
     throw new HttpError(403, '仅超级管理员可确认题目缺图状态', 'FORBIDDEN');
@@ -1194,20 +1222,27 @@ export function resolveQuestionMissingImageStatusByAdmin(
   const q = db.prepare('SELECT id FROM questions WHERE id = ?').get(questionId);
   if (!q) throw new HttpError(404, '题目不存在', 'NOT_FOUND');
 
-  if (payload.status === 'needs_image') {
-    db.prepare(`UPDATE questions SET needs_image = 1, missing_image_reason = ?, image_review_status = 'needs_image' WHERE id = ?`).run(
-      (payload.reason || '管理员标记缺少必要图示').trim(),
+  if (payload.status === 'needs_image' || payload.status === 'wrong_image') {
+    const defaultReason = payload.status === 'wrong_image' ? '管理员标记配图错误待替换' : '管理员标记缺少必要图示';
+    db.prepare(`UPDATE questions SET needs_image = 1, missing_image_reason = ?, image_review_status = ? WHERE id = ?`).run(
+      (payload.reason || defaultReason).trim(),
+      payload.status,
+      questionId
+    );
+  } else if (payload.status === 'cropped_incomplete') {
+    db.prepare(`UPDATE questions SET needs_image = 0, missing_image_reason = ?, image_review_status = 'cropped_incomplete' WHERE id = ?`).run(
+      (payload.reason || '管理员标记图片裁切不完整待精修').trim(),
       questionId
     );
   } else {
     if (payload.status === 'verified') {
       const cnt = (
         db
-          .prepare("SELECT COUNT(*) AS c FROM question_media WHERE question_id = ? AND role IN ('stem','option','sub_question')")
+          .prepare("SELECT COUNT(*) AS c FROM question_media WHERE question_id = ?")
           .get(questionId) as { c: number }
       ).c;
       if (cnt === 0) {
-        throw new HttpError(400, '尚未上传任何题干/选项图片，请先上传图片或选择「确认文字完整无需配图」', 'NO_MEDIA_ATTACHED');
+        throw new HttpError(400, '尚未上传任何题目图片，请先上传图片或选择「确认文字完整无需配图」', 'NO_MEDIA_ATTACHED');
       }
     }
     db.prepare(`UPDATE questions SET needs_image = 0, missing_image_reason = '', image_review_status = ? WHERE id = ?`).run(
@@ -1216,5 +1251,10 @@ export function resolveQuestionMissingImageStatusByAdmin(
     );
   }
 
-  return { ok: true, questionId, needsImage: payload.status === 'needs_image', imageReviewStatus: payload.status };
+  return {
+    ok: true,
+    questionId,
+    needsImage: payload.status === 'needs_image' || payload.status === 'wrong_image',
+    imageReviewStatus: payload.status,
+  };
 }

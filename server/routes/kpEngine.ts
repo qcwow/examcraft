@@ -39,9 +39,14 @@ import {
   rollbackChoiceQuestionsByAdmin,
   scanQuestionBankChoiceQuality,
 } from '../services/choiceOptionQuality.ts';
+import {
+  listBatchFillJobsForAdmin,
+  pauseBatchFillJobForAdmin,
+  resumeBatchFillJobForAdmin,
+  startBatchFillJobForAdmin,
+} from '../services/batchFill.service.ts';
 import { createConsistentBackup } from '../migrations.ts';
-import { chatJSON, QUESTION_TYPE_LABELS, STEM_SYSTEM_PROMPT } from '../services/llm.ts';
-import { buildCourseContext } from '../services/courseContext.ts';
+import { chatJSON, STEM_SYSTEM_PROMPT } from '../services/llm.ts';
 import { getReqUser, getReqUserId, requireAdmin } from '../shared/authContext.ts';
 import { assertCourseAccess } from '../services/coursePermissions.ts';
 import { getClientIp, getClientUserAgent, logSecurityAudit } from '../services/securityAudit.ts';
@@ -768,257 +773,48 @@ router.post('/system/choice-quality/rollback', requireAdmin, (req, res, next) =>
   }
 });
 
-// Active in-memory runner handles for pause/resume of batch gap-fill jobs
-const runningBatchAbort = new Map<string, boolean>();
-
-router.get('/course/:courseId/batch-jobs', requireAdmin, (req, res) => {
-  const rows = db
-    .prepare('SELECT * FROM batch_jobs WHERE course_id = ? ORDER BY created_at DESC LIMIT 20')
-    .all(req.params.courseId) as Array<Record<string, unknown>>;
-  res.json(
-    rows.map((r) => ({
-      id: r.id,
-      courseId: r.course_id,
-      jobType: r.job_type,
-      status: r.status,
-      totalItems: r.total_items,
-      completedItems: r.completed_items,
-      failedItems: r.failed_items,
-      estimatedTokens: r.estimated_tokens,
-      estimatedCostCny: r.estimated_cost_cny,
-      config: safeJsonParse(String(r.config_json || '{}'), {}),
-      progress: safeJsonParse(String(r.progress_json || '{}'), {}),
-      errorMessage: r.error_message || '',
-      createdAt: r.created_at,
-      updatedAt: r.updated_at,
-    }))
-  );
+// Batch gap-fill jobs (strictly delegated to batchFill.service.ts, isolated from kp_smart_match jobs)
+router.get('/course/:courseId/batch-jobs', requireAdmin, (req, res, next) => {
+  try {
+    const admin = getReqUser(req);
+    res.json(listBatchFillJobsForAdmin(admin, req.params.courseId));
+  } catch (err) {
+    next(err);
+  }
 });
 
-async function executeBatchFillJob(jobId: string) {
-  const job = db.prepare('SELECT * FROM batch_jobs WHERE id = ?').get(jobId) as Record<string, unknown> | undefined;
-  if (!job) return;
-  const courseId = String(job.course_id);
-  const config = safeJsonParse<{
-    items: Array<{ type: string; count: number; topic?: string; kpName?: string }>;
-    batchSize?: number;
-  }>(String(job.config_json || '{}'), { items: [] });
-
-  const progress = safeJsonParse<{ cursor: number; logs: string[] }>(String(job.progress_json || '{}'), {
-    cursor: 0,
-    logs: [],
-  });
-
-  // Expand into chunked steps of max 5 questions per API call (checkpointable!)
-  const chunks: Array<{ type: string; count: number; topic?: string; kpName?: string }> = [];
-  const stepSize = Math.max(1, Math.min(5, config.batchSize || 4));
-  for (const item of config.items) {
-    let rem = item.count;
-    while (rem > 0) {
-      const n = Math.min(stepSize, rem);
-      chunks.push({ type: item.type, count: n, topic: item.topic, kpName: item.kpName });
-      rem -= n;
-    }
+router.post('/course/:courseId/batch-jobs/start', requireAdmin, (req, res, next) => {
+  try {
+    const admin = getReqUser(req);
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      items?: unknown;
+      batchSize?: unknown;
+    };
+    const { job } = startBatchFillJobForAdmin(admin, req.params.courseId, body);
+    res.status(201).json(job);
+  } catch (err) {
+    next(err);
   }
-
-  runningBatchAbort.set(jobId, false);
-  db.prepare("UPDATE batch_jobs SET status = 'running', error_message = '', updated_at = ? WHERE id = ?").run(
-    nowIso(),
-    jobId
-  );
-
-  let completedItems = Number(job.completed_items || 0);
-  let failedItems = Number(job.failed_items || 0);
-
-  const insertQ = db.prepare(`
-    INSERT INTO questions (
-      id, course_id, chapter_id, source, type, difficulty, stem, options_json, answer, rubric_json,
-      explanation, knowledge_points_json, tags_json, verified_status, verify_note,
-      scope_status, is_ai_generated, source_basis, common_mistake, sub_questions_json,
-      reference_diagram_code, code_verification_status, concise_answer, keywords_json, memory_tip, stem_hash, created_at
-    )
-    VALUES (?, ?, NULL, 'generated', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unverified', 'AI批量补题，待人工核验', 'in_scope', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-
-  for (let i = progress.cursor; i < chunks.length; i++) {
-    if (runningBatchAbort.get(jobId)) {
-      db.prepare("UPDATE batch_jobs SET status = 'paused', progress_json = ?, updated_at = ? WHERE id = ?").run(
-        JSON.stringify(progress),
-        nowIso(),
-        jobId
-      );
-      return;
-    }
-
-    const chunk = chunks[i];
-    try {
-      const ctx = buildCourseContext(courseId, {
-        query: [chunk.kpName, chunk.topic, QUESTION_TYPE_LABELS[chunk.type]].filter(Boolean).join(' '),
-        maxTextbookChars: 7500,
-      });
-      const scopePrompt = buildScopePromptInstruction(courseId, chunk.type);
-
-      const generated = await chatJSON<{
-        questions: Array<{
-          difficulty?: string;
-          stem: string;
-          options?: string[];
-          answer: string;
-          conciseAnswer?: string;
-          keywords?: string[];
-          memoryTip?: string;
-          rubric?: string[];
-          explanation?: string;
-          knowledgePoints?: string[];
-          sourceBasis?: string;
-          commonMistake?: string;
-          referenceDiagramCode?: string;
-          subQuestions?: unknown[];
-        }>;
-      }>([
-        { role: 'system', content: STEM_SYSTEM_PROMPT },
-        {
-          role: 'user',
-          content: `为《${ctx.courseName}》按缺口批量补题：**${chunk.count} 道【${QUESTION_TYPE_LABELS[chunk.type] || chunk.type}】**（type="${chunk.type}"）。
-${chunk.kpName ? `重点覆盖知识点：${chunk.kpName}` : ''}
-${chunk.topic ? `指定专题：${chunk.topic}` : ''}
-【严格考纲范围】
-${scopePrompt}
-【老师重点】
-${ctx.keyPointsText || '无'}
-【课本内容】
-${ctx.textbookExcerpt}
-严格返回 JSON：{ "questions": [{ "difficulty": "medium", "stem": "", "options": [], "answer": "", "conciseAnswer": "", "keywords": [], "memoryTip": "", "rubric": [], "explanation": "", "knowledgePoints": [], "sourceBasis": "", "commonMistake": "", "referenceDiagramCode": "", "subQuestions": [] }] }`,
-        },
-      ], { usageContext: { feature: 'batch_generate', courseId, jobId, userId: job.user_id ? String(job.user_id) : null } });
-
-      const now = nowIso();
-      const codeVer = ['code_reading', 'code_fill', 'programming'].includes(chunk.type) ? 'pending_verify' : 'not_applicable';
-      let added = 0;
-      let rejectedInvalid = 0;
-      for (const q of (generated.questions || []).slice(0, chunk.count)) {
-        if (!q.stem || !q.answer) continue;
-        let opts = Array.isArray(q.options)
-          ? q.options.map((o) => String(o ?? '').trim())
-          : chunk.type === 'true_false'
-            ? ['正确', '错误']
-            : [];
-        if (chunk.type === 'single_choice' || chunk.type === 'multiple_choice') {
-          const choiceCheck = inspectChoiceQuestion({
-            type: chunk.type,
-            stem: q.stem,
-            options: opts,
-            answer: String(q.answer),
-          });
-          if (!choiceCheck.valid) {
-            if (choiceCheck.repairability === 'auto_high' && choiceCheck.proposedOptions) {
-              opts = choiceCheck.proposedOptions;
-            } else {
-              rejectedInvalid += 1;
-              continue;
-            }
-          }
-        }
-        const qId = uid();
-        insertQ.run(
-          qId,
-          courseId,
-          chunk.type,
-          q.difficulty === 'easy' || q.difficulty === 'hard' ? q.difficulty : 'medium',
-          q.stem,
-          JSON.stringify(opts),
-          String(q.answer),
-          JSON.stringify(Array.isArray(q.rubric) ? q.rubric : []),
-          q.explanation || '',
-          JSON.stringify(Array.isArray(q.knowledgePoints) ? q.knowledgePoints : chunk.kpName ? [chunk.kpName] : []),
-          JSON.stringify(['AI缺口补题', QUESTION_TYPE_LABELS[chunk.type] || chunk.type]),
-          q.sourceBasis || '依据课程考纲AI补题',
-          q.commonMistake || '',
-          JSON.stringify(Array.isArray(q.subQuestions) ? q.subQuestions : []),
-          q.referenceDiagramCode || '',
-          codeVer,
-          q.conciseAnswer || '',
-          JSON.stringify(Array.isArray(q.keywords) ? q.keywords : []),
-          q.memoryTip || '',
-          computeStemHash(q.stem),
-          now
-        );
-        autoLinkQuestion(courseId, qId);
-        added += 1;
-      }
-      completedItems += added;
-      progress.cursor = i + 1;
-      progress.logs.push(`批次 ${i + 1}/${chunks.length}：成功补齐 ${added} 道 ${QUESTION_TYPE_LABELS[chunk.type] || chunk.type}`);
-    } catch (err) {
-      failedItems += chunk.count;
-      progress.logs.push(`批次 ${i + 1}/${chunks.length} 失败：${(err as Error).message}`);
-      db.prepare(
-        "UPDATE batch_jobs SET status = 'failed', completed_items = ?, failed_items = ?, progress_json = ?, error_message = ?, updated_at = ? WHERE id = ?"
-      ).run(completedItems, failedItems, JSON.stringify(progress), (err as Error).message, nowIso(), jobId);
-      return;
-    }
-
-    db.prepare(
-      'UPDATE batch_jobs SET completed_items = ?, failed_items = ?, progress_json = ?, updated_at = ? WHERE id = ?'
-    ).run(completedItems, failedItems, JSON.stringify(progress), nowIso(), jobId);
-  }
-
-  db.prepare("UPDATE batch_jobs SET status = 'completed', completed_items = ?, progress_json = ?, updated_at = ? WHERE id = ?").run(
-    completedItems,
-    JSON.stringify(progress),
-    nowIso(),
-    jobId
-  );
-}
-
-router.post('/course/:courseId/batch-jobs/start', requireAdmin, (req, res) => {
-  const courseId = req.params.courseId;
-  const { items = [], batchSize = 4 } = req.body as {
-    items?: Array<{ type: string; count: number; topic?: string; kpName?: string }>;
-    batchSize?: number;
-  };
-  const validItems = items.filter((i) => i.type && i.count > 0);
-  if (validItems.length === 0) {
-    res.status(400).json({ error: '请至少指定一种需要补齐的题型和数量' });
-    return;
-  }
-
-  const totalItems = validItems.reduce((s, x) => s + x.count, 0);
-  const estimatedTokens = totalItems * 650;
-  const estimatedCostCny = Number(((estimatedTokens / 1000) * 0.003).toFixed(2));
-  const id = uid();
-  const now = nowIso();
-
-  const userId = getReqUserId(req);
-  db.prepare(`
-    INSERT INTO batch_jobs (id, course_id, user_id, job_type, status, total_items, completed_items, failed_items, estimated_tokens, estimated_cost_cny, config_json, progress_json, error_message, created_at, updated_at)
-    VALUES (?, ?, ?, 'gap_fill', 'pending', ?, 0, 0, ?, ?, ?, ?, '', ?, ?)
-  `).run(
-    id,
-    courseId,
-    userId,
-    totalItems,
-    estimatedTokens,
-    estimatedCostCny,
-    JSON.stringify({ items: validItems, batchSize }),
-    JSON.stringify({ cursor: 0, logs: [] }),
-    now,
-    now
-  );
-
-  void executeBatchFillJob(id);
-  res.status(201).json({ id, totalItems, estimatedTokens, estimatedCostCny, status: 'running' });
 });
 
-router.post('/batch-jobs/:jobId/pause', requireAdmin, (req, res) => {
-  runningBatchAbort.set(req.params.jobId, true);
-  db.prepare("UPDATE batch_jobs SET status = 'paused', updated_at = ? WHERE id = ?").run(nowIso(), req.params.jobId);
-  res.json({ ok: true });
+router.post('/batch-jobs/:jobId/pause', requireAdmin, (req, res, next) => {
+  try {
+    const admin = getReqUser(req);
+    const job = pauseBatchFillJobForAdmin(admin, req.params.jobId);
+    res.json({ ok: true, job });
+  } catch (err) {
+    next(err);
+  }
 });
 
-router.post('/batch-jobs/:jobId/resume', requireAdmin, (req, res) => {
-  void executeBatchFillJob(req.params.jobId);
-  res.json({ ok: true, status: 'running' });
+router.post('/batch-jobs/:jobId/resume', requireAdmin, (req, res, next) => {
+  try {
+    const admin = getReqUser(req);
+    const { job } = resumeBatchFillJobForAdmin(admin, req.params.jobId);
+    res.json({ ok: true, status: job.status, job });
+  } catch (err) {
+    next(err);
+  }
 });
 
 // ===== 4. MANUAL BACKUP TRIGGER =====

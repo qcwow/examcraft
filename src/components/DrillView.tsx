@@ -3,14 +3,11 @@ import {
   Target,
   Sparkles,
   Loader2,
-  CheckCircle2,
-  XCircle,
   ChevronLeft,
   ChevronRight,
   RefreshCw,
   Trash2,
   Eye,
-  BookMarked,
   MessageSquareText,
   ChevronDown,
   ChevronUp,
@@ -31,13 +28,22 @@ import {
   Clock,
   AlertTriangle,
   Flag,
+  BarChart3,
+  PenTool,
   X,
 } from 'lucide-react';
 import {
   applySavedQuestionOrder,
+  computeSkimStats,
   drillApi,
+  isSkimWeakRecord,
+  QuestionAnswerReviewPanel,
   recoveredToGradeResult,
+  SkimNavigatorPanel,
+  SkimQuestionPanel,
+  SkimSummaryModal,
   useDrillPersistence,
+  useSkimMode,
 } from '../features/drill';
 import { useRegisterAiPageContext } from '../features/ai-agent';
 import {
@@ -57,10 +63,20 @@ import {
 } from '../types';
 import { RichContent } from './RichContent';
 import { MissingImageNotice, QuestionMedia } from '../shared/components/QuestionMedia';
-import { AnswerPhoto, ReferenceDiagram } from './AnswerMedia';
-import { QuestionVerifyBar } from './QuestionVerifyBar';
+import { AnswerPhoto } from './AnswerMedia';
 import { QuestionAiDrawer, SelectionAskPopover, type SelectionAskRequest } from './QuestionAiDrawer';
-import { MaterialAnalysisInput, MaterialSubScoresView, parseMaterialAnswers } from './MaterialAnalysisSection';
+import { MaterialAnalysisInput, parseMaterialAnswers } from './MaterialAnalysisSection';
+import {
+  acceptServerNoteUpdate,
+  loadCourseBookmarks,
+  makeNoteKey,
+  savePersonalNote,
+  setLocalNoteDraft,
+  syncBookmarkFromServerResult,
+  togglePersonalBookmark,
+  usePersonalNotesStore,
+  verifyBookmarkItem,
+} from '../shared/stores/personalNotesStore';
 
 interface DrillViewProps {
   userId: string;
@@ -68,8 +84,11 @@ interface DrillViewProps {
   isAdmin?: boolean;
   initialChapterId?: string | null;
   initialKpId?: string | null;
+  initialQuestionId?: string | null;
+  initialRightTab?: 'nav' | 'ai' | 'notes' | null;
   hasExternalTiku?: boolean;
   onRefreshCourse: () => void;
+  onOpenChapter?: (chapterId: string) => void;
 }
 
 const ALL_TYPES: Array<{ value: QuestionType | 'all'; label: string }> = [
@@ -112,8 +131,11 @@ export const DrillView: React.FC<DrillViewProps> = ({
   isAdmin = false,
   initialChapterId,
   initialKpId,
+  initialQuestionId,
+  initialRightTab,
   hasExternalTiku,
   onRefreshCourse,
+  onOpenChapter,
 }) => {
   const [chapters, setChapters] = useState<ChapterSummary[]>([]);
   const [filterType, setFilterType] = useState<QuestionType | 'all'>('all');
@@ -144,6 +166,8 @@ export const DrillView: React.FC<DrillViewProps> = ({
   const [historyModalOpen, setHistoryModalOpen] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyData, setHistoryData] = useState<DrillHistoryResponse | null>(null);
+  const [skimSummaryOpen, setSkimSummaryOpen] = useState(false);
+  const [formalSubsetIds, setFormalSubsetIds] = useState<string[] | null>(null);
 
   // Workbench UI preferences
   const [configOpen, setConfigOpen] = useState<boolean>(() => localStorage.getItem('ec_drill_cfg_open') !== '0');
@@ -170,7 +194,19 @@ export const DrillView: React.FC<DrillViewProps> = ({
 
   // Question feedback modal
   const [feedbackOpen, setFeedbackOpen] = useState(false);
-  const [feedbackReason, setFeedbackReason] = useState<'wrong_answer' | 'typo' | 'out_of_scope' | 'duplicate' | 'unclear' | 'other'>('wrong_answer');
+  const [feedbackReason, setFeedbackReason] = useState<
+    | 'wrong_answer'
+    | 'typo'
+    | 'out_of_scope'
+    | 'duplicate'
+    | 'unclear'
+    | 'missing_image'
+    | 'wrong_image'
+    | 'cropped_image'
+    | 'answer_leaked_in_image'
+    | 'blurry_image'
+    | 'other'
+  >('wrong_answer');
   const [feedbackDetail, setFeedbackDetail] = useState('');
   const [feedbackSuggested, setFeedbackSuggested] = useState('');
   const [submittingFeedback, setSubmittingFeedback] = useState(false);
@@ -189,9 +225,25 @@ export const DrillView: React.FC<DrillViewProps> = ({
   const [creatingVariant, setCreatingVariant] = useState(false);
   const [banner, setBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  // Per-user bookmarks & private notes for questions
-  const [bookmarkMap, setBookmarkMap] = useState<Record<string, { isBookmarked: boolean; noteMarkdown: string }>>({});
+  // Unified per-user personal notes & bookmarks store (shared with Global AI, Question AI Drawer & My Notes)
+  const notesStore = usePersonalNotesStore(userId);
   const [savingNote, setSavingNote] = useState(false);
+  const [notePreviewMode, setNotePreviewMode] = useState(false);
+  const courseBookmarkState = notesStore.courseStatus[course.id];
+
+  const getQuestionBookmark = (qId: string) => {
+    const key = makeNoteKey('question', qId);
+    const entry = notesStore.entries[key];
+    return {
+      isBookmarked: Boolean(entry?.isBookmarked),
+      noteMarkdown: entry?.noteMarkdown || '',
+      draftMarkdown: key in notesStore.dirtyDrafts ? notesStore.dirtyDrafts[key] : (entry?.noteMarkdown || ''),
+      hasUnsavedDraft: key in notesStore.dirtyDrafts,
+      pendingServerUpdate: notesStore.serverUpdatePending[key],
+      itemState: notesStore.itemStatus[key],
+      updatedAt: entry?.updatedAt || '',
+    };
+  };
 
   const latestPhotosRef = useRef<Record<string, string>>({});
   latestPhotosRef.current = photos;
@@ -230,18 +282,35 @@ export const DrillView: React.FC<DrillViewProps> = ({
     setRightTab(tab);
   };
 
-  // 1. Load static course metadata (chapters + personal bookmarks)
+  // 1. Load static course metadata (chapters + unified personal bookmarks with explicit error state)
   useEffect(() => {
     drillApi.listChapters(course.id).then(setChapters).catch(() => {});
-    drillApi
-      .listQuestionBookmarks(course.id)
-      .then((list) => {
-        const m: Record<string, { isBookmarked: boolean; noteMarkdown: string }> = {};
-        for (const it of list) m[it.targetId] = { isBookmarked: it.isBookmarked, noteMarkdown: it.noteMarkdown };
-        setBookmarkMap(m);
-      })
-      .catch(() => {});
-  }, [course.id]);
+    void loadCourseBookmarks(userId, course.id, 'question', true);
+  }, [userId, course.id]);
+
+  // Honor deep-link navigation to a specific question & notes tab (e.g. from Global AI "查看笔记" or "我的笔记")
+  useEffect(() => {
+    if (!initialQuestionId) return;
+    setFilterType('all');
+    setFilterChapter('all');
+    setFilterKpId('all');
+    setFilterSource('all');
+    setFilterDifficulty('all');
+    setScopeFilter('all');
+    setSearchKeyword('');
+    setCurrentQuestionId(initialQuestionId);
+    if (initialRightTab) {
+      setRightPanelOpen(true);
+      setRightTab(initialRightTab);
+    }
+  }, [initialQuestionId, initialRightTab]);
+
+  // Re-verify fresh server truth whenever opening the Notes tab or switching question while Notes tab is open
+  // (strictly preserves unsaved local drafts!)
+  useEffect(() => {
+    if (!rightPanelOpen || rightTab !== 'notes' || !currentQuestionId) return;
+    void verifyBookmarkItem(userId, 'question', currentQuestionId);
+  }, [userId, rightPanelOpen, rightTab, currentQuestionId]);
 
   // 2. Round-isolated persistence, hydration, conflict rebase & multi-tab sync via useDrillPersistence
   const firstPostHydrateRef = useRef(true);
@@ -374,16 +443,26 @@ export const DrillView: React.FC<DrillViewProps> = ({
     loadQuestions().catch(() => setQuestionsLoaded(true));
   }, [hydrated, loadQuestions]);
 
-  // 4. Compute filtered + stably ordered question list
-  const filteredQuestions = useMemo(() => {
+  // 3.5 Skim Mode (看刷模式) independent state & progressive hint manager
+  const skim = useSkimMode({
+    userId,
+    courseId: course.id,
+    currentQuestionId,
+    onSyncError: (msg) => setBanner({ type: 'err', text: msg }),
+  });
+  const isSkimMode = skim.drillMode === 'skim';
+
+  // Restore saved skim question position on initial page load if user's last mode was 'skim'
+  const restoredSkimPosRef = useRef(false);
+  useEffect(() => {
+    restoredSkimPosRef.current = false;
+  }, [userId, course.id]);
+
+  // 4. Compute base filtered + stably ordered question list (shared by Normal & Skim)
+  const baseFilteredQuestions = useMemo(() => {
     const kw = searchKeyword.trim().toLowerCase();
     const matched = questions.filter((q) => {
       if (filterSource !== 'all' && q.source !== filterSource) return false;
-      if (scopeFilter === 'unanswered' && results[q.id]) return false;
-      if (scopeFilter === 'wrong') {
-        const r = results[q.id];
-        if (!r || r.gradingStatus === 'pending_grade' || r.isCorrect !== false) return false;
-      }
       if (!kw) return true;
       return (
         q.stem.toLowerCase().includes(kw) ||
@@ -392,7 +471,48 @@ export const DrillView: React.FC<DrillViewProps> = ({
       );
     });
     return applySavedQuestionOrder(matched, savedOrderIds);
-  }, [questions, filterSource, scopeFilter, searchKeyword, results, savedOrderIds]);
+  }, [questions, filterSource, searchKeyword, savedOrderIds]);
+
+  const filteredQuestions = useMemo(() => {
+    if (isSkimMode) {
+      return baseFilteredQuestions.filter((q) => {
+        const rec = skim.records[q.id];
+        if (skim.skimFilter === 'unviewed') return !rec?.viewed;
+        if (skim.skimFilter === 'hinted') return Boolean(rec && rec.maxHintLevel > 0);
+        if (skim.skimFilter === 'revealed') return Boolean(rec?.answerRevealed);
+        if (skim.skimFilter === 'important') return Boolean(rec?.isImportant);
+        if (skim.skimFilter === 'weak') return isSkimWeakRecord(rec);
+        return true;
+      });
+    }
+    return baseFilteredQuestions.filter((q) => {
+      if (formalSubsetIds && !formalSubsetIds.includes(q.id)) return false;
+      if (scopeFilter === 'unanswered' && results[q.id]) return false;
+      if (scopeFilter === 'wrong') {
+        const r = results[q.id];
+        if (!r || r.gradingStatus === 'pending_grade' || r.isCorrect !== false) return false;
+      }
+      return true;
+    });
+  }, [baseFilteredQuestions, isSkimMode, skim.records, skim.skimFilter, formalSubsetIds, scopeFilter, results]);
+
+  const skimStats = useMemo(
+    () => computeSkimStats(filteredQuestions, skim.records),
+    [filteredQuestions, skim.records]
+  );
+
+  const baseWeakSkimIds = useMemo(
+    () => baseFilteredQuestions.filter((q) => isSkimWeakRecord(skim.records[q.id])).map((q) => q.id),
+    [baseFilteredQuestions, skim.records]
+  );
+
+  useEffect(() => {
+    if (!isSkimMode || !skim.skimHydrated || !questionsLoaded || restoredSkimPosRef.current) return;
+    restoredSkimPosRef.current = true;
+    if (skim.savedSkimQuestionId && filteredQuestions.some((q) => q.id === skim.savedSkimQuestionId)) {
+      setCurrentQuestionId(skim.savedSkimQuestionId);
+    }
+  }, [isSkimMode, skim.skimHydrated, skim.savedSkimQuestionId, questionsLoaded, filteredQuestions]);
 
   // Resolve activeIdx purely from stable currentQuestionId!
   const activeIdx = useMemo(() => {
@@ -518,20 +638,28 @@ export const DrillView: React.FC<DrillViewProps> = ({
     currentQ
       ? {
           pageId: 'drill',
-          pageTitle: '专项题型刷题',
+          pageTitle: isSkimMode ? '专项刷题 · 看刷模式' : '专项题型刷题',
           courseId: course.id,
           courseName: course.name,
           chapterId: currentQ.chapterId || (filterChapter !== 'all' ? filterChapter : null),
           questionId: currentQ.id,
           questionIndex: activeIdx + 1,
           questionTotal: filteredQuestions.length,
-          userAnswerDraft: currentAns || null,
-          answerRevealed: Boolean(currentRes || previewAnswer),
-          currentAction: currentRes ? '查看判卷解析' : '正在作答题目',
+          userAnswerDraft: isSkimMode ? null : currentAns || null,
+          answerRevealed: isSkimMode ? skim.currentStage >= 3 : Boolean(currentRes || previewAnswer),
+          currentAction: isSkimMode
+            ? skim.currentStage >= 3
+              ? '看刷模式：查看完整解析'
+              : skim.currentStage > 0
+                ? `看刷模式：已查看第 ${skim.currentStage} 级提示`
+                : '看刷模式：快速阅题思考中'
+            : currentRes
+              ? '查看判卷解析'
+              : '正在作答题目',
         }
       : {
           pageId: 'drill',
-          pageTitle: '专项题型刷题',
+          pageTitle: isSkimMode ? '专项刷题 · 看刷模式' : '专项题型刷题',
           courseId: course.id,
           courseName: course.name,
           questionId: null,
@@ -569,15 +697,72 @@ export const DrillView: React.FC<DrillViewProps> = ({
       const target = filteredQuestions[clamped];
       if (!target) return;
       const nextNav = Math.floor(clamped / 50);
-      if (coordinatorRef.current && coordinatorRef.current.getDirtyDraftIds().length > 0) {
+      if (isSkimMode) {
+        if (currentQ && currentQ.id !== target.id) {
+          skim.markViewedOnLeave(currentQ.id, target.id);
+        } else {
+          skim.saveCurrentSkimPosition(target.id);
+        }
+      } else if (coordinatorRef.current && coordinatorRef.current.getDirtyDraftIds().length > 0) {
         coordinatorRef.current.recordMetaEdit({ currentQuestionId: target.id, navPage: nextNav });
         void flushNow();
       }
       setCurrentQuestionId(target.id);
       setNavPage(nextNav);
     },
-    [filteredQuestions, coordinatorRef, flushNow]
+    [filteredQuestions, isSkimMode, currentQ, skim, coordinatorRef, flushNow]
   );
+
+  const handleSkimHasIdeaNext = useCallback(() => {
+    if (!currentQ) return;
+    const isLast = activeIdx >= filteredQuestions.length - 1;
+    const nextQ = !isLast ? filteredQuestions[activeIdx + 1] : null;
+    skim.markHasIdea(currentQ.id, nextQ ? nextQ.id : currentQ.id);
+    if (nextQ) {
+      setCurrentQuestionId(nextQ.id);
+      setNavPage(Math.floor((activeIdx + 1) / 50));
+    } else {
+      setSkimSummaryOpen(true);
+    }
+  }, [currentQ, activeIdx, filteredQuestions, skim]);
+
+  const handleStartFormalFromSkimWeak = useCallback(
+    (targetIds: string[]) => {
+      if (targetIds.length === 0) {
+        setBanner({ type: 'ok', text: '当前没有使用提示、看过答案或标记重点的题目，无需转入薄弱正式练习。' });
+        return;
+      }
+      setSkimSummaryOpen(false);
+      setFormalSubsetIds(targetIds);
+      setScopeFilter('all');
+      setPreviewAnswer(false);
+      skim.setDrillMode('normal');
+      setCurrentQuestionId(targetIds[0]);
+      setNavPage(0);
+      setBanner({
+        type: 'ok',
+        text: `已将 ${targetIds.length} 道看刷薄弱/重点题转为正式练习（隐藏提示与答案，独立作答评分，原看刷记录完整保留）。`,
+      });
+    },
+    [skim]
+  );
+
+  const handleResetSkimRound = useCallback(async () => {
+    if (!confirm('确定结束当前看刷轮次并开启新一轮？（原有看刷轮次将被归档保留，不影响正常刷题记录与掌握率）')) {
+      return;
+    }
+    try {
+      const fresh = await skim.resetSkimRound('all');
+      setSkimSummaryOpen(false);
+      if (baseFilteredQuestions[0]?.id) {
+        setCurrentQuestionId(baseFilteredQuestions[0].id);
+        setNavPage(0);
+      }
+      setBanner({ type: 'ok', text: `已开启第 ${fresh.roundNo} 轮看刷模式，可重新快速过一遍全部题目！` });
+    } catch (err) {
+      setBanner({ type: 'err', text: (err as Error).message || '开启新一轮看刷失败' });
+    }
+  }, [skim, baseFilteredQuestions]);
 
   const handleGenerate = async () => {
     setGenerating(true);
@@ -595,10 +780,12 @@ export const DrillView: React.FC<DrillViewProps> = ({
       });
       setFilterType(genType);
       setScopeFilter('all');
+      setFormalSubsetIds(null);
+      if (isSkimMode) skim.setSkimFilter('all');
       if (res.questions[0]?.id) setCurrentQuestionId(res.questions[0].id);
       setBanner({
         type: 'ok',
-        text: `AI 已生成 ${res.questions.length} 道【${QUESTION_TYPE_META[genType].label}】（${genSharePolicy === 'course_shared' ? '已入本课程共享候选题库' : '已存入你的个人题库'}），立即开始刷题！`,
+        text: `AI 已生成 ${res.questions.length} 道【${QUESTION_TYPE_META[genType].label}】（${genSharePolicy === 'course_shared' ? '已入本课程共享候选题库' : '已存入你的个人题库'}），${isSkimMode ? '已就绪可直接看刷！' : '立即开始刷题！'}`,
       });
       await loadQuestions();
       onRefreshCourse();
@@ -721,12 +908,14 @@ export const DrillView: React.FC<DrillViewProps> = ({
     }
   };
 
-  // Keyboard shortcuts for fast objective drilling
+  // Keyboard shortcuts (strictly separated between Normal Mode & Skim Mode, never hijacking inputs/AI chat)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if (!currentQ || resetModalOpen || historyModalOpen) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const targetEl = e.target as HTMLElement | null;
+      const tag = targetEl?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || targetEl?.isContentEditable) return;
+      if (!currentQ || resetModalOpen || historyModalOpen || feedbackOpen || skimSummaryOpen) return;
 
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
@@ -736,6 +925,28 @@ export const DrillView: React.FC<DrillViewProps> = ({
       if (e.key === 'ArrowRight') {
         e.preventDefault();
         goToIndex(activeIdx + 1);
+        return;
+      }
+
+      if (isSkimMode) {
+        if (tag === 'BUTTON' && (e.key === ' ' || e.key === 'Enter')) return;
+        if (e.key === ' ') {
+          e.preventDefault();
+          if (skim.currentStage === 0) void skim.requestHint(currentQ.id, 1);
+          else if (skim.currentStage === 1) void skim.requestHint(currentQ.id, 2);
+          else if (skim.currentStage === 2) skim.revealAnswer(currentQ.id);
+          return;
+        }
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          handleSkimHasIdeaNext();
+          return;
+        }
+        if (e.key.toLowerCase() === 'f') {
+          e.preventDefault();
+          skim.toggleImportant(currentQ.id);
+          return;
+        }
         return;
       }
 
@@ -755,7 +966,21 @@ export const DrillView: React.FC<DrillViewProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [currentQ, activeIdx, goToIndex, instantJudge, autoNextOnCorrect, grading, resetModalOpen, historyModalOpen]);
+  }, [
+    currentQ,
+    activeIdx,
+    goToIndex,
+    isSkimMode,
+    skim,
+    handleSkimHasIdeaNext,
+    instantJudge,
+    autoNextOnCorrect,
+    grading,
+    resetModalOpen,
+    historyModalOpen,
+    feedbackOpen,
+    skimSummaryOpen,
+  ]);
 
   const handleVariant = async () => {
     if (!currentQ) return;
@@ -867,8 +1092,28 @@ export const DrillView: React.FC<DrillViewProps> = ({
         <div className="mx-auto max-w-[1440px] flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-indigo-200 bg-white px-4 py-2.5 shadow-sm">
           <div className="flex items-center gap-2.5 text-xs">
             <span className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-2.5 py-1 font-bold text-white">
-              <Target className="h-3.5 w-3.5" /> 沉浸刷题模式
+              <Target className="h-3.5 w-3.5" /> {isSkimMode ? '沉浸看刷模式' : '沉浸刷题模式'}
             </span>
+            <div className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-100 p-0.5">
+              <button
+                type="button"
+                onClick={() => skim.setDrillMode('normal')}
+                className={`rounded-md px-2 py-0.5 text-[11px] font-bold transition ${
+                  !isSkimMode ? 'bg-white text-indigo-700 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                正常刷题
+              </button>
+              <button
+                type="button"
+                onClick={() => skim.setDrillMode('skim')}
+                className={`rounded-md px-2 py-0.5 text-[11px] font-bold transition ${
+                  isSkimMode ? 'bg-emerald-600 text-white shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                看刷模式
+              </button>
+            </div>
             <span className="font-bold text-slate-800">{course.name}</span>
             <span className="text-slate-400">·</span>
             <span className="text-slate-600">
@@ -894,14 +1139,64 @@ export const DrillView: React.FC<DrillViewProps> = ({
       ) : (
         /* Collapsible Full Practice Workbench Header & Config Panel */
         <div data-ai-target="drill-filter-bar" className="rounded-2xl border border-slate-200 bg-white shadow-xs overflow-hidden">
-          {/* Row 0: Compact Summary + Sync Status + Search + Controls */}
+          {/* Row 0: Compact Summary + Mode Switcher + Sync Status + Search + Controls */}
           <div className="flex flex-wrap items-center justify-between gap-2.5 px-4 py-3 border-b border-slate-100">
             <div className="flex flex-wrap items-center gap-2">
               <Target className="h-5 w-5 text-emerald-600 shrink-0" />
               <h1 className="text-base font-extrabold text-slate-900">专项题型刷题</h1>
+
+              {/* Segmented Mode Control: 正常刷题 | 看刷模式 */}
+              <div
+                role="tablist"
+                aria-label="刷题模式切换"
+                className="inline-flex items-center rounded-xl border border-slate-200 bg-slate-100 p-0.5"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={!isSkimMode}
+                  data-testid="drill-mode-normal"
+                  onClick={() => skim.setDrillMode('normal')}
+                  className={`rounded-lg px-3 py-1 text-xs font-bold transition ${
+                    !isSkimMode
+                      ? 'bg-white text-indigo-700 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  正常刷题
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={isSkimMode}
+                  data-testid="drill-mode-skim"
+                  onClick={() => {
+                    skim.setDrillMode('skim');
+                    if (currentQ) skim.saveCurrentSkimPosition(currentQ.id);
+                  }}
+                  className={`inline-flex items-center gap-1 rounded-lg px-3 py-1 text-xs font-bold transition ${
+                    isSkimMode
+                      ? 'bg-emerald-600 text-white shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Eye className="h-3.5 w-3.5" /> 看刷模式
+                </button>
+              </div>
+
               <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-bold text-slate-700">
-                第 {roundNo} 轮 · {activeTypeLabel} · {filteredQuestions.length} 题
+                第 {isSkimMode ? skim.roundNo : roundNo} 轮 · {activeTypeLabel} · {filteredQuestions.length} 题
               </span>
+              {!isSkimMode && formalSubsetIds && (
+                <button
+                  type="button"
+                  data-testid="clear-formal-subset-btn"
+                  onClick={() => setFormalSubsetIds(null)}
+                  className="rounded-full bg-violet-50 border border-violet-200 px-2.5 py-0.5 text-[11px] font-bold text-violet-700 hover:bg-violet-100"
+                >
+                  看刷薄弱转正式练习 ({formalSubsetIds.length}题) · 退出 ✕
+                </button>
+              )}
               {syncState === 'synced' && (
                 <span
                   data-testid="drill-sync-badge"
@@ -979,69 +1274,134 @@ export const DrillView: React.FC<DrillViewProps> = ({
             </div>
           </div>
 
-          {/* Row 0.5: Always-Accessible Continue Learning, Quick Scope & Round Controls */}
-          <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-slate-50/80 border-b border-slate-100 text-xs">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={handleContinueLast}
-                className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-indigo-700 transition"
-              >
-                <Play className="h-3 w-3" /> 继续上次练习
-              </button>
-              <button
-                type="button"
-                onClick={handleJumpFirstUnanswered}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 transition"
-              >
-                <SkipForward className="h-3 w-3 text-emerald-600" /> 跳至第一道未做
-              </button>
+          {/* Row 0.5: Mode-specific Quick Controls (Normal vs Skim) */}
+          {isSkimMode ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-emerald-50/50 border-b border-emerald-100 text-xs">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <div className="inline-flex flex-wrap items-center rounded-lg border border-emerald-200 bg-white p-0.5">
+                  {(
+                    [
+                      ['all', '全部题目'],
+                      ['unviewed', '只看未浏览'],
+                      ['hinted', '需提示题'],
+                      ['revealed', '看过答案'],
+                      ['important', '重点标记'],
+                      ['weak', '薄弱汇总'],
+                    ] as const
+                  ).map(([val, lbl]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      data-testid={`skim-filter-${val}`}
+                      onClick={() => skim.setSkimFilter(val)}
+                      className={`rounded-md px-2 py-0.5 text-[11px] font-semibold transition ${
+                        skim.skimFilter === val ? 'bg-emerald-600 text-white' : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+              </div>
 
-              <div className="inline-flex items-center rounded-lg border border-slate-200 bg-white p-0.5 ml-1">
-                {(
-                  [
-                    ['all', '全部题目'],
-                    ['unanswered', '只练未做题'],
-                    ['wrong', '只练错题'],
-                  ] as const
-                ).map(([val, lbl]) => (
-                  <button
-                    key={val}
-                    type="button"
-                    onClick={() => setScopeFilter(val)}
-                    className={`rounded-md px-2 py-0.5 text-[11px] font-semibold transition ${
-                      scopeFilter === val ? 'bg-slate-900 text-white' : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    {lbl}
-                  </button>
-                ))}
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="hidden sm:inline-block text-[11px] text-emerald-800">
+                  已浏览 <strong>{skimStats.viewed}</strong>/{skimStats.total} · 有思路{' '}
+                  <strong>{skimStats.hasIdea}</strong> · 重点 <strong>{skimStats.important}</strong>
+                </span>
+                <button
+                  type="button"
+                  data-testid="skim-to-formal-btn"
+                  disabled={baseWeakSkimIds.length === 0}
+                  onClick={() => handleStartFormalFromSkimWeak(baseWeakSkimIds)}
+                  className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-indigo-700 disabled:opacity-40"
+                  title="将本轮用过提示、看过答案或标为重点的题目转为正式练习（隐藏答案，独立评分）"
+                >
+                  <PenTool className="h-3 w-3" /> 转为正式练习 ({baseWeakSkimIds.length})
+                </button>
+                <button
+                  type="button"
+                  data-testid="skim-open-summary-btn"
+                  onClick={() => setSkimSummaryOpen(true)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  <BarChart3 className="h-3 w-3 text-indigo-600" /> 看刷总结
+                </button>
+                <button
+                  type="button"
+                  data-testid="skim-reset-round-btn"
+                  onClick={() => void handleResetSkimRound()}
+                  disabled={skim.resettingSkim}
+                  className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+                >
+                  <RotateCcw className="h-3 w-3" /> 重新看刷全部
+                </button>
               </div>
             </div>
+          ) : (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-slate-50/80 border-b border-slate-100 text-xs">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={handleContinueLast}
+                  className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-indigo-700 transition"
+                >
+                  <Play className="h-3 w-3" /> 继续上次练习
+                </button>
+                <button
+                  type="button"
+                  onClick={handleJumpFirstUnanswered}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 transition"
+                >
+                  <SkipForward className="h-3 w-3 text-emerald-600" /> 跳至第一道未做
+                </button>
 
-            <div className="flex flex-wrap items-center gap-2">
-              {recoveredCount > 0 && (
-                <span className="hidden sm:inline-block text-[11px] text-slate-500">
-                  本轮已累计完成 <strong className="text-slate-800">{Object.keys(results).length}</strong> 题
-                </span>
-              )}
-              <button
-                type="button"
-                onClick={() => void handleOpenHistory()}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
-              >
-                <History className="h-3 w-3 text-indigo-600" /> 历史练习记录
-                {pastRounds.length > 0 && <span className="text-[10px] text-slate-400">({pastRounds.length + 1}轮)</span>}
-              </button>
-              <button
-                type="button"
-                onClick={() => setResetModalOpen(true)}
-                className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-50"
-              >
-                <RotateCcw className="h-3 w-3" /> 重新开始本轮
-              </button>
+                <div className="inline-flex items-center rounded-lg border border-slate-200 bg-white p-0.5 ml-1">
+                  {(
+                    [
+                      ['all', '全部题目'],
+                      ['unanswered', '只练未做题'],
+                      ['wrong', '只练错题'],
+                    ] as const
+                  ).map(([val, lbl]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      onClick={() => setScopeFilter(val)}
+                      className={`rounded-md px-2 py-0.5 text-[11px] font-semibold transition ${
+                        scopeFilter === val ? 'bg-slate-900 text-white' : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {recoveredCount > 0 && (
+                  <span className="hidden sm:inline-block text-[11px] text-slate-500">
+                    本轮已累计完成 <strong className="text-slate-800">{Object.keys(results).length}</strong> 题
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void handleOpenHistory()}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
+                >
+                  <History className="h-3 w-3 text-indigo-600" /> 历史练习记录
+                  {pastRounds.length > 0 && <span className="text-[10px] text-slate-400">({pastRounds.length + 1}轮)</span>}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setResetModalOpen(true)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-50"
+                >
+                  <RotateCcw className="h-3 w-3" /> 重新开始本轮
+                </button>
+              </div>
             </div>
-          </div>
+          )}
 
           {/* Expandable Full Filter, Preferences & AI Generator Controls */}
           {configOpen && (
@@ -1268,13 +1628,23 @@ export const DrillView: React.FC<DrillViewProps> = ({
           <Target className="h-10 w-10 text-slate-300 mx-auto" />
           <div className="text-base font-bold text-slate-700">当前筛选条件下暂无题目</div>
           <p className="text-xs text-slate-400">
-            {scopeFilter === 'wrong'
-              ? '本轮当前筛选下暂无错题，可以切换回「全部题目」或「只练未做题」。'
-              : scopeFilter === 'unanswered'
-                ? '恭喜！当前筛选范围内已无未做题目。'
-                : '点击上方「AI 出一组题」立刻生成专项练习，或清空搜索词/切换其他题型查看已有题库。'}
+            {isSkimMode && skim.skimFilter !== 'all'
+              ? '当前看刷筛选分类下暂无题目，可切换回「全部题目」继续快速阅题。'
+              : scopeFilter === 'wrong'
+                ? '本轮当前筛选下暂无错题，可以切换回「全部题目」或「只练未做题」。'
+                : scopeFilter === 'unanswered'
+                  ? '恭喜！当前筛选范围内已无未做题目。'
+                  : '点击上方「AI 出一组题」立刻生成专项练习，或清空搜索词/切换其他题型查看已有题库。'}
           </p>
-          {scopeFilter !== 'all' && (
+          {isSkimMode && skim.skimFilter !== 'all' ? (
+            <button
+              type="button"
+              onClick={() => skim.setSkimFilter('all')}
+              className="mt-2 rounded-xl bg-emerald-600 px-4 py-1.5 text-xs font-bold text-white hover:bg-emerald-700"
+            >
+              返回「全部题目」
+            </button>
+          ) : scopeFilter !== 'all' ? (
             <button
               type="button"
               onClick={() => setScopeFilter('all')}
@@ -1282,7 +1652,7 @@ export const DrillView: React.FC<DrillViewProps> = ({
             >
               返回「全部题目」
             </button>
-          )}
+          ) : null}
         </div>
       ) : (
         <div className={immersiveMode ? 'mx-auto max-w-[1440px] flex flex-col lg:flex-row gap-4 items-start' : 'flex flex-col lg:flex-row gap-4 items-start'}>
@@ -1367,29 +1737,29 @@ export const DrillView: React.FC<DrillViewProps> = ({
                     </button>
                     <button
                       onClick={async () => {
-                        const prev = bookmarkMap[currentQ.id] || { isBookmarked: false, noteMarkdown: '' };
-                        const nextFav = !prev.isBookmarked;
-                        setBookmarkMap((m) => ({ ...m, [currentQ.id]: { ...prev, isBookmarked: nextFav } }));
-                        await drillApi.upsertQuestionBookmark({
-                          courseId: course.id,
-                          targetType: 'question',
-                          targetId: currentQ.id,
-                          isBookmarked: nextFav,
-                        });
+                        try {
+                          await togglePersonalBookmark(userId, {
+                            courseId: course.id,
+                            targetType: 'question',
+                            targetId: currentQ.id,
+                          });
+                        } catch (err) {
+                          setBanner({ type: 'err', text: `收藏状态更新失败：${(err as Error).message}` });
+                        }
                       }}
                       className={`rounded-lg px-2 py-1 text-xs font-semibold ${
-                        bookmarkMap[currentQ.id]?.isBookmarked
+                        getQuestionBookmark(currentQ.id).isBookmarked
                           ? 'bg-amber-100 text-amber-800'
                           : 'border border-slate-200 text-slate-500 hover:bg-slate-50'
                       }`}
-                      title="个人收藏（仅自己可见）"
+                      title="个人收藏（仅自己可见，跨端实时同步）"
                     >
-                      {bookmarkMap[currentQ.id]?.isBookmarked ? '★ 已收藏' : '☆ 收藏'}
+                      {getQuestionBookmark(currentQ.id).isBookmarked ? '★ 已收藏' : '☆ 收藏'}
                     </button>
                     <button
                       onClick={() => openRightTab('notes')}
                       className={`rounded-lg px-2 py-1 text-xs font-semibold ${
-                        bookmarkMap[currentQ.id]?.noteMarkdown
+                        getQuestionBookmark(currentQ.id).noteMarkdown
                           ? 'bg-indigo-50 text-indigo-700 border border-indigo-200'
                           : 'border border-slate-200 text-slate-500 hover:bg-slate-50'
                       }`}
@@ -1435,6 +1805,35 @@ export const DrillView: React.FC<DrillViewProps> = ({
                     )}
                 </div>
 
+                {/* Mode-Specific Arena: Skim Mode vs Normal Answer Mode */}
+                {isSkimMode ? (
+                  <SkimQuestionPanel
+                    question={currentQ}
+                    activeIdx={activeIdx}
+                    totalCount={filteredQuestions.length}
+                    record={skim.records[currentQ.id]}
+                    stage={skim.currentStage}
+                    hintBundle={skim.currentHintBundle}
+                    loadingHintLevel={skim.loadingHintLevel}
+                    hintError={skim.hintError}
+                    isAdmin={isAdmin}
+                    hasExternalTiku={hasExternalTiku}
+                    creatingVariant={creatingVariant}
+                    onPrev={() => goToIndex(activeIdx - 1)}
+                    onHasIdeaNext={handleSkimHasIdeaNext}
+                    onRequestHint={(lvl) => void skim.requestHint(currentQ.id, lvl)}
+                    onRevealAnswer={() => skim.revealAnswer(currentQ.id)}
+                    onToggleImportant={() => skim.toggleImportant(currentQ.id)}
+                    onOpenSummary={() => setSkimSummaryOpen(true)}
+                    onQuestionUpdated={(updated) => {
+                      setQuestions((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+                    }}
+                    onOpenAiTutor={() => openRightTab('ai')}
+                    onOpenNotes={() => openRightTab('notes')}
+                    onGenerateVariant={() => void handleVariant()}
+                  />
+                ) : (
+                  <>
                 {/* Answer Input Area */}
                 <div className="space-y-2.5 pt-1">
                   {currentQ.type === 'single_choice' && (
@@ -1646,204 +2045,65 @@ export const DrillView: React.FC<DrillViewProps> = ({
                   </div>
                 </div>
 
-                {/* Grading & Knowledge Review Result */}
+                {/* Grading & Knowledge Review Result (shared QuestionAnswerReviewPanel) */}
                 {currentRes && (
-                  <div
-                    className={`rounded-2xl border p-5 space-y-4 ${
-                      currentRes.gradingStatus === 'pending_grade'
-                        ? 'border-orange-300 bg-orange-50/70'
-                        : currentRes.isCorrect
-                          ? 'border-emerald-200 bg-emerald-50/60'
-                          : 'border-rose-200 bg-rose-50/60'
-                    }`}
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        {currentRes.gradingStatus === 'pending_grade' ? (
-                          <span className="font-bold text-sm text-orange-800">
-                            ⏳ 待批改（AI阅卷暂未执行，未判 0 分，请人工自评或重试）
-                          </span>
-                        ) : currentRes.isCorrect ? (
-                          <>
-                            <CheckCircle2 className="h-5 w-5 text-emerald-600" />
-                            <span className="font-bold text-sm text-emerald-800">回答正确 / 达标</span>
-                          </>
-                        ) : (
-                          <>
-                            <XCircle className="h-5 w-5 text-rose-600" />
-                            <span className="font-bold text-sm text-rose-800">存在失分（已自动收录至错题本）</span>
-                          </>
-                        )}
-                      </div>
-                      <div className="flex items-center gap-2">
-                        {currentRes.attemptedAt && (
-                          <span className="text-[11px] text-slate-500">
-                            提交时间：{formatAttemptTime(currentRes.attemptedAt)}
-                          </span>
-                        )}
-                        {currentRes.earnedScore !== null && (
-                          <span className="rounded-lg bg-white px-3 py-1 text-sm font-bold text-slate-900 shadow-2xs">
-                            得分：{currentRes.earnedScore} / {currentRes.maxScore ?? getDefaultMaxScore(currentQ)}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-
-                    {(() => {
+                  <QuestionAnswerReviewPanel
+                    mode="normal"
+                    question={currentQ}
+                    gradeResult={currentRes}
+                    defaultMaxScore={getDefaultMaxScore(currentQ)}
+                    manualScoreDraft={manualScores[currentQ.id]}
+                    onManualScoreChange={(score) => setManualScores((p) => ({ ...p, [currentQ.id]: score }))}
+                    onSaveManualGrade={async () => {
                       const effectiveMax = currentRes.maxScore ?? getDefaultMaxScore(currentQ);
                       const draftScore = manualScores[currentQ.id] ?? Math.round(effectiveMax * 0.75 * 2) / 2;
-                      return currentRes.gradingStatus === 'pending_grade' ||
-                        !['single_choice', 'multiple_choice', 'true_false'].includes(currentQ.type) ? (
-                        <div className="rounded-xl bg-white border border-amber-200 p-3.5 flex flex-wrap items-center gap-2 text-xs">
-                          <span className="font-bold text-slate-700">
-                            {currentRes.gradingStatus === 'pending_grade' ? '人工自评得分' : '手动修正自评'}（满分 {effectiveMax} 分）：
-                          </span>
-                          <input
-                            type="number"
-                            min={0}
-                            max={effectiveMax}
-                            step={0.5}
-                            value={draftScore}
-                            onChange={(e) => setManualScores((p) => ({ ...p, [currentQ.id]: Number(e.target.value) }))}
-                            className="w-20 rounded-lg border border-slate-300 px-2 py-1 font-bold"
-                          />
-                          <span className="text-slate-400">/ {effectiveMax} 分</span>
-                          <button
-                            onClick={async () => {
-                              try {
-                                const res = await drillApi.manualGrade(currentQ.id, {
-                                  examItemId: currentRes.examItemId,
-                                  earnedScore: draftScore,
-                                  maxScore: effectiveMax,
-                                });
-                                setResults((p) => ({
-                                  ...p,
-                                  [currentQ.id]: {
-                                    ...p[currentQ.id],
-                                    gradingStatus: 'manual_graded',
-                                    earnedScore: res.earnedScore,
-                                    maxScore: res.maxScore,
-                                    isCorrect: res.isCorrect,
-                                    aiFeedbackMarkdown: res.aiFeedbackMarkdown,
-                                  },
-                                }));
-                                onRefreshCourse();
-                              } catch (err) {
-                                setBanner({ type: 'err', text: (err as Error).message });
-                              }
-                            }}
-                            className="rounded-lg bg-indigo-600 px-3 py-1 font-bold text-white hover:bg-indigo-700"
-                          >
-                            保存自评
-                          </button>
-                          {currentRes.gradingStatus === 'pending_grade' && (
-                            <button
-                              onClick={() => void gradeQuestion(currentQ, undefined, { reuseExistingItem: true })}
-                              disabled={grading}
-                              className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-1 font-bold text-amber-800 hover:bg-amber-100 disabled:opacity-50"
-                            >
-                              重新 AI 批改
-                            </button>
-                          )}
-                        </div>
-                      ) : null;
-                    })()}
-
-                    {currentQ.type === 'material_analysis' && (currentQ.subQuestions?.length || 0) > 0 && (
-                      <MaterialSubScoresView
-                        subQuestions={currentQ.subQuestions!}
-                        subScores={currentRes.subScores}
-                        showReferenceAnswers={true}
-                      />
-                    )}
-
-                    {currentRes.aiFeedbackMarkdown && (
-                      <div className="rounded-xl bg-white p-4 border border-slate-200/80">
-                        <div className="text-xs font-bold text-slate-500 mb-1.5">AI 评分点评</div>
-                        <RichContent content={currentRes.aiFeedbackMarkdown} className="text-sm" />
-                      </div>
-                    )}
-
-                    {currentRes.rubricBreakdown.length > 0 && (
-                      <div className="rounded-xl bg-white p-4 border border-slate-200/80">
-                        <div className="text-xs font-bold text-slate-500 mb-2">采分点拆解</div>
-                        <div className="space-y-1.5">
-                          {currentRes.rubricBreakdown.map((rb, idx) => (
-                            <div key={idx} className="flex items-start justify-between gap-3 text-xs border-b border-slate-100 last:border-0 pb-1.5 last:pb-0">
-                              <div>
-                                <div className="font-medium text-slate-800">{rb.point}</div>
-                                <div className="text-slate-500">{rb.comment}</div>
-                              </div>
-                              <span className="shrink-0 font-bold text-indigo-700">
-                                {rb.earned} / {rb.max} 分
-                              </span>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    <div className="rounded-xl bg-white p-4 border border-slate-200/80 space-y-2">
-                      <div className="text-xs font-bold text-emerald-700">标准答案</div>
-                      <RichContent content={currentQ.answer || currentRes.standardAnswer} className="text-sm" />
-                      <QuestionMedia media={currentQ.media} role="reference_answer" />
-                      <ReferenceDiagram key={currentQ.id} question={currentQ} />
-                      {(currentQ.explanation || currentRes.explanation) && (
-                        <>
-                          <div className="text-xs font-bold text-slate-500 pt-2">详细解析</div>
-                          <RichContent content={currentQ.explanation || currentRes.explanation} className="text-sm" />
-                          <QuestionMedia media={currentQ.media} role="explanation" />
-                        </>
-                      )}
-                    </div>
-
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex-1 min-w-[260px]">
-                        <QuestionVerifyBar
-                          question={currentQ}
-                          isAdmin={isAdmin}
-                          hasExternalTiku={hasExternalTiku}
-                          onQuestionUpdated={(updated) => {
-                            setQuestions((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
-                            setResults((prev) =>
-                              prev[updated.id]
-                                ? {
-                                    ...prev,
-                                    [updated.id]: {
-                                      ...prev[updated.id],
-                                      standardAnswer: updated.answer || prev[updated.id].standardAnswer,
-                                      explanation: updated.explanation || prev[updated.id].explanation,
-                                    },
-                                  }
-                                : prev
-                            );
-                          }}
-                        />
-                      </div>
-                      <button
-                        onClick={() => openRightTab('ai')}
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-indigo-700 shadow-xs"
-                      >
-                        <MessageSquareText className="h-3.5 w-3.5" /> 向AI提问 / 追问解析
-                      </button>
-                    </div>
-
-                    <div className="rounded-xl bg-indigo-50/90 p-4 border border-indigo-200/70 space-y-1.5">
-                      <div className="flex items-center gap-1.5 text-xs font-bold text-indigo-800">
-                        <BookMarked className="h-3.5 w-3.5" /> 知识点解析回顾
-                      </div>
-                      {currentRes.knowledgePoints.length > 0 && (
-                        <div className="flex flex-wrap gap-1.5 pb-1">
-                          {currentRes.knowledgePoints.map((kp) => (
-                            <span key={kp} className="rounded bg-white px-2 py-0.5 text-[11px] font-semibold text-indigo-700">
-                              #{kp}
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                      <RichContent content={currentRes.knowledgeReviewMarkdown} className="text-xs" />
-                    </div>
-                  </div>
+                      try {
+                        const res = await drillApi.manualGrade(currentQ.id, {
+                          examItemId: currentRes.examItemId,
+                          earnedScore: draftScore,
+                          maxScore: effectiveMax,
+                        });
+                        setResults((p) => ({
+                          ...p,
+                          [currentQ.id]: {
+                            ...p[currentQ.id],
+                            gradingStatus: 'manual_graded',
+                            earnedScore: res.earnedScore,
+                            maxScore: res.maxScore,
+                            isCorrect: res.isCorrect,
+                            aiFeedbackMarkdown: res.aiFeedbackMarkdown,
+                          },
+                        }));
+                        onRefreshCourse();
+                      } catch (err) {
+                        setBanner({ type: 'err', text: (err as Error).message });
+                      }
+                    }}
+                    onRetryAiGrade={() => gradeQuestion(currentQ, undefined, { reuseExistingItem: true })}
+                    grading={grading}
+                    isAdmin={isAdmin}
+                    hasExternalTiku={hasExternalTiku}
+                    formatAttemptTime={formatAttemptTime}
+                    onQuestionUpdated={(updated) => {
+                      setQuestions((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+                      setResults((prev) =>
+                        prev[updated.id]
+                          ? {
+                              ...prev,
+                              [updated.id]: {
+                                ...prev[updated.id],
+                                standardAnswer: updated.answer || prev[updated.id].standardAnswer,
+                                explanation: updated.explanation || prev[updated.id].explanation,
+                              },
+                            }
+                          : prev
+                      );
+                    }}
+                    onOpenAiTutor={() => openRightTab('ai')}
+                    onOpenNotes={() => openRightTab('notes')}
+                  />
+                )}
+                  </>
                 )}
               </>
             )}
@@ -1893,7 +2153,7 @@ export const DrillView: React.FC<DrillViewProps> = ({
                     }`}
                   >
                     <NotebookPen className="h-3.5 w-3.5" /> 笔记
-                    {currentQ && bookmarkMap[currentQ.id]?.noteMarkdown && (
+                    {currentQ && getQuestionBookmark(currentQ.id).noteMarkdown && (
                       <span className="h-1.5 w-1.5 rounded-full bg-indigo-500" />
                     )}
                   </button>
@@ -1907,8 +2167,19 @@ export const DrillView: React.FC<DrillViewProps> = ({
                 </button>
               </div>
 
-              {/* Tab 1: 题目导航 (6-Color Answer Sheet + Scoped Stats) */}
-              {rightTab === 'nav' && (
+              {/* Tab 1: 题目导航 (Normal 6-Color Answer Sheet OR Skim 6-State Progress Sheet) */}
+              {rightTab === 'nav' &&
+                (isSkimMode ? (
+                  <SkimNavigatorPanel
+                    questions={filteredQuestions}
+                    records={skim.records}
+                    activeIdx={activeIdx}
+                    navPage={navPage}
+                    onNavPageChange={setNavPage}
+                    onSelectIndex={goToIndex}
+                    stats={skimStats}
+                  />
+                ) : (
                 <div className="p-4 space-y-3">
                   <div className="flex items-center justify-between text-xs font-bold text-slate-700">
                     <span>答题卡 ({filteredQuestions.length} 题)</span>
@@ -2030,7 +2301,7 @@ export const DrillView: React.FC<DrillViewProps> = ({
                     </div>
                   </div>
                 </div>
-              )}
+                ))}
 
               {/* Tab 2: Embedded Question AI Tutor */}
               {rightTab === 'ai' && currentQ && (
@@ -2040,89 +2311,210 @@ export const DrillView: React.FC<DrillViewProps> = ({
                   onClose={() => setRightTab('nav')}
                   questionId={currentQ.id}
                   questionLabel={`第 ${activeIdx + 1} 题`}
-                  answerRevealed={Boolean(results[currentQ.id] || previewAnswer)}
-                  userAnswer={answers[currentQ.id] || ''}
-                  latestFeedback={results[currentQ.id]?.aiFeedbackMarkdown || ''}
+                  answerRevealed={isSkimMode ? skim.currentStage >= 3 : Boolean(results[currentQ.id] || previewAnswer)}
+                  userAnswer={isSkimMode ? '' : answers[currentQ.id] || ''}
+                  latestFeedback={isSkimMode ? '' : results[currentQ.id]?.aiFeedbackMarkdown || ''}
                   pendingSelection={pendingSelection}
                   onClearPendingSelection={() => setPendingSelection(null)}
-                  onNoteAdded={(qId, noteMarkdown) => {
-                    setBookmarkMap((m) => ({
-                      ...m,
-                      [qId]: { isBookmarked: m[qId]?.isBookmarked ?? true, noteMarkdown },
-                    }));
+                  onNoteAdded={(qId, noteMarkdown, meta) => {
+                    syncBookmarkFromServerResult(userId, {
+                      courseId: meta?.courseId || course.id,
+                      targetType: 'question',
+                      targetId: qId,
+                      isBookmarked: meta?.isBookmarked,
+                      noteMarkdown,
+                      updatedAt: meta?.updatedAt,
+                    });
                   }}
                 />
               )}
 
-              {/* Tab 3: Per-User Personal Notes & Bookmark */}
-              {rightTab === 'notes' && currentQ && (
-                <div className="p-4 space-y-3 text-xs">
-                  <div className="flex items-center justify-between">
-                    <span className="font-bold text-slate-800">第 {activeIdx + 1} 题个人笔记</span>
-                    <button
-                      onClick={async () => {
-                        const prev = bookmarkMap[currentQ.id] || { isBookmarked: false, noteMarkdown: '' };
-                        const nextFav = !prev.isBookmarked;
-                        setBookmarkMap((m) => ({ ...m, [currentQ.id]: { ...prev, isBookmarked: nextFav } }));
-                        await drillApi.upsertQuestionBookmark({
-                          courseId: course.id,
-                          targetType: 'question',
-                          targetId: currentQ.id,
-                          isBookmarked: nextFav,
-                        });
-                      }}
-                      className={`rounded-lg px-2 py-1 font-semibold ${
-                        bookmarkMap[currentQ.id]?.isBookmarked
-                          ? 'bg-amber-100 text-amber-800'
-                          : 'border border-slate-200 text-slate-500 hover:bg-slate-50'
-                      }`}
-                    >
-                      {bookmarkMap[currentQ.id]?.isBookmarked ? '★ 已收藏本题' : '☆ 收藏本题'}
-                    </button>
+              {/* Tab 3: Per-User Personal Notes & Bookmark (Unified Store + Explicit States + Empty-Overwrite Protection) */}
+              {rightTab === 'notes' && currentQ && (() => {
+                const qb = getQuestionBookmark(currentQ.id);
+                const isCourseLoading = courseBookmarkState?.status === 'loading';
+                const isItemLoading = qb.itemState?.status === 'loading';
+                const isLoadedOnce =
+                  qb.itemState?.status === 'loaded' || courseBookmarkState?.status === 'loaded';
+                const loadError = qb.itemState?.error || (qb.itemState?.status !== 'loaded' ? courseBookmarkState?.error : null);
+                const isBlockingLoad = (isCourseLoading || isItemLoading) && !isLoadedOnce;
+                const canSave = isLoadedOnce && !loadError && !savingNote;
+
+                return (
+                  <div className="p-4 space-y-3 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="font-bold text-slate-800 truncate">第 {activeIdx + 1} 题个人笔记</span>
+                        {qb.hasUnsavedDraft && (
+                          <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-800 shrink-0">
+                            未保存草稿
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        onClick={async () => {
+                          try {
+                            await togglePersonalBookmark(userId, {
+                              courseId: course.id,
+                              targetType: 'question',
+                              targetId: currentQ.id,
+                            });
+                          } catch (err) {
+                            setBanner({ type: 'err', text: `收藏状态更新失败：${(err as Error).message}` });
+                          }
+                        }}
+                        className={`rounded-lg px-2 py-1 font-semibold shrink-0 ${
+                          qb.isBookmarked
+                            ? 'bg-amber-100 text-amber-800'
+                            : 'border border-slate-200 text-slate-500 hover:bg-slate-50'
+                        }`}
+                      >
+                        {qb.isBookmarked ? '★ 已收藏本题' : '☆ 收藏本题'}
+                      </button>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400">
+                      <span>仅当前账号可见，与全局 AI 老师、我的笔记实时同步</span>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setNotePreviewMode((v) => !v)}
+                          className="rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-semibold text-slate-600 hover:bg-slate-50"
+                        >
+                          {notePreviewMode ? '返回编辑' : '公式预览'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void verifyBookmarkItem(userId, 'question', currentQ.id)}
+                          className="rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 hover:bg-slate-50"
+                          title="从服务端重新同步本题笔记"
+                        >
+                          同步
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Explicit Loading State */}
+                    {isBlockingLoad && (
+                      <div className="rounded-xl border border-indigo-200 bg-indigo-50/60 p-4 flex items-center justify-center gap-2 text-indigo-700 font-semibold">
+                        <Loader2 className="h-4 w-4 animate-spin" /> 正在从服务端加载本题个人笔记与收藏状态...
+                      </div>
+                    )}
+
+                    {/* Explicit Error State (NEVER silently swallowed, blocks accidental empty save) */}
+                    {loadError && (
+                      <div className="rounded-xl border border-rose-200 bg-rose-50 p-3 space-y-2 text-rose-700">
+                        <div className="font-semibold">个人笔记加载失败：{loadError}</div>
+                        <div className="text-[11px] text-rose-600">
+                          为保护已有笔记不被空白覆盖，加载恢复前已暂时禁用保存功能。
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void loadCourseBookmarks(userId, course.id, 'question', true);
+                            void verifyBookmarkItem(userId, 'question', currentQ.id);
+                          }}
+                          className="rounded-lg bg-rose-600 px-3 py-1 text-[11px] font-bold text-white hover:bg-rose-700"
+                        >
+                          重试加载笔记
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Non-destructive Conflict Banner when AI or another device updated note while user has unsaved local draft */}
+                    {qb.pendingServerUpdate !== undefined && (
+                      <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 space-y-2 text-amber-900">
+                        <div className="font-bold">检测到服务端笔记已更新（可能由 AI 老师或其他设备保存）</div>
+                        <p className="text-[11px] text-amber-800">
+                          已保护你的未保存草稿，请选择如何合并：
+                        </p>
+                        <div className="flex flex-wrap gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => acceptServerNoteUpdate(userId, 'question', currentQ.id, 'merge_append')}
+                            className="rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-indigo-700"
+                          >
+                            保留草稿并合并服务端笔记
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => acceptServerNoteUpdate(userId, 'question', currentQ.id, 'replace_draft')}
+                            className="rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100"
+                          >
+                            采用服务端最新内容
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {!isBlockingLoad && !loadError && (
+                      <>
+                        {notePreviewMode ? (
+                          <div className="min-h-[180px] max-h-[380px] overflow-y-auto rounded-xl border border-slate-200 bg-white p-3">
+                            {qb.draftMarkdown.trim() ? (
+                              <RichContent content={qb.draftMarkdown} />
+                            ) : (
+                              <div className="py-10 text-center text-slate-400">暂无笔记，切换「返回编辑」开始记录，或请全局 AI 老师一键写入笔记。</div>
+                            )}
+                          </div>
+                        ) : (
+                          <>
+                            {!qb.draftMarkdown.trim() && !qb.noteMarkdown.trim() && (
+                              <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50/70 px-3 py-2 text-[11px] text-slate-500">
+                                当前题目暂无笔记，可直接输入或通过 AI 老师「保存笔记」自动追加到此处。
+                              </div>
+                            )}
+                            <textarea
+                              rows={11}
+                              value={qb.draftMarkdown}
+                              onChange={(e) => setLocalNoteDraft(userId, 'question', currentQ.id, e.target.value)}
+                              placeholder="支持 Markdown 与 LaTeX 数学公式（如 $O(n \log n)$），记录解题套路、易错坑或 AI 老师要点..."
+                              className="w-full rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs text-slate-800 leading-relaxed focus:border-indigo-400 focus:bg-white focus:outline-none"
+                            />
+                          </>
+                        )}
+
+                        <button
+                          disabled={!canSave}
+                          onClick={async () => {
+                            const existingNonEmpty = qb.noteMarkdown.trim().length > 0;
+                            const clearingExisting = existingNonEmpty && qb.draftMarkdown.trim().length === 0;
+                            if (
+                              clearingExisting &&
+                              !confirm('当前题目已有个人笔记，确定要清空并覆盖为空白吗？清空后无法恢复。')
+                            ) {
+                              return;
+                            }
+                            setSavingNote(true);
+                            try {
+                              await savePersonalNote(userId, {
+                                courseId: course.id,
+                                targetType: 'question',
+                                targetId: currentQ.id,
+                                isBookmarked: qb.isBookmarked,
+                                noteMarkdown: qb.draftMarkdown,
+                                mode: 'replace',
+                                confirmClear: clearingExisting,
+                              });
+                              setBanner({
+                                type: 'ok',
+                                text: clearingExisting ? '已确认清空本题个人笔记。' : '个人笔记已保存到当前账号！',
+                              });
+                            } catch (err) {
+                              setBanner({ type: 'err', text: `保存笔记失败：${(err as Error).message}` });
+                            } finally {
+                              setSavingNote(false);
+                            }
+                          }}
+                          className="w-full rounded-xl bg-indigo-600 py-2 font-bold text-white hover:bg-indigo-700 disabled:opacity-50"
+                        >
+                          {savingNote ? '保存中...' : '保存个人笔记'}
+                        </button>
+                      </>
+                    )}
                   </div>
-
-                  <p className="text-[11px] text-slate-400">
-                    仅当前登录账号可见，跨设备自动同步；在「AI助教」中点击「加入笔记」也会自动汇入此处。
-                  </p>
-
-                  <textarea
-                    rows={10}
-                    value={bookmarkMap[currentQ.id]?.noteMarkdown || ''}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setBookmarkMap((m) => ({
-                        ...m,
-                        [currentQ.id]: { isBookmarked: m[currentQ.id]?.isBookmarked || false, noteMarkdown: val },
-                      }));
-                    }}
-                    placeholder="记录解题套路、易错坑、公式推导或 AI 助教要点..."
-                    className="w-full rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs text-slate-800 leading-relaxed focus:border-indigo-400 focus:bg-white focus:outline-none"
-                  />
-
-                  <button
-                    disabled={savingNote}
-                    onClick={async () => {
-                      setSavingNote(true);
-                      try {
-                        const cur = bookmarkMap[currentQ.id] || { isBookmarked: false, noteMarkdown: '' };
-                        await drillApi.upsertQuestionBookmark({
-                          courseId: course.id,
-                          targetType: 'question',
-                          targetId: currentQ.id,
-                          isBookmarked: cur.isBookmarked,
-                          noteMarkdown: cur.noteMarkdown,
-                        });
-                        setBanner({ type: 'ok', text: '个人笔记已保存到当前账号！' });
-                      } finally {
-                        setSavingNote(false);
-                      }
-                    }}
-                    className="w-full rounded-xl bg-indigo-600 py-2 font-bold text-white hover:bg-indigo-700 disabled:opacity-50"
-                  >
-                    {savingNote ? '保存中...' : '保存个人笔记'}
-                  </button>
-                </div>
-              )}
+                );
+              })()}
             </div>
           )}
         </div>
@@ -2296,6 +2688,33 @@ export const DrillView: React.FC<DrillViewProps> = ({
         </div>
       )}
 
+      {/* Skim Round Summary Modal */}
+      <SkimSummaryModal
+        open={skimSummaryOpen}
+        roundNo={skim.roundNo}
+        courseName={course.name}
+        questions={baseFilteredQuestions}
+        chapters={chapters}
+        records={skim.records}
+        resetting={skim.resettingSkim}
+        onClose={() => setSkimSummaryOpen(false)}
+        onReSkimWeak={() => {
+          setSkimSummaryOpen(false);
+          skim.setSkimFilter('weak');
+          if (baseWeakSkimIds[0]) {
+            setCurrentQuestionId(baseWeakSkimIds[0]);
+            setNavPage(0);
+          }
+        }}
+        onStartFormalWeakPractice={handleStartFormalFromSkimWeak}
+        onOpenChapter={onOpenChapter}
+        onContinueNextGroup={() => {
+          setSkimSummaryOpen(false);
+          skim.setSkimFilter('unviewed');
+        }}
+        onEndRound={() => void handleResetSkimRound()}
+      />
+
       {/* Question Error Feedback Modal */}
       {feedbackOpen && currentQ && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
@@ -2320,6 +2739,11 @@ export const DrillView: React.FC<DrillViewProps> = ({
                   className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs bg-white"
                 >
                   <option value="wrong_answer">标准答案有误</option>
+                  <option value="missing_image">题目缺图（原题应有配图但未显示）</option>
+                  <option value="wrong_image">配图错误（与题干不符或复用错图）</option>
+                  <option value="cropped_image">图片裁切不完整或混入邻题</option>
+                  <option value="answer_leaked_in_image">题干图片泄露参考答案</option>
+                  <option value="blurry_image">图片模糊看不清</option>
                   <option value="unclear">题干/选项歧义或不完整</option>
                   <option value="out_of_scope">超出本课程考试范围</option>
                   <option value="duplicate">与题库已有题目重复</option>

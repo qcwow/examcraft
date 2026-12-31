@@ -14,6 +14,7 @@ import { AiQuotaExceededError, type RecordedUsageSummary } from '../services/aiM
 import { assertQuestionVisible, requireAuthUser } from '../services/permissions.ts';
 import { assertCourseAccess } from '../services/coursePermissions.ts';
 import { getShanghaiDate } from '../services/time.ts';
+import { upsertBookmarkForUser } from '../modules/bookmarks/index.ts';
 
 const router = Router();
 
@@ -817,32 +818,39 @@ router.post('/messages/:msgId/add-to-note', (req, res) => {
   const questionId = String(msg.question_id);
   const now = nowIso();
   const excerpt = String(msg.content || '').trim();
-
-  const existingNote = db
-    .prepare("SELECT id, is_bookmarked, note_markdown FROM user_notes_bookmarks WHERE user_id = ? AND target_type = 'question' AND target_id = ?")
-    .get(userId, questionId) as { id: string; is_bookmarked: number; note_markdown: string } | undefined;
-
   const header = `【AI 助教要点摘录 · ${getShanghaiDate(now)}】`;
-  const nextNote = existingNote?.note_markdown
-    ? `${existingNote.note_markdown.trim()}\n\n---\n${header}\n${excerpt}`
-    : `${header}\n${excerpt}`;
+
+  const existingRow = db
+    .prepare("SELECT is_bookmarked FROM user_notes_bookmarks WHERE user_id = ? AND target_type = 'question' AND target_id = ?")
+    .get(userId, questionId) as { is_bookmarked: number } | undefined;
+
+  const saved = upsertBookmarkForUser(userId, {
+    courseId,
+    targetType: 'question',
+    targetId: questionId,
+    isBookmarked: existingRow ? Boolean(existingRow.is_bookmarked) : true,
+    noteMarkdown: excerpt,
+    mode: 'append',
+    appendHeader: header,
+  });
 
   withDbRetry(() => {
-    db.prepare(`
-      INSERT INTO user_notes_bookmarks (id, user_id, course_id, target_type, target_id, is_bookmarked, note_markdown, updated_at)
-      VALUES (?, ?, ?, 'question', ?, ?, ?, ?)
-      ON CONFLICT(user_id, target_type, target_id) DO UPDATE SET
-        note_markdown = excluded.note_markdown,
-        updated_at = excluded.updated_at
-    `).run(existingNote?.id || uid(), userId, courseId, questionId, existingNote?.is_bookmarked ?? 1, nextNote, now);
-
     db.prepare('UPDATE question_ai_messages SET added_to_note = 1 WHERE id = ? AND user_id = ?').run(
       req.params.msgId,
       userId
     );
   });
 
-  res.json({ ok: true, addedToNote: true, noteMarkdown: nextNote });
+  res.json({
+    ok: true,
+    addedToNote: true,
+    courseId: saved.courseId,
+    targetType: saved.targetType,
+    targetId: saved.targetId,
+    isBookmarked: saved.isBookmarked,
+    noteMarkdown: saved.noteMarkdown,
+    updatedAt: saved.updatedAt,
+  });
 });
 
 export default router;

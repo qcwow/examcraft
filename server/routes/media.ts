@@ -175,6 +175,20 @@ router.patch('/questions/:mediaId', (req, res, next) => {
       sortOrder: typeof body.sortOrder === 'number' ? body.sortOrder : undefined,
       caption: typeof body.caption === 'string' ? body.caption : undefined,
       altText: typeof body.altText === 'string' ? body.altText : undefined,
+      sourceMaterialId:
+        body.sourceMaterialId === null
+          ? null
+          : typeof body.sourceMaterialId === 'string'
+            ? body.sourceMaterialId
+            : undefined,
+      sourcePage:
+        body.sourcePage === null ? null : typeof body.sourcePage === 'number' ? body.sourcePage : undefined,
+      bbox:
+        Array.isArray(body.bbox) && body.bbox.length === 4 && body.bbox.every((n) => typeof n === 'number')
+          ? (body.bbox as [number, number, number, number])
+          : body.bbox === null
+            ? null
+            : undefined,
     });
     res.json({ ok: true, item });
   } catch (err) {
@@ -194,9 +208,18 @@ router.delete('/questions/:mediaId', (req, res, next) => {
 router.post('/questions/:questionId/resolve-missing', requireAdmin, (req, res, next) => {
   try {
     const admin = getReqUser(req);
-    const status = String(req.body?.status || '') as 'text_complete' | 'verified' | 'needs_image';
-    if (!['text_complete', 'verified', 'needs_image'].includes(status)) {
-      throw new HttpError(400, 'status 必须为 text_complete / verified / needs_image', 'VALIDATION_ERROR');
+    const status = String(req.body?.status || '') as
+      | 'text_complete'
+      | 'verified'
+      | 'needs_image'
+      | 'wrong_image'
+      | 'cropped_incomplete';
+    if (!['text_complete', 'verified', 'needs_image', 'wrong_image', 'cropped_incomplete'].includes(status)) {
+      throw new HttpError(
+        400,
+        'status 必须为 text_complete / verified / needs_image / wrong_image / cropped_incomplete',
+        'VALIDATION_ERROR'
+      );
     }
     res.json(
       resolveQuestionMissingImageStatusByAdmin(admin, req.params.questionId, {

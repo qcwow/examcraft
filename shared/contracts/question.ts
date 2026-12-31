@@ -45,7 +45,27 @@ export type QuestionQualityStatus =
 export type QuestionSharePolicy = 'course_shared' | 'private';
 
 export type QuestionMediaRole = 'stem' | 'option' | 'sub_question' | 'explanation' | 'reference_answer';
-export type ImageReviewStatus = 'none' | 'needs_image' | 'recovered' | 'verified' | 'text_complete';
+export type ImageReviewStatus =
+  | 'none'
+  | 'needs_image'
+  | 'wrong_image'
+  | 'cropped_incomplete'
+  | 'recovered'
+  | 'verified'
+  | 'text_complete';
+
+export type QuestionFeedbackIssueType =
+  | 'wrong_answer'
+  | 'typo'
+  | 'out_of_scope'
+  | 'duplicate'
+  | 'unclear'
+  | 'missing_image'
+  | 'wrong_image'
+  | 'cropped_image'
+  | 'answer_leaked_in_image'
+  | 'blurry_image'
+  | 'other';
 
 export interface QuestionMediaItem {
   id: string;
@@ -65,6 +85,7 @@ export interface QuestionMediaItem {
   sourceMaterialId?: string | null;
   sourcePage?: number | null;
   sourceQuestionNo?: string;
+  bbox?: [number, number, number, number] | null;
   extractionMethod: string;
   visibility: 'public' | 'private';
   createdAt?: string;
@@ -262,4 +283,69 @@ export interface DrillHistoryResponse {
   totalHistoricalAnswered: number;
   totalHistoricalCorrect: number;
   totalHistoricalWrong: number;
+}
+
+export type DrillMode = 'normal' | 'skim';
+export type SkimFilterMode = 'all' | 'unviewed' | 'hinted' | 'revealed' | 'important' | 'weak';
+export type SkimHintLevel = 1 | 2;
+
+export interface SkimQuestionRecord {
+  questionId: string;
+  viewed: boolean;
+  maxHintLevel: 0 | 1 | 2;
+  answerRevealed: boolean;
+  hasIdea: boolean;
+  isImportant: boolean;
+  viewCount: number;
+  lastViewedAt: string;
+  thinkingSeconds: number;
+}
+
+export interface SkimRoundSummary {
+  id: string;
+  roundNo: number;
+  status: 'active' | 'archived';
+  startedAt: string;
+  updatedAt: string;
+  viewedCount: number;
+  hasIdeaCount: number;
+  hintedCount: number;
+  revealedCount: number;
+  importantCount: number;
+  totalThinkingSeconds: number;
+}
+
+export interface SkimStateResponse {
+  roundId: string;
+  roundNo: number;
+  userId: string;
+  courseId: string;
+  currentQuestionId: string | null;
+  filterMode: SkimFilterMode;
+  startedAt: string;
+  updatedAt: string;
+  records: Record<string, SkimQuestionRecord>;
+  pastRounds: SkimRoundSummary[];
+}
+
+export interface SkimHintPayload {
+  questionId: string;
+  level: SkimHintLevel;
+  courseProfile: string;
+  source: 'local' | 'cache' | 'ai';
+  cacheHit: boolean;
+  knowledgePoints: string[];
+  chapterTitle: string;
+  coreConcepts: string[];
+  formulaNames: string[];
+  direction: string;
+  keyFormulas: string[];
+  breakthrough: string;
+  recommendedMethod: string;
+  firstStep: string;
+  easyToMiss: string[];
+  commonPitfalls: string[];
+  courseSpecificTip: string;
+  model?: string;
+  generatedAt: string;
 }

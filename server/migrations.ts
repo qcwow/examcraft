@@ -1835,6 +1835,144 @@ const MIGRATIONS: MigrationDef[] = [
       `);
     },
   },
+  {
+    version: '20261231_020_skim_drill_mode',
+    description:
+      'Add independent skim_rounds, skim_records, and permission-scoped question_hint_cache tables for Quick-Review (Skim) drill mode',
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS skim_rounds (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          course_id TEXT NOT NULL,
+          round_no INTEGER NOT NULL DEFAULT 1,
+          status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'archived')),
+          current_question_id TEXT DEFAULT NULL,
+          filter_mode TEXT NOT NULL DEFAULT 'all',
+          started_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS skim_records (
+          id TEXT PRIMARY KEY,
+          round_id TEXT NOT NULL,
+          user_id TEXT NOT NULL,
+          course_id TEXT NOT NULL,
+          question_id TEXT NOT NULL,
+          viewed INTEGER NOT NULL DEFAULT 1,
+          max_hint_level INTEGER NOT NULL DEFAULT 0,
+          answer_revealed INTEGER NOT NULL DEFAULT 0,
+          has_idea INTEGER NOT NULL DEFAULT 0,
+          is_important INTEGER NOT NULL DEFAULT 0,
+          view_count INTEGER NOT NULL DEFAULT 1,
+          thinking_seconds INTEGER NOT NULL DEFAULT 0,
+          last_viewed_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE(round_id, question_id),
+          FOREIGN KEY (round_id) REFERENCES skim_rounds(id) ON DELETE CASCADE,
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE,
+          FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS question_hint_cache (
+          id TEXT PRIMARY KEY,
+          question_id TEXT NOT NULL,
+          course_id TEXT NOT NULL,
+          hint_level INTEGER NOT NULL CHECK(hint_level IN (1, 2)),
+          question_version TEXT NOT NULL,
+          context_hash TEXT NOT NULL,
+          scope_owner_key TEXT NOT NULL DEFAULT 'public',
+          payload_json TEXT NOT NULL,
+          source TEXT NOT NULL DEFAULT 'local',
+          model TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE(question_id, hint_level, question_version, context_hash, scope_owner_key),
+          FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE,
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_skim_rounds_user_course ON skim_rounds(user_id, course_id, status, round_no DESC);
+        CREATE INDEX IF NOT EXISTS idx_skim_records_round ON skim_records(round_id, last_viewed_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_skim_records_user_course ON skim_records(user_id, course_id, question_id);
+        CREATE INDEX IF NOT EXISTS idx_hint_cache_lookup ON question_hint_cache(question_id, hint_level, scope_owner_key);
+      `);
+    },
+  },
+  {
+    version: '20261231_021_batch_fill_hardening',
+    description:
+      'Expand batch_jobs status CHECK (pausing, partial_completed), add atomic lock/heartbeat columns, and track source_job_id on questions',
+    up: (db) => {
+      ensureColumn(db, 'questions', 'source_job_id', 'TEXT DEFAULT NULL');
+
+      const tableSql =
+        (
+          db
+            .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'batch_jobs'")
+            .get() as { sql?: string } | undefined
+        )?.sql || '';
+
+      if (tableSql && !tableSql.includes('partial_completed')) {
+        db.exec('PRAGMA foreign_keys = OFF;');
+        db.exec(`
+          BEGIN;
+          CREATE TABLE batch_jobs_v2 (
+            id TEXT PRIMARY KEY,
+            course_id TEXT NOT NULL,
+            user_id TEXT DEFAULT 'admin-default',
+            job_type TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'running', 'pausing', 'paused', 'partial_completed', 'completed', 'failed', 'cancelled')),
+            total_items INTEGER NOT NULL DEFAULT 0,
+            completed_items INTEGER NOT NULL DEFAULT 0,
+            failed_items INTEGER NOT NULL DEFAULT 0,
+            estimated_tokens INTEGER NOT NULL DEFAULT 0,
+            estimated_cost_cny REAL NOT NULL DEFAULT 0,
+            estimated_cost_usd REAL NOT NULL DEFAULT 0,
+            actual_tokens INTEGER NOT NULL DEFAULT 0,
+            actual_cost REAL NOT NULL DEFAULT 0,
+            currency TEXT NOT NULL DEFAULT 'CNY',
+            provider TEXT NOT NULL DEFAULT '',
+            lock_token TEXT DEFAULT NULL,
+            heartbeat_at TEXT DEFAULT NULL,
+            config_json TEXT DEFAULT '{}',
+            progress_json TEXT DEFAULT '{}',
+            error_message TEXT DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE
+          );
+          INSERT INTO batch_jobs_v2 (
+            id, course_id, user_id, job_type, status, total_items, completed_items, failed_items,
+            estimated_tokens, estimated_cost_cny, estimated_cost_usd, actual_tokens, actual_cost,
+            currency, provider, config_json, progress_json, error_message, created_at, updated_at
+          )
+          SELECT
+            id, course_id, COALESCE(user_id, 'admin-default'), job_type, status, total_items, completed_items, failed_items,
+            estimated_tokens, estimated_cost_cny, COALESCE(estimated_cost_usd, 0), COALESCE(actual_tokens, 0), COALESCE(actual_cost, 0),
+            COALESCE(NULLIF(currency, ''), 'CNY'), COALESCE(provider, ''), config_json, progress_json, error_message, created_at, updated_at
+          FROM batch_jobs;
+          DROP TABLE batch_jobs;
+          ALTER TABLE batch_jobs_v2 RENAME TO batch_jobs;
+          COMMIT;
+        `);
+        db.exec('PRAGMA foreign_keys = ON;');
+      } else {
+        ensureColumn(db, 'batch_jobs', 'lock_token', 'TEXT DEFAULT NULL');
+        ensureColumn(db, 'batch_jobs', 'heartbeat_at', 'TEXT DEFAULT NULL');
+      }
+
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_batch_jobs_course ON batch_jobs(course_id, status);
+        CREATE INDEX IF NOT EXISTS idx_batch_jobs_course_type ON batch_jobs(course_id, job_type, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_questions_course_stem_hash ON questions(course_id, stem_hash);
+        CREATE INDEX IF NOT EXISTS idx_questions_source_job ON questions(source_job_id);
+      `);
+    },
+  },
 ];
 
 export function runMigrations(db: DatabaseSync, dbPath: string, options?: { skipBackup?: boolean }): MigrationResult {

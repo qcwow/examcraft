@@ -9,6 +9,13 @@ import {
   saveDrillSessionStateForUser,
 } from './drillProgress.service.ts';
 import {
+  getOrGenerateSkimHintForUser,
+  getSkimStateForUser,
+  recordSkimInteractionForUser,
+  resetSkimRoundForUser,
+  saveSkimMetaForUser,
+} from './skimDrill.service.ts';
+import {
   createManualQuestionForUser,
   crossCheckQuestion,
   deleteQuestionForUser,
@@ -230,6 +237,84 @@ router.get('/course/:courseId/drill-history', (req, res, next) => {
   try {
     const user = requireAuthUser(req);
     res.json(getDrillHistoryForUser(user, req.params.courseId));
+  } catch (err) {
+    next(err);
+  }
+});
+
+// === Skim-Drill (看刷模式) Independent Progress & Progressive Hints ===
+router.get('/course/:courseId/skim-state', (req, res, next) => {
+  try {
+    const user = requireAuthUser(req);
+    res.json(getSkimStateForUser(user, req.params.courseId));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.put('/course/:courseId/skim-state/record', (req, res, next) => {
+  try {
+    const user = requireAuthUser(req);
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    res.json(
+      recordSkimInteractionForUser(user, req.params.courseId, {
+        questionId: typeof body.questionId === 'string' ? body.questionId : undefined,
+        viewed: typeof body.viewed === 'boolean' ? body.viewed : undefined,
+        hintLevel: typeof body.hintLevel === 'number' ? body.hintLevel : undefined,
+        answerRevealed: typeof body.answerRevealed === 'boolean' ? body.answerRevealed : undefined,
+        hasIdea: typeof body.hasIdea === 'boolean' ? body.hasIdea : undefined,
+        isImportant: typeof body.isImportant === 'boolean' ? body.isImportant : undefined,
+        incrementViewCount: typeof body.incrementViewCount === 'boolean' ? body.incrementViewCount : undefined,
+        thinkingDeltaSeconds: typeof body.thinkingDeltaSeconds === 'number' ? body.thinkingDeltaSeconds : undefined,
+        currentQuestionId:
+          typeof body.currentQuestionId === 'string' || body.currentQuestionId === null
+            ? body.currentQuestionId
+            : undefined,
+        filterMode: typeof body.filterMode === 'string' ? body.filterMode : undefined,
+      })
+    );
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.put('/course/:courseId/skim-state/meta', (req, res, next) => {
+  try {
+    const user = requireAuthUser(req);
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    res.json(
+      saveSkimMetaForUser(user, req.params.courseId, {
+        currentQuestionId:
+          typeof body.currentQuestionId === 'string' || body.currentQuestionId === null
+            ? body.currentQuestionId
+            : undefined,
+        filterMode: typeof body.filterMode === 'string' ? body.filterMode : undefined,
+      })
+    );
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/course/:courseId/skim-state/reset', (req, res, next) => {
+  try {
+    const user = requireAuthUser(req);
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    res.json(
+      resetSkimRoundForUser(user, req.params.courseId, {
+        filterMode: typeof body.filterMode === 'string' ? body.filterMode : undefined,
+      })
+    );
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/:id/skim-hint', async (req, res, next) => {
+  try {
+    const user = requireAuthUser(req);
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    res.json(await getOrGenerateSkimHintForUser(user, req.params.id, body.level));
   } catch (err) {
     next(err);
   }

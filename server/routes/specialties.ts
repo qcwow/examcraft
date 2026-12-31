@@ -6,6 +6,7 @@ import { serializeQuestion } from '../modules/question/index.ts';
 import { syncCourseCanonicalKPs, batchMatchCourseQuestions } from '../services/kpMatcher.ts';
 import { syncCourseDefaultScopeRules } from '../services/scopeEngine.ts';
 import { supportsVisionModel } from '../services/llm.ts';
+import { getQuestionMediaMap, isQuestionAnswerMediaLockedForUser } from '../services/questionMedia.service.ts';
 import { getReqUser } from '../shared/authContext.ts';
 import { assertCourseAccess, assertCourseManage, canManageCourse } from '../services/coursePermissions.ts';
 import type { AuthUser } from '../../shared/contracts/index.ts';
@@ -85,7 +86,7 @@ function buildDynamicUniversalSpecialties(course: Record<string, unknown>, cours
   }
 
   // 2. Blueprint / Question-type driven specialties (Calculation / Short Answer / Analysis / Programming / Objective)
-  const sectionTypes = new Set(bp.sections.map((s) => String(s.type)));
+  const sectionTypes = new Set((Array.isArray(bp?.sections) ? bp.sections : []).map((s) => String(s.type)));
   const typeRows = db
     .prepare("SELECT DISTINCT type FROM questions WHERE course_id = ? AND scope_status != 'out_of_scope'")
     .all(courseId) as Array<{ type: string }>;
@@ -360,10 +361,21 @@ router.get('/course/:courseId/:specialtyId/questions', (req, res, next) => {
 
     const { allInScope, kpQuestionMap, mistakeQuestionIds } = buildCourseSpecialtyHelpers(courseId, user.id);
     const matched = matchSpecialtyQuestions(courseId, user, mod, allInScope, kpQuestionMap, mistakeQuestionIds);
+    const sliced = matched.slice(0, 80);
+    const qIds = sliced.map((r) => String(r.id));
+    const fullMediaMap = getQuestionMediaMap(qIds, true);
 
     res.json({
       module: mod,
-      questions: matched.slice(0, 80).map((r) => serializeQuestion(r, true)),
+      questions: sliced.map((r) => {
+        const q = serializeQuestion(r, false);
+        const rawMedia = fullMediaMap.get(q.id) || [];
+        const locked = isQuestionAnswerMediaLockedForUser(user, q.id);
+        q.media = locked
+          ? rawMedia.filter((m) => m.role !== 'reference_answer' && m.role !== 'explanation')
+          : rawMedia;
+        return q;
+      }),
     });
   } catch (err) {
     next(err);

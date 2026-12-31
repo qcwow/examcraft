@@ -860,47 +860,317 @@ async function streamChatCompletionInner(
   return fullText;
 }
 
+export type AiJsonErrorCategory = 'empty_response' | 'truncated_json' | 'invalid_json';
+
+export class AiJsonParseError extends Error {
+  public readonly category: AiJsonErrorCategory;
+  public readonly userMessage: string;
+  public readonly rawLength: number;
+  constructor(category: AiJsonErrorCategory, message: string, userMessage: string, rawLength: number) {
+    super(message);
+    this.name = 'AiJsonParseError';
+    this.category = category;
+    this.userMessage = userMessage;
+    this.rawLength = rawLength;
+  }
+}
+
 /**
- * Extracts and parses JSON robustly from LLM output (handles markdown fences and LaTeX backslashes).
+ * String-aware repair for unescaped LaTeX backslashes (e.g. \frac, \alpha, \sum) and raw control characters
+ * ONLY inside JSON string literals. Preserves all valid escapes, Mermaid, C++/Python code blocks, and Unicode.
  */
-export function extractJsonFromLLM<T>(raw: string): T {
-  let cleaned = raw.trim();
+function repairJsonStringLiterals(input: string): string {
+  let out = '';
+  let inString = false;
+  let i = 0;
 
-  // Strip ```json ... ``` fences if present
-  const fenceMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fenceMatch) {
-    cleaned = fenceMatch[1].trim();
+  while (i < input.length) {
+    const ch = input[i];
+    if (!inString) {
+      if (ch === '"') inString = true;
+      out += ch;
+      i += 1;
+      continue;
+    }
+
+    // Inside a JSON string literal
+    if (ch === '"') {
+      inString = false;
+      out += ch;
+      i += 1;
+      continue;
+    }
+
+    if (ch === '\\') {
+      const next = input[i + 1];
+      if (next === undefined) {
+        out += '\\\\';
+        i += 1;
+        continue;
+      }
+      if (
+        next === '"' ||
+        next === '\\' ||
+        next === '/' ||
+        next === 'n' ||
+        next === 'r' ||
+        next === 't'
+      ) {
+        out += '\\' + next;
+        i += 2;
+        continue;
+      }
+      if ((next === 'b' || next === 'f') && !/^[a-zA-Z]/.test(input[i + 2] || '')) {
+        out += '\\' + next;
+        i += 2;
+        continue;
+      }
+      if (next === 'u' && /^[0-9a-fA-F]{4}$/.test(input.slice(i + 2, i + 6))) {
+        out += input.slice(i, i + 6);
+        i += 6;
+        continue;
+      }
+      // Invalid escape inside JSON string (e.g., LaTeX \frac, \sum, \log, \alpha, \cdot) -> escape backslash
+      out += '\\\\';
+      i += 1;
+      continue;
+    }
+
+    // Raw unescaped control chars inside string literals
+    const code = ch.charCodeAt(0);
+    if (ch === '\n') {
+      out += '\\n';
+      i += 1;
+      continue;
+    }
+    if (ch === '\r') {
+      out += '\\r';
+      i += 1;
+      continue;
+    }
+    if (ch === '\t') {
+      out += '\\t';
+      i += 1;
+      continue;
+    }
+    if (code < 0x20) {
+      out += `\\u${code.toString(16).padStart(4, '0')}`;
+      i += 1;
+      continue;
+    }
+
+    out += ch;
+    i += 1;
   }
 
-  // Locate outermost { ... } or [ ... ]
-  const firstBrace = cleaned.indexOf('{');
-  const firstBracket = cleaned.indexOf('[');
-  let start = -1;
-  let end = -1;
+  return out;
+}
 
-  if (firstBrace !== -1 && (firstBracket === -1 || firstBrace < firstBracket)) {
-    start = firstBrace;
-    end = cleaned.lastIndexOf('}');
-  } else if (firstBracket !== -1) {
-    start = firstBracket;
-    end = cleaned.lastIndexOf(']');
+function tryParseJsonCandidate<T>(candidate: string): { ok: true; value: T } | { ok: false; error: SyntaxError } {
+  const trimmed = candidate.trim();
+  if (!trimmed) {
+    return { ok: false, error: new SyntaxError('Empty JSON candidate') };
   }
-
-  if (start !== -1 && end > start) {
-    cleaned = cleaned.slice(start, end + 1);
-  }
-
   try {
-    return JSON.parse(cleaned) as T;
-  } catch {
-    // Common LLM issue with STEM LaTeX: unescaped backslashes like \frac, \alpha, \sum inside JSON strings
-    const fixed = cleaned.replace(/\\(?!["\\/bfnrtu])/g, '\\\\');
-    try {
-      return JSON.parse(fixed) as T;
-    } catch (err) {
-      throw new Error(`无法解析 AI 返回的 JSON 数据: ${(err as Error).message}`);
+    return { ok: true, value: JSON.parse(trimmed) as T };
+  } catch (firstErr) {
+    const repaired = repairJsonStringLiterals(trimmed);
+    if (repaired !== trimmed) {
+      try {
+        return { ok: true, value: JSON.parse(repaired) as T };
+      } catch {
+        // Fall through and report original error
+      }
+    }
+    return { ok: false, error: firstErr as SyntaxError };
+  }
+}
+
+/**
+ * Strips ONLY an outermost markdown code fence (```json ... ``` or ``` ... ```) when the entire response is fenced.
+ * Uses lastIndexOf('```') so internal ```mermaid / ```cpp / ```python fences inside JSON strings are NEVER truncated!
+ */
+function stripOutermostMarkdownFence(text: string): string | null {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('```')) return null;
+
+  const firstNewline = trimmed.indexOf('\n');
+  if (firstNewline === -1) return null;
+
+  const headerLine = trimmed.slice(0, firstNewline).trim();
+  if (!/^```(?:json|jsonc)?\s*$/i.test(headerLine)) return null;
+
+  const lastFenceIdx = trimmed.lastIndexOf('```');
+  if (lastFenceIdx <= firstNewline) {
+    // Opening ```json fence with missing closing fence (likely truncated!)
+    return trimmed.slice(firstNewline + 1).trim();
+  }
+  // Ensure only trailing whitespace follows the closing fence
+  const trailing = trimmed.slice(lastFenceIdx + 3).trim();
+  if (trailing.length > 0) return null;
+
+  return trimmed.slice(firstNewline + 1, lastFenceIdx).trim();
+}
+
+/**
+ * String-and-escape-aware balanced JSON object/array extractor.
+ * Scans for complete top-level `{...}` or `[...]` values while strictly respecting JSON string boundaries
+ * and escape sequences, avoiding naive `indexOf('{') .. lastIndexOf('}')` traps.
+ */
+function scanBalancedJsonCandidates(text: string): {
+  candidates: string[];
+  hasUnclosedStructure: boolean;
+} {
+  const candidates: string[] = [];
+  let hasUnclosedStructure = false;
+  let i = 0;
+
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch !== '{' && ch !== '[') {
+      i += 1;
+      continue;
+    }
+
+    const stack: string[] = [ch === '{' ? '}' : ']'];
+    let inString = false;
+    let escaped = false;
+    let j = i + 1;
+    let matchedEnd = -1;
+
+    while (j < text.length) {
+      const c = text[j];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (c === '\\') {
+          escaped = true;
+        } else if (c === '"') {
+          inString = false;
+        }
+      } else {
+        if (c === '"') {
+          inString = true;
+        } else if (c === '{') {
+          stack.push('}');
+        } else if (c === '[') {
+          stack.push(']');
+        } else if (c === '}' || c === ']') {
+          if (stack.length > 0 && stack[stack.length - 1] === c) {
+            stack.pop();
+            if (stack.length === 0) {
+              matchedEnd = j;
+              break;
+            }
+          } else {
+            // Mismatched closer -> abort this start position
+            break;
+          }
+        }
+      }
+      j += 1;
+    }
+
+    if (matchedEnd !== -1) {
+      candidates.push(text.slice(i, matchedEnd + 1));
+      i = matchedEnd + 1;
+    } else {
+      if (inString || stack.length > 0) {
+        hasUnclosedStructure = true;
+      }
+      i += 1;
     }
   }
+
+  // Prefer larger outermost JSON structures first
+  candidates.sort((a, b) => b.length - a.length);
+  return { candidates, hasUnclosedStructure };
+}
+
+function isLikelyTruncatedJson(text: string, errMsg: string, hasUnclosedStructure: boolean): boolean {
+  if (
+    /unterminated string|unexpected end of json|unexpected end of input|end of data/i.test(errMsg)
+  ) {
+    return true;
+  }
+  if (hasUnclosedStructure) return true;
+  const trimmed = text.trim();
+  if ((trimmed.startsWith('{') && !trimmed.endsWith('}')) || (trimmed.startsWith('[') && !trimmed.endsWith(']'))) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Extracts and parses JSON robustly from LLM output WITHOUT regex-slicing inner code blocks.
+ * Order of precedence:
+ * 1. Parse complete raw response directly (preserves embedded Mermaid, C++, Python, LaTeX, [系统边界], newlines).
+ * 2. Strip ONLY an outermost ```json ... ``` fence using lastIndexOf('```') and parse.
+ * 3. Use string/escape-aware balanced bracket/brace scanner when conversational prose surrounds the JSON.
+ * 4. Classify failure cleanly into empty_response / truncated_json / invalid_json (never uses eval).
+ */
+export function extractJsonFromLLM<T>(raw: string): T {
+  const cleaned = String(raw ?? '').replace(/^\uFEFF/, '').trim();
+  if (!cleaned) {
+    throw new AiJsonParseError(
+      'empty_response',
+      'AI 返回空响应，无法解析 JSON',
+      'AI 返回内容为空，请稍后重试',
+      0
+    );
+  }
+
+  // 1. Always attempt full raw JSON.parse FIRST!
+  const direct = tryParseJsonCandidate<T>(cleaned);
+  if (direct.ok) return direct.value;
+
+  let lastError: SyntaxError = direct.error;
+
+  // 2. Only if full parse failed, try stripping ONLY an outermost markdown JSON fence
+  const outerFenced = stripOutermostMarkdownFence(cleaned);
+  if (outerFenced !== null) {
+    const fencedRes = tryParseJsonCandidate<T>(outerFenced);
+    if (fencedRes.ok) return fencedRes.value;
+    lastError = fencedRes.error;
+  }
+
+  // 3. If prose surrounds a ```json block or raw JSON object/array, scan balanced JSON structures
+  //    First check if there is an explicit ```json header followed by a balanced object/array
+  const scanTarget = outerFenced ?? cleaned;
+  const jsonFenceHeader = scanTarget.match(/```(?:json|jsonc)\s*\r?\n/i);
+  if (jsonFenceHeader && jsonFenceHeader.index !== undefined) {
+    const afterHeader = scanTarget.slice(jsonFenceHeader.index + jsonFenceHeader[0].length);
+    const { candidates } = scanBalancedJsonCandidates(afterHeader);
+    for (const cand of candidates) {
+      const parsed = tryParseJsonCandidate<T>(cand);
+      if (parsed.ok) return parsed.value;
+      lastError = parsed.error;
+    }
+  }
+
+  const { candidates, hasUnclosedStructure } = scanBalancedJsonCandidates(scanTarget);
+  for (const cand of candidates) {
+    const parsed = tryParseJsonCandidate<T>(cand);
+    if (parsed.ok) return parsed.value;
+    lastError = parsed.error;
+  }
+
+  // 4. Classify failure cleanly (truncated vs invalid JSON format)
+  if (isLikelyTruncatedJson(scanTarget, lastError.message, hasUnclosedStructure)) {
+    throw new AiJsonParseError(
+      'truncated_json',
+      `AI 返回的 JSON 被截断 (${lastError.message})`,
+      'AI 输出内容过长被截断，未能返回完整 JSON（系统将自动缩小批次重试）',
+      cleaned.length
+    );
+  }
+
+  throw new AiJsonParseError(
+    'invalid_json',
+    `无法解析 AI 返回的 JSON 数据: ${lastError.message}`,
+    'AI 返回结果格式不符合预期 JSON 结构，请重试',
+    cleaned.length
+  );
 }
 
 export async function chatJSON<T>(

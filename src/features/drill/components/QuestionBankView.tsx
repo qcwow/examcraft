@@ -22,7 +22,14 @@ import {
 import { drillApi } from '../api';
 import { RichContent } from '../../../components/RichContent';
 import { AdminQuestionMediaManager, MissingImageNotice, QuestionMedia } from '../../../shared/components/QuestionMedia';
-import { QUESTION_TYPE_META, type AuthUser, type Course, type Question, type QuestionQualityStatus } from '../../../shared/types';
+import {
+  QUESTION_TYPE_META,
+  type AuthUser,
+  type Course,
+  type Question,
+  type QuestionFeedbackIssueType,
+  type QuestionQualityStatus,
+} from '../../../shared/types';
 
 const QUALITY_META: Record<QuestionQualityStatus, { label: string; cls: string }> = {
   unverified: { label: '待核验', cls: 'bg-amber-50 text-amber-700 border border-amber-200' },
@@ -66,9 +73,10 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({
   const [model, setModel] = useState<string>('all');
   const [difficulty, setDifficulty] = useState<string>('all');
   const [qualityStatus, setQualityStatus] = useState<string>('all');
+  const [imageFilter, setImageFilter] = useState<string>('all');
   const [keyword, setKeyword] = useState<string>('');
   const [feedbackTarget, setFeedbackTarget] = useState<Question | null>(null);
-  const [feedbackReason, setFeedbackReason] = useState<'wrong_answer' | 'typo' | 'out_of_scope' | 'duplicate' | 'unclear' | 'other'>('wrong_answer');
+  const [feedbackReason, setFeedbackReason] = useState<QuestionFeedbackIssueType>('wrong_answer');
   const [feedbackDetail, setFeedbackDetail] = useState('');
   const [feedbackSuggested, setFeedbackSuggested] = useState('');
   const [submittingFeedback, setSubmittingFeedback] = useState(false);
@@ -303,6 +311,15 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({
             <option value="corrected">已纠正</option>
             <option value="disabled">已停用</option>
           </select>
+          <select value={imageFilter} onChange={(e) => setImageFilter(e.target.value)} className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs">
+            <option value="all">全部图片状态</option>
+            <option value="has_media">含配图题目</option>
+            <option value="verified">图片已核验</option>
+            <option value="needs_image">缺图 / 待补图</option>
+            <option value="wrong_image">错图待替换</option>
+            <option value="cropped_incomplete">裁切不完整</option>
+            <option value="text_complete">纯文本自洽</option>
+          </select>
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -340,7 +357,14 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({
         </div>
       ) : (
         <div className="space-y-3">
-          {questions.map((q) => {
+          {questions
+            .filter((q) => {
+              if (imageFilter === 'all') return true;
+              if (imageFilter === 'has_media') return (q.media?.length || 0) > 0;
+              if (imageFilter === 'needs_image') return Boolean(q.needsImage) || q.imageReviewStatus === 'needs_image';
+              return q.imageReviewStatus === imageFilter;
+            })
+            .map((q) => {
             const expanded = expandedId === q.id;
             const isPrivate = Boolean(q.ownerUserId);
             const canDelete = isPrivate ? q.ownerUserId === currentUser.id || currentUser.role === 'admin' : currentUser.role === 'admin';
@@ -469,6 +493,10 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({
                           questionId={q.id}
                           media={q.media}
                           needsImage={q.needsImage}
+                          imageReviewStatus={q.imageReviewStatus}
+                          sourceMaterialId={q.sourceMaterialId}
+                          sourcePage={q.sourcePage}
+                          isAdmin={currentUser.role === 'admin'}
                           onChanged={loadBank}
                         />
                       </div>
@@ -558,10 +586,15 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({
             <form onSubmit={handleFeedbackSubmit} className="space-y-3">
               <select
                 value={feedbackReason}
-                onChange={(e) => setFeedbackReason(e.target.value as typeof feedbackReason)}
+                onChange={(e) => setFeedbackReason(e.target.value as QuestionFeedbackIssueType)}
                 className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs bg-white"
               >
                 <option value="wrong_answer">标准答案有误</option>
+                <option value="missing_image">题目缺图（原题应有配图但未显示）</option>
+                <option value="wrong_image">配图错误（与题干不符或复用错图）</option>
+                <option value="cropped_image">图片裁切不完整或混入邻题</option>
+                <option value="answer_leaked_in_image">题干图片泄露参考答案</option>
+                <option value="blurry_image">图片模糊看不清</option>
                 <option value="unclear">题干/选项歧义</option>
                 <option value="out_of_scope">超出考纲范围</option>
                 <option value="duplicate">与题库重复</option>

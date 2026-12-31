@@ -31,6 +31,13 @@ export {
   resetDrillRoundForUser,
   getDrillHistoryForUser,
 } from './drillProgress.service.ts';
+export {
+  getSkimStateForUser,
+  recordSkimInteractionForUser,
+  saveSkimMetaForUser,
+  resetSkimRoundForUser,
+  getOrGenerateSkimHintForUser,
+} from './skimDrill.service.ts';
 export type {
   GradeOutcome,
   SubQuestionDef,

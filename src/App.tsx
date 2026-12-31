@@ -46,6 +46,7 @@ import { adminApi, AdminUsersModal, SettingsModal } from './features/admin';
 import { CommandCenterView, studyPlanApi } from './features/study-plan';
 import { GlobalAiTeacher, GlobalSelectionPopover, PageContextProvider } from './features/ai-agent';
 import { formatMultiCurrencyText } from './shared/utils/currency';
+import { resetPersonalNotesStore } from './shared/stores/personalNotesStore';
 
 const CourseLibraryView = lazy(() => import('./features/course').then((m) => ({ default: m.CourseLibraryView })));
 const QuestionBankView = lazy(() => import('./features/drill').then((m) => ({ default: m.QuestionBankView })));
@@ -60,6 +61,7 @@ const SpecialtyView = lazy(() => import('./features/drill').then((m) => ({ defau
 const MemorizeView = lazy(() => import('./features/memorize').then((m) => ({ default: m.MemorizeView })));
 const SprintView = lazy(() => import('./features/study-plan').then((m) => ({ default: m.SprintView })));
 const AiUsageView = lazy(() => import('./features/admin').then((m) => ({ default: m.AiUsageView })));
+const MyNotesView = lazy(() => import('./features/notes').then((m) => ({ default: m.MyNotesView })));
 
 interface SidebarLiveMeta {
   todayTokens: number;
@@ -106,6 +108,8 @@ export default function App() {
   // Cross-view deep links
   const [drillChapterId, setDrillChapterId] = useState<string | null>(null);
   const [drillKpId, setDrillKpId] = useState<string | null>(null);
+  const [drillQuestionId, setDrillQuestionId] = useState<string | null>(null);
+  const [drillRightTab, setDrillRightTab] = useState<'nav' | 'ai' | 'notes' | null>(null);
   const [textbookChapterId, setTextbookChapterId] = useState<string | null>(null);
   const [specialtyId, setSpecialtyId] = useState<string | null>(null);
   const [memorizeMode, setMemorizeMode] = useState<string | undefined>(undefined);
@@ -129,10 +133,13 @@ export default function App() {
     setOpenExamId(null);
     setDrillChapterId(null);
     setDrillKpId(null);
+    setDrillQuestionId(null);
+    setDrillRightTab(null);
     setTextbookChapterId(null);
     setSpecialtyId(null);
     setMemorizeMode(undefined);
     setKpmapSubTab('matrix');
+    resetPersonalNotesStore();
     setSettingsOpen(false);
     setCourseModalOpen(false);
     setShelfSettingsCourse(null);
@@ -330,6 +337,17 @@ export default function App() {
     if (params?.kpId && typeof params.kpId === 'string') setDrillKpId(params.kpId);
     else if (tab !== 'drill') setDrillKpId(null);
 
+    if (params?.questionId && typeof params.questionId === 'string') {
+      setDrillQuestionId(params.questionId);
+    } else if (tab !== 'drill') {
+      setDrillQuestionId(null);
+    }
+    if (params?.rightTab === 'nav' || params?.rightTab === 'ai' || params?.rightTab === 'notes') {
+      setDrillRightTab(params.rightTab);
+    } else if (tab !== 'drill') {
+      setDrillRightTab(null);
+    }
+
     if (params?.chapterId && typeof params.chapterId === 'string') {
       if (tab === 'textbook') setTextbookChapterId(params.chapterId);
       else setDrillChapterId(params.chapterId);
@@ -415,12 +433,17 @@ export default function App() {
     }
     const targetTab = (action.tab || activeTab) as NavTab;
     const targetCourseId = action.courseId || activeCourseId || courses[0]?.id || '';
+    const openNotesMatch =
+      typeof action.targetElementId === 'string' && action.targetElementId.startsWith('open_notes:')
+        ? action.targetElementId.slice('open_notes:'.length)
+        : undefined;
     if (targetCourseId && NAV_ITEMS.some((n) => n.id === targetTab)) {
       handleJump(targetCourseId, targetTab, {
         chapterId: action.chapterId,
         kpId: action.kpId,
         examId: action.examId,
         specialtyId: action.specialtyId,
+        ...(openNotesMatch ? { questionId: openNotesMatch, rightTab: 'notes' } : {}),
       });
     } else if (NAV_ITEMS.some((n) => n.id === targetTab)) {
       setActiveTab(targetTab);
@@ -938,7 +961,7 @@ export default function App() {
           <div className="min-h-[70vh] flex items-center justify-center text-slate-400 text-sm">
             <Loader2 className="h-5 w-5 animate-spin mr-2" /> 正在加载 {currentUser.displayName} 的个人学习空间...
           </div>
-        ) : courses.length === 0 && !['library', 'question_bank', 'ai_usage', 'admin_hub'].includes(activeTab) ? (
+        ) : courses.length === 0 && !['library', 'my_notes', 'question_bank', 'ai_usage', 'admin_hub'].includes(activeTab) ? (
           <div className="min-h-[80vh] flex items-center justify-center">
             <div className="max-w-xl w-full rounded-3xl border border-slate-200 bg-white p-10 text-center shadow-xs space-y-6">
               <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl bg-indigo-600 text-white shadow-md">
@@ -995,6 +1018,27 @@ export default function App() {
                 onOpenCourse={(cid) => {
                   setActiveCourseId(cid);
                   setActiveTab('command');
+                }}
+              />
+            )}
+
+            {activeTab === 'my_notes' && (
+              <MyNotesView
+                key={`my-notes-${currentUser.id}`}
+                userId={currentUser.id}
+                courses={courses}
+                activeCourseId={activeCourseId}
+                onJumpToTarget={(target) => {
+                  if (target.targetType === 'question') {
+                    handleJump(target.courseId, 'drill', {
+                      questionId: target.targetId,
+                      rightTab: target.openNotesTab ? 'notes' : 'nav',
+                    });
+                  } else if (target.targetType === 'chapter') {
+                    handleJump(target.courseId, 'textbook', { chapterId: target.targetId });
+                  } else {
+                    handleJump(target.courseId, 'kpmap', { subTab: 'matrix' });
+                  }
                 }}
               />
             )}
@@ -1100,8 +1144,14 @@ export default function App() {
                 isAdmin={isAdmin}
                 initialChapterId={drillChapterId}
                 initialKpId={drillKpId}
+                initialQuestionId={drillQuestionId}
+                initialRightTab={drillRightTab}
                 hasExternalTiku={hasExternalTiku}
                 onRefreshCourse={() => loadCourses(activeCourse.id)}
+                onOpenChapter={(chapterId) => {
+                  setTextbookChapterId(chapterId);
+                  setActiveTab('textbook');
+                }}
               />
             )}
 

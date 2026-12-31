@@ -243,7 +243,19 @@ export function submitQuestionFeedbackForUser(
   if (desc.length < 3) {
     throw new HttpError(400, '请简要说明题目存在的问题（至少 3 个字）', 'VALIDATION_ERROR');
   }
-  const allowedIssues = new Set(['wrong_answer', 'typo', 'out_of_scope', 'duplicate', 'unclear', 'other']);
+  const allowedIssues = new Set([
+    'wrong_answer',
+    'typo',
+    'out_of_scope',
+    'duplicate',
+    'unclear',
+    'missing_image',
+    'wrong_image',
+    'cropped_image',
+    'answer_leaked_in_image',
+    'blurry_image',
+    'other',
+  ]);
   const issueType = allowedIssues.has(String(payload.issueType || '')) ? String(payload.issueType) : 'wrong_answer';
   const suggestedAnswer = String(payload.suggestedAnswer || '').trim();
   const id = uid();

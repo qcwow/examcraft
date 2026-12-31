@@ -5,6 +5,7 @@ import { canAccessCourse, getEffectiveCourseConfigForUser, listUserActiveShelfCo
 import { getUserQuotaStatus } from './aiMetering.ts';
 import { computeCoursePersonalStats, computeGlobalPersonalStats } from './stats.ts';
 import { computeDaysUntilShanghai } from './time.ts';
+import { upsertBookmarkForUser } from '../modules/bookmarks/index.ts';
 import type { AiPageContext, AiProviderId, AuthUser, ControlledUiAction } from '../../shared/contracts/index.ts';
 
 export interface GlobalConversationRecord {
@@ -558,7 +559,15 @@ export function toggleBookmarkGlobalMessage(userId: string, messageId: string): 
   return { isBookmarked: next };
 }
 
-export function addGlobalMessageToPersonalNote(userId: string, messageId: string): { ok: true; targetType: string; targetId: string } {
+export function addGlobalMessageToPersonalNote(userId: string, messageId: string): {
+  ok: true;
+  courseId: string;
+  targetType: 'question' | 'chapter' | 'kp';
+  targetId: string;
+  isBookmarked: boolean;
+  noteMarkdown: string;
+  updatedAt: string;
+} {
   const msg = getGlobalMessageOwned(userId, messageId);
   const conv = getGlobalConversationOwned(userId, msg.conversationId);
   const courseId = msg.contextSnapshot?.courseId || conv.courseId;
@@ -594,27 +603,31 @@ export function addGlobalMessageToPersonalNote(userId: string, messageId: string
       (db.prepare('SELECT id FROM courses ORDER BY exam_date ASC LIMIT 1').get() as { id: string } | undefined)?.id ??
       'general');
 
-  const existing = db
-    .prepare('SELECT id, is_bookmarked, note_markdown FROM user_notes_bookmarks WHERE user_id = ? AND target_type = ? AND target_id = ?')
-    .get(userId, targetType, targetId) as { id: string; is_bookmarked: number; note_markdown: string } | undefined;
+  const snippet = msg.content.slice(0, 2500).trim();
+  const header = `**[AI 老师笔记 · ${msg.providerId || 'AI'} ${msg.model || ''}]**`;
 
-  const snippet = `\n\n---\n**[AI 老师笔记 · ${msg.providerId || 'AI'} ${msg.model || ''}]**\n${msg.content.slice(0, 2500)}`;
-  const nextNote = existing?.note_markdown ? `${existing.note_markdown}${snippet}` : snippet.trim();
-  const now = nowIso();
+  const saved = upsertBookmarkForUser(userId, {
+    courseId: effectiveCourseId,
+    targetType,
+    targetId,
+    noteMarkdown: snippet,
+    mode: 'append',
+    appendHeader: header,
+  });
 
   withDbRetry(() => {
-    db.prepare(`
-      INSERT INTO user_notes_bookmarks (id, user_id, course_id, target_type, target_id, is_bookmarked, note_markdown, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(user_id, target_type, target_id) DO UPDATE SET
-        note_markdown = excluded.note_markdown,
-        updated_at = excluded.updated_at
-    `).run(existing?.id || uid(), userId, effectiveCourseId, targetType, targetId, existing?.is_bookmarked || 0, nextNote, now);
-
     db.prepare('UPDATE ai_messages SET added_to_note = 1 WHERE id = ? AND user_id = ?').run(messageId, userId);
   });
 
-  return { ok: true, targetType, targetId };
+  return {
+    ok: true,
+    courseId: saved.courseId,
+    targetType: saved.targetType,
+    targetId: saved.targetId,
+    isBookmarked: saved.isBookmarked,
+    noteMarkdown: saved.noteMarkdown,
+    updatedAt: saved.updatedAt,
+  };
 }
 
 /**

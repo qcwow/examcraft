@@ -12,6 +12,7 @@ import {
   Layers,
   LayoutDashboard,
   Library,
+  NotebookPen,
   Shield,
   Target,
 } from 'lucide-react';
@@ -19,6 +20,7 @@ import {
 export type NavTab =
   | 'command'
   | 'library'
+  | 'my_notes'
   | 'question_bank'
   | 'specialty'
   | 'kpmap'
@@ -53,6 +55,7 @@ export const NAV_ITEMS: Array<{
 }> = [
   { id: 'command', label: '期末作战中心', group: 'learn', icon: LayoutDashboard, requiresCourse: false },
   { id: 'library', label: '课程图书馆', group: 'learn', icon: Library, requiresCourse: false },
+  { id: 'my_notes', label: '我的笔记', group: 'learn', icon: NotebookPen, requiresCourse: false },
   { id: 'textbook', label: '课本全面精讲', group: 'learn', icon: BookOpen, requiresCourse: true },
   { id: 'kpmap', label: '考点地图与体检', group: 'learn', icon: Layers, requiresCourse: true },
   { id: 'drill', label: '专项题型刷题', group: 'practice', icon: Target, requiresCourse: true },

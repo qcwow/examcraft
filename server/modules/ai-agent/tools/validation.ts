@@ -186,7 +186,8 @@ export function validateToolArgs(toolName: string, rawArgs: unknown): Record<str
         targetType: optionalEnum<'chapter' | 'question' | 'kp'>(args, 'targetType', VALID_NOTE_TARGETS, 'question'),
         targetId: requireNonEmptyString(args, 'targetId', 80),
         isBookmarked: args.isBookmarked === undefined ? undefined : optionalStrictBoolean(args, 'isBookmarked', false),
-        noteMarkdown: optionalString(args, 'noteMarkdown', 4000),
+        noteMarkdown: optionalString(args, 'noteMarkdown', 8000),
+        mode: optionalEnum<'append' | 'replace'>(args, 'mode', new Set(['append', 'replace']), 'append'),
       };
 
     case 'schedule_mistake_retest':
