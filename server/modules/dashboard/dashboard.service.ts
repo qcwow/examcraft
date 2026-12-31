@@ -4,6 +4,7 @@ import { analyzeBankHealth } from '../../services/bankHealth.ts';
 import { listUserActiveShelfCourses } from '../../services/coursePermissions.ts';
 import { detectCourseProfile } from '../../services/courseProfiles.ts';
 import { getCourseMatchReport } from '../../services/kpMatcher.ts';
+import { getCourseKpLightingSummaryForUser } from '../../services/knowledgeGraph.service.ts';
 import { computeCoursePersonalStats, computeGlobalPersonalStats } from '../../services/stats.ts';
 import { computeDaysUntilShanghai, getShanghaiDate, shiftShanghaiDate } from '../../services/time.ts';
 import { loadPlanByDate } from '../study-plan/index.ts';
@@ -37,6 +38,7 @@ export function getCommandCenterForUser(user: AuthUser) {
       .all(userId, courseId) as Array<Record<string, unknown>>;
 
     const totalKps = personal.kpStats.total;
+    const lighting = getCourseKpLightingSummaryForUser(userId, courseId);
     const mustExamKps = kps.filter((k) => k.scope_status === 'must_exam' || k.importance === 'high');
     const unpracticedMustExam = mustExamKps.filter((k) => Number(k.distinct_questions_practiced || 0) === 0);
     const weakKps = kps.filter((k) => String(k.mastery_status) === 'weak_focus');
@@ -205,6 +207,9 @@ export function getCommandCenterForUser(user: AuthUser) {
       kpNoMatchCount: matchReport.noMatchQuestions,
       kpCoverageRate: matchReport.kpCoverage.coverageRate,
       kpEmptyCount: matchReport.kpCoverage.emptyKps,
+      kpLitCount: lighting.litKps,
+      kpTotalCount: lighting.totalKps,
+      kpLearningCoverageRate: lighting.learningCoverageRate,
       publicBankStats: matchReport.publicStats,
       privateBankStats: matchReport.privateStats,
       suggestedMinutes,

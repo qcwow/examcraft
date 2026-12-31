@@ -50,6 +50,17 @@ import { chatJSON, STEM_SYSTEM_PROMPT } from '../services/llm.ts';
 import { getReqUser, getReqUserId, requireAdmin } from '../shared/authContext.ts';
 import { assertCourseAccess } from '../services/coursePermissions.ts';
 import { getClientIp, getClientUserAgent, logSecurityAudit } from '../services/securityAudit.ts';
+import {
+  buildKnowledgeGraphForUser,
+  createKpRelationByAdmin,
+  deleteKpRelationByAdmin,
+  extractKpRelationsWithAiByAdmin,
+  recordKpLearningEventForUser,
+  saveCustomClusterLabelByAdmin,
+  saveUserKpGraphPrefs,
+  updateKpRelationByAdmin,
+} from '../services/knowledgeGraph.service.ts';
+import type { KpLearningEventType, KpRelationReviewStatus, KpRelationType } from '../../shared/contracts/index.ts';
 
 const router = Router();
 
@@ -817,7 +828,136 @@ router.post('/batch-jobs/:jobId/resume', requireAdmin, (req, res, next) => {
   }
 });
 
-// ===== 4. MANUAL BACKUP TRIGGER =====
+// ===== 4. KNOWLEDGE CONSTELLATION GRAPH & LEARNING EVENTS =====
+
+router.get('/course/:courseId/graph', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    const includeOutOfScope = req.query.includeOutOfScope === '1' || req.query.includeOutOfScope === 'true';
+    res.json(buildKnowledgeGraphForUser(user, req.params.courseId, { includeOutOfScope }));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.put('/course/:courseId/graph/prefs', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    assertCourseAccess(user, req.params.courseId);
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const prefs = saveUserKpGraphPrefs(user.id, req.params.courseId, {
+      preferredSubTab: typeof body.preferredSubTab === 'string'
+        ? (body.preferredSubTab as 'constellation' | 'matrix' | 'links' | 'scope' | 'health')
+        : undefined,
+      graphMode: typeof body.graphMode === 'string'
+        ? (body.graphMode as 'all' | 'must_exam' | 'weak' | 'path')
+        : undefined,
+      viewport:
+        body.viewport === null || (body.viewport && typeof body.viewport === 'object')
+          ? (body.viewport as { x: number; y: number; scale: number } | null)
+          : undefined,
+      collapsedClusters: Array.isArray(body.collapsedClusters) ? body.collapsedClusters.map(String) : undefined,
+      nodePositions:
+        body.nodePositions && typeof body.nodePositions === 'object'
+          ? (body.nodePositions as Record<string, { x: number; y: number }>)
+          : undefined,
+      lastSeenLitIds: Array.isArray(body.lastSeenLitIds) ? body.lastSeenLitIds.map(String) : undefined,
+    });
+    res.json({ ok: true, prefs });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/kps/:kpId/learning-event', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const allowed: KpLearningEventType[] = [
+      'guide_read',
+      'skim_view',
+      'skim_hint',
+      'drill_attempt',
+      'mistake_retest',
+      'mock_graded',
+      'memorize_review',
+    ];
+    const ev = typeof body.eventType === 'string' && allowed.includes(body.eventType as KpLearningEventType)
+      ? (body.eventType as KpLearningEventType)
+      : 'guide_read';
+    res.status(201).json(
+      recordKpLearningEventForUser(user, req.params.kpId, ev, typeof body.sourceRefId === 'string' ? body.sourceRefId : '')
+    );
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/course/:courseId/relations', requireAdmin, (req, res, next) => {
+  try {
+    const admin = getReqUser(req);
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const created = createKpRelationByAdmin(admin, req.params.courseId, {
+      sourceKpId: String(body.sourceKpId || ''),
+      targetKpId: String(body.targetKpId || ''),
+      relationType: (String(body.relationType || 'related') as KpRelationType),
+      strength: typeof body.strength === 'number' ? body.strength : undefined,
+      description: typeof body.description === 'string' ? body.description : undefined,
+    });
+    res.status(201).json(created);
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.put('/relations/:relationId', requireAdmin, (req, res, next) => {
+  try {
+    const admin = getReqUser(req);
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    res.json(
+      updateKpRelationByAdmin(admin, req.params.relationId, {
+        relationType: typeof body.relationType === 'string' ? (body.relationType as KpRelationType) : undefined,
+        strength: typeof body.strength === 'number' ? body.strength : undefined,
+        description: typeof body.description === 'string' ? body.description : undefined,
+        reviewStatus: typeof body.reviewStatus === 'string' ? (body.reviewStatus as KpRelationReviewStatus) : undefined,
+      })
+    );
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.delete('/relations/:relationId', requireAdmin, (req, res, next) => {
+  try {
+    const admin = getReqUser(req);
+    res.json(deleteKpRelationByAdmin(admin, req.params.relationId));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/course/:courseId/graph/extract-relations', requireAdmin, async (req, res, next) => {
+  try {
+    const admin = getReqUser(req);
+    res.json(await extractKpRelationsWithAiByAdmin(admin, req.params.courseId));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.put('/course/:courseId/graph/cluster-label', requireAdmin, (req, res, next) => {
+  try {
+    const admin = getReqUser(req);
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const clusterKey = String(body.clusterKey || '').trim();
+    const label = String(body.label || '').trim();
+    res.json(saveCustomClusterLabelByAdmin(admin, req.params.courseId, clusterKey, label));
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ===== 5. MANUAL BACKUP TRIGGER =====
 
 router.post('/system/backup', requireAdmin, (req, res) => {
   const backupPath = createConsistentBackup(db, DB_PATH, 'manual');

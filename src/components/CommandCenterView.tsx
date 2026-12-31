@@ -27,6 +27,7 @@ import {
   History,
   Compass,
   Info,
+  Orbit,
 } from 'lucide-react';
 import { masteryApi } from '../features/mastery';
 import { studyPlanApi } from '../features/study-plan';
@@ -41,6 +42,9 @@ interface CourseSummary {
   examScopeSummary: string;
   blueprintTotalScore: number;
   totalKps: number;
+  kpLitCount?: number;
+  kpTotalCount?: number;
+  kpLearningCoverageRate?: number;
   syllabusCoverageRate: number;
   avgMastery: number;
   practicedQuestionCount: number;
@@ -874,6 +878,22 @@ export const CommandCenterView: React.FC<CommandCenterViewProps> = ({
                       </div>
                     </div>
                   </div>
+                  {(c.kpTotalCount ?? c.totalKps) > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => onJump(c.courseId, 'kpmap', { subTab: 'constellation' })}
+                      className="group flex w-full items-center justify-between gap-2 rounded-lg border border-violet-100 bg-violet-50/55 px-2.5 py-1.5 text-[11px] hover:border-violet-300 hover:bg-violet-50 transition"
+                      title="点击打开交互式知识星图：统计当前账号已通过阅读、看刷或正式做题点亮的知识点进度"
+                    >
+                      <span className="inline-flex items-center gap-1.5 font-semibold text-violet-800">
+                        <Orbit className="h-3.5 w-3.5 text-violet-600" />
+                        知识星图已点亮 {c.kpLitCount ?? 0}/{c.kpTotalCount ?? c.totalKps}
+                      </span>
+                      <span className="inline-flex items-center gap-1 font-bold text-violet-700 group-hover:translate-x-0.5 transition">
+                        {c.kpLearningCoverageRate ?? 0}% · 进入星图 <ArrowRight className="h-3 w-3" />
+                      </span>
+                    </button>
+                  )}
                 </div>
 
                 {/* 2. Bank Resource Quality: Two Independent Clickable Progress Bars */}

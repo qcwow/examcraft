@@ -1973,6 +1973,85 @@ const MIGRATIONS: MigrationDef[] = [
       `);
     },
   },
+  {
+    version: '20261231_022_knowledge_graph_and_lighting',
+    description:
+      'Add shared kp_relations graph table, per-user user_kp_learning_events auto-lighting log, and per-user user_kp_graph_prefs layout/viewport persistence',
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS kp_relations (
+          id TEXT PRIMARY KEY,
+          course_id TEXT NOT NULL,
+          source_kp_id TEXT NOT NULL,
+          target_kp_id TEXT NOT NULL,
+          relation_type TEXT NOT NULL CHECK(relation_type IN ('prerequisite', 'followup', 'related', 'confusable', 'cross_chapter')),
+          strength REAL NOT NULL DEFAULT 0.7,
+          source_basis TEXT NOT NULL DEFAULT 'taxonomy',
+          confidence REAL NOT NULL DEFAULT 0.85,
+          review_status TEXT NOT NULL DEFAULT 'confirmed' CHECK(review_status IN ('confirmed', 'pending', 'rejected')),
+          description TEXT NOT NULL DEFAULT '',
+          created_by_user_id TEXT DEFAULT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE(course_id, source_kp_id, target_kp_id, relation_type),
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE,
+          FOREIGN KEY (source_kp_id) REFERENCES knowledge_points(id) ON DELETE CASCADE,
+          FOREIGN KEY (target_kp_id) REFERENCES knowledge_points(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS user_kp_learning_events (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          course_id TEXT NOT NULL,
+          kp_id TEXT NOT NULL,
+          event_type TEXT NOT NULL CHECK(event_type IN ('guide_read', 'skim_view', 'skim_hint', 'drill_attempt', 'mistake_retest', 'mock_graded', 'memorize_review')),
+          source_ref_id TEXT NOT NULL DEFAULT '',
+          shanghai_date TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE,
+          FOREIGN KEY (kp_id) REFERENCES knowledge_points(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS user_kp_graph_prefs (
+          user_id TEXT NOT NULL,
+          course_id TEXT NOT NULL,
+          preferred_subtab TEXT NOT NULL DEFAULT 'constellation',
+          graph_mode TEXT NOT NULL DEFAULT 'all',
+          viewport_json TEXT NOT NULL DEFAULT '{}',
+          collapsed_chapters_json TEXT NOT NULL DEFAULT '[]',
+          node_positions_json TEXT NOT NULL DEFAULT '{}',
+          last_seen_lit_json TEXT NOT NULL DEFAULT '[]',
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (user_id, course_id),
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_kp_relations_course_status ON kp_relations(course_id, review_status);
+        CREATE INDEX IF NOT EXISTS idx_kp_relations_endpoints ON kp_relations(source_kp_id, target_kp_id);
+        CREATE INDEX IF NOT EXISTS idx_kp_events_user_course_kp ON user_kp_learning_events(user_id, course_id, kp_id, event_type);
+        CREATE INDEX IF NOT EXISTS idx_kp_events_user_date ON user_kp_learning_events(user_id, course_id, shanghai_date);
+      `);
+    },
+  },
+  {
+    version: '20261231_023_kp_cluster_labels',
+    description: 'Add kp_cluster_labels table so admins can rename auto-detected VOSviewer/CiteSpace knowledge communities',
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS kp_cluster_labels (
+          course_id TEXT NOT NULL,
+          cluster_key TEXT NOT NULL,
+          custom_label TEXT NOT NULL,
+          updated_by_user_id TEXT,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (course_id, cluster_key),
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE
+        );
+      `);
+    },
+  },
 ];
 
 export function runMigrations(db: DatabaseSync, dbPath: string, options?: { skipBackup?: boolean }): MigrationResult {

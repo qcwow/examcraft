@@ -4,6 +4,7 @@ import { assertCourseAccess, getEffectiveCourseConfigForUser } from '../../../se
 import { computeDaysUntilShanghai } from '../../../services/time.ts';
 import { getMyAiUsageSummaryForTool } from '../../../services/globalTutorStore.ts';
 import { listPersonalMasteryForCourse } from '../../../services/mastery.ts';
+import { getKnowledgeGraphContextForAgent } from '../../../services/knowledgeGraph.service.ts';
 import { buildScopePromptInstruction, listCourseScopeRules } from '../../../services/scopeEngine.ts';
 import { computeCoursePersonalStats, computeGlobalPersonalStats } from '../../../services/stats.ts';
 import { sanitizeControlledUiAction, searchSystemHelp } from '../../../services/systemHelpCatalog.ts';
@@ -62,6 +63,27 @@ export const AGENT_TOOLS: readonly AgentToolDefinition[] = [
         userId: ctx.user.id,
         knowledgePoints: listPersonalMasteryForCourse(ctx.user.id, courseId, limit),
       };
+    },
+  },
+  {
+    name: 'get_knowledge_graph_context',
+    description:
+      '查询当前用户在指定课程的知识星图点亮状态、知识点前置/后续/易混淆关联关系、遗漏必考点和推荐复习路径',
+    permission: 'read_personal',
+    requiresConfirmation: false,
+    inputSchema: {
+      type: 'object',
+      required: ['courseId'],
+      properties: {
+        courseId: { type: 'string' },
+        kpId: { type: 'string', description: '可选：聚焦查看某个知识点的关联关系、点亮阶段与掌握依据' },
+      },
+    },
+    execute: (ctx, args) => {
+      const courseId = String(args.courseId);
+      assertCourseAccess(ctx.user, courseId);
+      const kpId = typeof args.kpId === 'string' && args.kpId.trim() ? args.kpId.trim() : undefined;
+      return getKnowledgeGraphContextForAgent(ctx.user, courseId, kpId);
     },
   },
   {

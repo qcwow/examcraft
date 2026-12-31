@@ -114,7 +114,7 @@ export default function App() {
   const [specialtyId, setSpecialtyId] = useState<string | null>(null);
   const [memorizeMode, setMemorizeMode] = useState<string | undefined>(undefined);
   const [openExamId, setOpenExamId] = useState<string | null>(null);
-  const [kpmapSubTab, setKpmapSubTab] = useState<'matrix' | 'links' | 'scope' | 'health'>('matrix');
+  const [kpmapSubTab, setKpmapSubTab] = useState<'constellation' | 'matrix' | 'links' | 'scope' | 'health' | null>(null);
 
   const isAdmin = currentUser?.role === 'admin';
 
@@ -138,7 +138,7 @@ export default function App() {
     setTextbookChapterId(null);
     setSpecialtyId(null);
     setMemorizeMode(undefined);
-    setKpmapSubTab('matrix');
+    setKpmapSubTab(null);
     resetPersonalNotesStore();
     setSettingsOpen(false);
     setCourseModalOpen(false);
@@ -359,10 +359,16 @@ export default function App() {
     if (params?.mode && typeof params.mode === 'string') setMemorizeMode(params.mode);
     if (tab === 'kpmap') {
       const st = params?.subTab;
-      if (st === 'matrix' || st === 'links' || st === 'scope' || st === 'health') {
+      if (st === 'constellation' || st === 'matrix' || st === 'links' || st === 'scope' || st === 'health') {
         setKpmapSubTab(st);
+      } else if (params?.kpId && typeof params.kpId === 'string') {
+        setKpmapSubTab('constellation');
+        const focusId = params.kpId;
+        setTimeout(() => {
+          window.dispatchEvent(new CustomEvent('examcraft:focus-kp', { detail: { kpId: focusId } }));
+        }, 240);
       } else {
-        setKpmapSubTab('matrix');
+        setKpmapSubTab(null);
       }
     }
 
@@ -1093,10 +1099,18 @@ export default function App() {
             {activeCourse && activeTab === 'kpmap' && (
               <KnowledgeMapView
                 key={`${currentUser.id}-${activeCourse.id}`}
+                userId={currentUser.id}
                 course={activeCourse}
                 isAdmin={isAdmin}
                 initialSubTab={kpmapSubTab}
                 onJumpToDrill={(p) => {
+                  if (p.mode) {
+                    try {
+                      localStorage.setItem(`ec_drill_mode_${currentUser.id}`, p.mode);
+                    } catch {
+                      // ignore storage errors
+                    }
+                  }
                   setDrillKpId(p.kpId || null);
                   setDrillChapterId(p.chapterId || null);
                   setActiveTab('drill');
@@ -1106,6 +1120,8 @@ export default function App() {
                   setActiveTab('textbook');
                 }}
                 onJumpToMistakes={() => setActiveTab('mistakes')}
+                onJumpToMemorize={() => setActiveTab('memorize')}
+                onAddToTodayPlan={() => setActiveTab('command')}
                 onRefreshCourse={() => loadCourses(activeCourse.id)}
               />
             )}

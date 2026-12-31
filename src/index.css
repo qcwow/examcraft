@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
 @import "katex/dist/katex.min.css";
 @import "highlight.js/styles/github-dark.css";
 
@@ -147,14 +148,36 @@ html[data-theme="eyecare"] body {
   background-color: #f4efe3;
   color: #2c2a25;
 }
-html[data-theme="eyecare"] .bg-slate-50 {
+html[data-theme="eyecare"] .bg-slate-50,
+html[data-theme="eyecare"] .bg-slate-50\/90,
+html[data-theme="eyecare"] .bg-slate-50\/80,
+html[data-theme="eyecare"] .bg-slate-50\/70,
+html[data-theme="eyecare"] .bg-slate-100 {
   background-color: #f4efe3 !important;
 }
-html[data-theme="eyecare"] .bg-white {
+html[data-theme="eyecare"] .bg-white,
+html[data-theme="eyecare"] .bg-white\/95,
+html[data-theme="eyecare"] .bg-white\/92,
+html[data-theme="eyecare"] .bg-white\/90 {
   background-color: #fbf8f0 !important;
 }
-html[data-theme="eyecare"] .border-slate-200 {
+html[data-theme="eyecare"] .border-slate-200,
+html[data-theme="eyecare"] .border-slate-200\/90,
+html[data-theme="eyecare"] .border-slate-200\/80,
+html[data-theme="eyecare"] .border-slate-100 {
   border-color: #e4dcc9 !important;
+}
+html[data-theme="eyecare"] .text-slate-900,
+html[data-theme="eyecare"] .text-slate-800 {
+  color: #2c2a25 !important;
+}
+html[data-theme="eyecare"] .text-slate-700,
+html[data-theme="eyecare"] .text-slate-600 {
+  color: #4f4a40 !important;
+}
+html[data-theme="eyecare"] .text-slate-500,
+html[data-theme="eyecare"] .text-slate-400 {
+  color: #7c7466 !important;
 }
 
 html[data-theme="dark"] body {

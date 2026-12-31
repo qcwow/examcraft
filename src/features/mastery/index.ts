@@ -1,3 +1,10 @@
 export { masteryApi } from './api';
 export { KnowledgeMapView } from '../../components/KnowledgeMapView';
-export { KpLinkManagerPanel } from './components/KpLinkManagerPanel';
+export { KnowledgeConstellationView } from './components/KnowledgeConstellationView';
+export { KpDetailDrawer } from './components/KpDetailDrawer';
+export { ClusterSummaryDrawer } from './components/ClusterSummaryDrawer';
+export { GraphControlsPanel } from './components/GraphControlsPanel';
+export { TimelinePlaybackBar } from './components/TimelinePlaybackBar';
+export { detectKnowledgeCommunities } from './graph/communityDetection';
+export { computeOrganicNetworkLayout, computeSmoothCommunityHull } from './graph/organicLayout';
+export { computeGaussianDensityField } from './graph/densityHeatmap';

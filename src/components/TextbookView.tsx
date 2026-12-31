@@ -14,6 +14,7 @@ import {
   Square,
 } from 'lucide-react';
 import { api, streamSSE } from '../lib/api';
+import { masteryApi } from '../features/mastery';
 import { useRegisterAiPageContext } from '../features/ai-agent';
 import type { ChapterDetail, ChapterSummary, Course, KnowledgePoint, TutorMessage } from '../types';
 import { RichContent } from './RichContent';
@@ -31,6 +32,8 @@ export const TextbookView: React.FC<TextbookViewProps> = ({ course, isAdmin = fa
   const [detail, setDetail] = useState<ChapterDetail | null>(null);
   const [messages, setMessages] = useState<TutorMessage[]>([]);
   const [chapterKps, setChapterKps] = useState<KnowledgePoint[]>([]);
+  const [readKpIds, setReadKpIds] = useState<Record<string, boolean>>({});
+  const [lightingKpId, setLightingKpId] = useState<string | null>(null);
 
   const [viewMode, setViewMode] = useState<'guide' | 'raw' | 'pdf'>('guide');
   const [pdfPage, setPdfPage] = useState<number>(1);
@@ -463,20 +466,47 @@ export const TextbookView: React.FC<TextbookViewProps> = ({ course, isAdmin = fa
                 <div>
                   <h2 className="text-lg font-bold text-slate-900">{detail.title}</h2>
                   {chapterKps.length > 0 && (
-                    <div className="mt-1.5 flex flex-wrap gap-1.5">
-                      {chapterKps.map((kp) => (
-                        <span
-                          key={kp.id}
-                          className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${
-                            kp.importance === 'high'
-                              ? 'bg-rose-50 text-rose-700 border border-rose-200'
-                              : 'bg-slate-100 text-slate-600'
-                          }`}
-                        >
-                          {kp.importance === 'high' ? '🔥 ' : ''}
-                          {kp.name}
-                        </span>
-                      ))}
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                      {chapterKps.map((kp) => {
+                        const isRead = Boolean(readKpIds[kp.id]);
+                        const isBusy = lightingKpId === kp.id;
+                        return (
+                          <button
+                            key={kp.id}
+                            type="button"
+                            disabled={isBusy}
+                            onClick={async () => {
+                              setLightingKpId(kp.id);
+                              try {
+                                await masteryApi.recordKpLearningEvent(kp.id, 'guide_read', detail.id);
+                                setReadKpIds((prev) => ({ ...prev, [kp.id]: true }));
+                              } catch {
+                                // ignore transient network failure
+                              } finally {
+                                setLightingKpId(null);
+                              }
+                            }}
+                            title="点击确认已精读该知识点讲义，将在知识星图中点亮此单节点（不会批量点亮整章）"
+                            className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
+                              isRead
+                                ? 'bg-sky-50 text-sky-700 border border-sky-300'
+                                : kp.importance === 'high'
+                                  ? 'bg-rose-50 text-rose-700 border border-rose-200 hover:border-sky-300 hover:bg-sky-50 hover:text-sky-700'
+                                  : 'bg-slate-100 text-slate-600 border border-transparent hover:border-sky-300 hover:bg-sky-50 hover:text-sky-700'
+                            }`}
+                          >
+                            {isBusy ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : isRead ? (
+                              <CheckCircle2 className="h-3 w-3 text-sky-600" />
+                            ) : kp.importance === 'high' ? (
+                              <span>🔥</span>
+                            ) : null}
+                            {kp.name}
+                            {isRead && <span className="text-[10px] text-sky-600">已点亮</span>}
+                          </button>
+                        );
+                      })}
                     </div>
                   )}
                 </div>

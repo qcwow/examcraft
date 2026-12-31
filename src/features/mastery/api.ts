@@ -1,6 +1,39 @@
 import { api } from '../../shared/api/client';
+import type {
+  KpGraphEdge,
+  KpGraphPayload,
+  KpGraphUserPrefs,
+  KpLearningEventType,
+  KpRelationReviewStatus,
+  KpRelationType,
+} from '../../shared/types';
 
 export const masteryApi = {
+  getGraph: (courseId: string, includeOutOfScope = false) =>
+    api.get<KpGraphPayload>(`/api/kp-engine/course/${courseId}/graph${includeOutOfScope ? '?includeOutOfScope=1' : ''}`),
+  saveGraphPrefs: (courseId: string, patch: Partial<KpGraphUserPrefs>) =>
+    api.put<{ ok: boolean; prefs: KpGraphUserPrefs }>(`/api/kp-engine/course/${courseId}/graph/prefs`, patch),
+  recordKpLearningEvent: (kpId: string, eventType: KpLearningEventType, sourceRefId = '') =>
+    api.post<{ ok: true; kpId: string; courseId: string; eventType: KpLearningEventType }>(
+      `/api/kp-engine/kps/${kpId}/learning-event`,
+      { eventType, sourceRefId }
+    ),
+  createRelation: (
+    courseId: string,
+    payload: { sourceKpId: string; targetKpId: string; relationType: KpRelationType; strength?: number; description?: string }
+  ) => api.post<KpGraphEdge>(`/api/kp-engine/course/${courseId}/relations`, payload),
+  updateRelation: (
+    relationId: string,
+    payload: { relationType?: KpRelationType; strength?: number; description?: string; reviewStatus?: KpRelationReviewStatus }
+  ) => api.put<{ ok: boolean }>(`/api/kp-engine/relations/${relationId}`, payload),
+  deleteRelation: (relationId: string) => api.delete<{ ok: boolean }>(`/api/kp-engine/relations/${relationId}`),
+  extractRelationsWithAi: (courseId: string) =>
+    api.post<{ inserted: number; totalRelations: number }>(`/api/kp-engine/course/${courseId}/graph/extract-relations`),
+  saveClusterLabel: (courseId: string, clusterKey: string, label: string) =>
+    api.put<{ ok: true; customClusterLabels: Record<string, string> }>(
+      `/api/kp-engine/course/${courseId}/graph/cluster-label`,
+      { clusterKey, label }
+    ),
   getMatrix: <T = Record<string, unknown>>(courseId: string) => api.get<T>(`/api/kp-engine/course/${courseId}/matrix`),
   getScopeRules: <T = unknown>(courseId: string) => api.get<T[]>(`/api/kp-engine/course/${courseId}/scope-rules`),
   getBankHealth: <T = Record<string, unknown>>(courseId: string) =>

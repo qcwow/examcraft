@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
 import {
   Layers,
+  Orbit,
   ShieldCheck,
   HeartPulse,
   Link2,
@@ -20,6 +21,12 @@ import {
 } from 'lucide-react';
 import { masteryApi } from '../features/mastery/api';
 import { KpLinkManagerPanel } from '../features/mastery/components/KpLinkManagerPanel';
+
+const KnowledgeConstellationView = lazy(() =>
+  import('../features/mastery/components/KnowledgeConstellationView').then((m) => ({
+    default: m.KnowledgeConstellationView,
+  }))
+);
 import { mediaApi } from '../shared/api/media';
 import { AdminQuestionMediaManager } from '../shared/components/QuestionMedia';
 import { useAiPageContext } from '../features/ai-agent';
@@ -260,29 +267,59 @@ const GAP_FILL_STATUS_META: Record<string, { label: string; cls: string }> = {
   cancelled: { label: '已取消', cls: 'bg-slate-200 text-slate-600 border border-slate-300' },
 };
 
+export type KnowledgeMapSubTab = 'constellation' | 'matrix' | 'links' | 'scope' | 'health';
+
+function getSavedSubTab(userId?: string): KnowledgeMapSubTab {
+  try {
+    const raw = localStorage.getItem(`ec_kpmap_subtab_${userId || 'anon'}`);
+    if (raw === 'constellation' || raw === 'matrix' || raw === 'links' || raw === 'scope' || raw === 'health') {
+      return raw;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 'constellation';
+}
+
 interface KnowledgeMapViewProps {
+  userId?: string;
   course: Course;
   isAdmin?: boolean;
-  initialSubTab?: 'matrix' | 'links' | 'scope' | 'health';
-  onJumpToDrill: (params: { kpId?: string; chapterId?: string }) => void;
+  initialSubTab?: KnowledgeMapSubTab | null;
+  onJumpToDrill: (params: { kpId?: string; chapterId?: string; mode?: 'normal' | 'skim' }) => void;
   onJumpToChapter: (chapterId: string) => void;
   onJumpToMistakes: () => void;
+  onJumpToMemorize?: () => void;
+  onAddToTodayPlan?: (kp: { id: string; name: string }) => void;
   onRefreshCourse: () => void;
 }
 
 export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
+  userId,
   course,
   isAdmin = false,
   initialSubTab,
   onJumpToDrill,
   onJumpToChapter,
   onJumpToMistakes,
+  onJumpToMemorize,
+  onAddToTodayPlan,
   onRefreshCourse,
 }) => {
-  const [subTab, setSubTab] = useState<'matrix' | 'links' | 'scope' | 'health'>(initialSubTab || 'matrix');
+  const [subTab, setSubTab] = useState<KnowledgeMapSubTab>(() => initialSubTab || getSavedSubTab(userId));
   useEffect(() => {
     if (initialSubTab) setSubTab(initialSubTab);
   }, [initialSubTab]);
+
+  const handleSelectSubTab = (next: KnowledgeMapSubTab) => {
+    setSubTab(next);
+    try {
+      localStorage.setItem(`ec_kpmap_subtab_${userId || 'anon'}`, next);
+    } catch {
+      // ignore storage errors
+    }
+    void masteryApi.saveGraphPrefs(course.id, { preferredSubTab: next }).catch(() => {});
+  };
   const [choiceFilter, setChoiceFilter] = useState<'all' | 'auto_high' | 'manual_review' | 'option_merged' | 'answer_not_in_options' | 'option_missing'>('all');
   const [editingChoiceId, setEditingChoiceId] = useState<string | null>(null);
   const [editChoiceStem, setEditChoiceStem] = useState('');
@@ -311,13 +348,15 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
 
   const loadAll = async () => {
     const [mRes, rRes, hRes, jRes] = await Promise.all([
-      masteryApi.getMatrix<{ items: MatrixItem[]; matchReport: MatchReport }>(course.id),
-      masteryApi.getScopeRules<ScopeRule>(course.id),
-      masteryApi.getBankHealth<BankHealth>(course.id),
+      masteryApi.getMatrix<{ items: MatrixItem[]; matchReport: MatchReport }>(course.id).catch(() => null),
+      masteryApi.getScopeRules<ScopeRule>(course.id).catch(() => []),
+      masteryApi.getBankHealth<BankHealth>(course.id).catch(() => null),
       isAdmin ? masteryApi.getBatchJobs<BatchJob>(course.id).catch(() => []) : Promise.resolve([]),
     ]);
-    setMatrix(mRes.items);
-    setMatchReport(mRes.matchReport);
+    if (mRes) {
+      setMatrix(mRes.items);
+      setMatchReport(mRes.matchReport);
+    }
     setScopeRules(rRes);
     setHealth(hRes);
     setJobs(jRes);
@@ -626,16 +665,17 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1.5 rounded-xl bg-white border border-slate-200 p-1">
           {[
-            { id: 'matrix', label: `考点地图 (${matrix.length})`, icon: Layers },
+            { id: 'constellation' as const, label: '知识星图', icon: Orbit },
+            { id: 'matrix' as const, label: `考点列表 (${matrix.length})`, icon: Layers },
             {
-              id: 'links',
+              id: 'links' as const,
               label: `关联管理 (${matchReport?.associationRate !== null && matchReport?.associationRate !== undefined ? `${matchReport.associationRate}%` : '暂无数据'})`,
               icon: Link2,
             },
-            { id: 'scope', label: `考试范围 (${scopeRules.length})`, icon: ShieldCheck },
+            { id: 'scope' as const, label: `考试范围 (${scopeRules.length})`, icon: ShieldCheck },
             {
-              id: 'health',
-              label: `题库健康 (${health?.completenessScore !== null && health?.completenessScore !== undefined ? `${health.completenessScore}%` : '暂无数据'})`,
+              id: 'health' as const,
+              label: `题库体检 (${health?.completenessScore !== null && health?.completenessScore !== undefined ? `${health.completenessScore}%` : '暂无数据'})`,
               icon: HeartPulse,
             },
           ].map((t) => {
@@ -643,9 +683,12 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
             return (
               <button
                 key={t.id}
-                onClick={() => setSubTab(t.id as typeof subTab)}
+                data-testid={`kpmap-tab-${t.id}`}
+                onClick={() => handleSelectSubTab(t.id)}
                 className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-bold transition ${
-                  subTab === t.id ? 'bg-slate-900 text-white' : 'text-slate-600 hover:bg-slate-100'
+                  subTab === t.id
+                    ? 'bg-slate-900 text-white dark:bg-indigo-600'
+                    : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
                 }`}
               >
                 <Icon className="h-3.5 w-3.5" /> {t.label}
@@ -686,6 +729,31 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
         >
           {msg.text}
         </div>
+      )}
+
+      {/* TAB 0: 知识星图 (INTERACTIVE KNOWLEDGE CONSTELLATION) */}
+      {subTab === 'constellation' && (
+        <Suspense
+          fallback={
+            <div className="flex h-[520px] items-center justify-center rounded-2xl border border-slate-200 bg-white text-sm text-slate-500">
+              <Loader2 className="mr-2 h-5 w-5 animate-spin text-indigo-600" />
+              正在加载交互式知识星图引擎...
+            </div>
+          }
+        >
+          <KnowledgeConstellationView
+            courseId={course.id}
+            courseName={course.name}
+            isAdmin={isAdmin}
+            onJumpToChapter={onJumpToChapter}
+            onJumpToDrill={onJumpToDrill}
+            onJumpToMistakes={onJumpToMistakes}
+            onJumpToMemorize={onJumpToMemorize}
+            onAddToTodayPlan={
+              onAddToTodayPlan ? (node) => onAddToTodayPlan({ id: node.id, name: node.name }) : undefined
+            }
+          />
+        </Suspense>
       )}
 
       {/* TAB 1: 考点地图 (SYLLABUS COVERAGE MATRIX) */}
