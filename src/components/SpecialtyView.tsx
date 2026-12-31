@@ -30,6 +30,7 @@ import {
 } from '../types';
 import { AnswerPhoto, ReferenceDiagram } from './AnswerMedia';
 import { RichContent } from './RichContent';
+import { formatMermaidMarkdown } from '../shared/utils/mermaidUtils';
 import { QuestionAiDrawer, SelectionAskPopover, type SelectionAskRequest } from './QuestionAiDrawer';
 import { MaterialSubScoresView } from './MaterialAnalysisSection';
 import { MissingImageNotice, QuestionMedia } from '../shared/components/QuestionMedia';
@@ -574,7 +575,7 @@ export const SpecialtyView: React.FC<SpecialtyViewProps> = ({ course, isAdmin = 
                       {selectedMod.referenceDiagram && (
                         <div className="space-y-1">
                           <div className="text-xs font-extrabold text-slate-700">标准参考图示例</div>
-                          <RichContent content={`\`\`\`mermaid\n${selectedMod.referenceDiagram}\n\`\`\``} />
+                          <RichContent content={formatMermaidMarkdown(selectedMod.referenceDiagram)} />
                         </div>
                       )}
 
@@ -802,10 +803,13 @@ export const SpecialtyView: React.FC<SpecialtyViewProps> = ({ course, isAdmin = 
                                 placeholder="2) 可选：输入 Mermaid 或 PlantUML 建模文本（AI 可直接按代码批改，且 Mermaid 支持即时预览）..."
                                 className="w-full rounded-xl border border-slate-300 bg-white p-3 text-xs font-mono"
                               />
-                              {userDiagramCode.trim() && /^(flowchart|graph|classDiagram|sequenceDiagram|stateDiagram)/i.test(userDiagramCode.trim()) && (
+                              {userDiagramCode.trim() && /^(?:`{3,}mermaid\s*\n)?(flowchart|graph|classDiagram|sequenceDiagram|stateDiagram|erDiagram)/i.test(userDiagramCode.trim()) && (
                                 <div className="rounded-xl bg-white p-3 border border-slate-200">
                                   <div className="text-[11px] font-bold text-slate-500 mb-1">你的 Mermaid 建模预览</div>
-                                  <RichContent content={`\`\`\`mermaid\n${userDiagramCode}\n\`\`\``} />
+                                  <RichContent
+                                    content={formatMermaidMarkdown(userDiagramCode)}
+                                    debounceMermaidMs={350}
+                                  />
                                 </div>
                               )}
                             </div>

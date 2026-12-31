@@ -2452,7 +2452,7 @@ export const DrillView: React.FC<DrillViewProps> = ({
                         {notePreviewMode ? (
                           <div className="min-h-[180px] max-h-[380px] overflow-y-auto rounded-xl border border-slate-200 bg-white p-3">
                             {qb.draftMarkdown.trim() ? (
-                              <RichContent content={qb.draftMarkdown} />
+                              <RichContent content={qb.draftMarkdown} streaming debounceMermaidMs={300} />
                             ) : (
                               <div className="py-10 text-center text-slate-400">暂无笔记，切换「返回编辑」开始记录，或请全局 AI 老师一键写入笔记。</div>
                             )}

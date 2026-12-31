@@ -5,7 +5,14 @@ import { assertChoiceQuestionValidForVerification } from '../../services/choiceO
 import { buildCourseContext } from '../../services/courseContext.ts';
 import { assertCourseAccess, canManageCourse } from '../../services/coursePermissions.ts';
 import { autoLinkQuestion } from '../../services/kpMatcher.ts';
-import { chatCompletion, chatJSON, makeAiCacheKey, QUESTION_TYPE_LABELS, STEM_SYSTEM_PROMPT } from '../../services/llm.ts';
+import {
+  chatCompletion,
+  chatJSON,
+  makeAiCacheKey,
+  normalizeMermaidReferenceCode,
+  QUESTION_TYPE_LABELS,
+  STEM_SYSTEM_PROMPT,
+} from '../../services/llm.ts';
 import { assertQuestionManageable, assertQuestionVisible, HttpError } from '../../services/permissions.ts';
 import {
   listQuestionFeedbacksForAdmin,
@@ -303,7 +310,7 @@ ${ctx.textbookExcerpt}
       sourceBasis: q.sourceBasis || 'AI依据课程资料命题',
       commonMistake: q.commonMistake || '',
       subQuestions: Array.isArray(q.subQuestions) ? q.subQuestions : [],
-      referenceDiagramCode: q.referenceDiagramCode || '',
+      referenceDiagramCode: normalizeMermaidReferenceCode(q.referenceDiagramCode),
       codeVerificationStatus: codeVerStatus,
       specialtyTag: specialtyTag || '',
       conciseAnswer: q.conciseAnswer || '',
@@ -336,7 +343,16 @@ export async function generateQuestionDiagram(user: AuthUser, questionId: string
       { role: 'system', content: STEM_SYSTEM_PROMPT },
       {
         role: 'user',
-        content: `按题意和参考答案画一张参考图，只返回 Mermaid 代码。节点 ID 用英文，中文标签用双引号。用例图中的参与者和用例使用无向实线关联，包含从基础用例指向被包含用例，扩展从扩展用例指向基础用例。不得输出样式、链接、初始化指令或 HTML。\n题目：${q.stem}\n答案：${q.answer}\n解析：${q.explanation}`,
+        content: `按题意和参考答案画一张 Mermaid v11 参考图，只返回纯 Mermaid 代码（不要包含说明文字）。
+严格遵守：
+1. 仅使用 flowchart LR/TD、classDiagram、sequenceDiagram、stateDiagram-v2 或 erDiagram（严禁 usecaseDiagram）。
+2. 节点/参与者 ID 使用英文和数字，中文或含括号/冒号/运算符的标签一律用英文双引号包裹（如 A1["fs.seekg(0)"]），标签内禁止未转义英文双引号，换行用 <br/>。
+3. 用例图用 flowchart LR：参与者和用例使用无向实线关联，«include» 从基础用例指向被包含用例，«extend» 从扩展用例指向基础用例。
+4. stateDiagram-v2 转换标签禁止出现双冒号 ::（如 C++ ios::ate 请写 ios_ate 或 ios∶∶ate）；sequenceDiagram 消息文本禁止出现英文分号 ;。
+5. 不得输出样式初始化指令 %%{init:...}%%、click 链接或 HTML 脚本。
+题目：${q.stem}
+答案：${q.answer}
+解析：${q.explanation}`,
       },
     ],
     { temperature: 0.2, maxTokens: 3000, usageContext: { feature: 'question_diagram', courseId: q.courseId, questionId: q.id } }

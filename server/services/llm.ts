@@ -1218,10 +1218,28 @@ export const QUESTION_TYPE_LABELS: Record<string, string> = {
   proof: '证明题',
 };
 
+export const MERMAID_SYNTAX_GUIDELINE = `Mermaid v11 图表语法规范（严格遵守，确保可渲染）：
+- 仅使用受支持的图表类型：flowchart LR / flowchart TD、classDiagram、sequenceDiagram、stateDiagram-v2、erDiagram；严禁使用 usecaseDiagram、componentDiagram、deploymentDiagram 或 PlantUML(@startuml)。
+- 用例图统一用 flowchart LR 绘制：subgraph SYS["系统边界"] 表示系统边界，参与者置于边界外，圆角节点 UC1(["用例名"]) 表示用例，虚线箭头 UC2 -. "«include»" .-> UC3 / UC4 -. "«extend»" .-> UC2 标明关系。
+- 节点/参与者 ID 尽量使用英文和数字（如 A1、UC1、S1），包含中文、括号、冒号、斜杠或运算符的标签必须用英文双引号包裹（如 A1["fs.seekg(0, ios::beg)"]），标签内部禁用未转义英文双引号，换行用 <br/>。
+- stateDiagram-v2 转换标签（冒号后）禁止出现双冒号 ::（如 C++ ios::ate 请写为 ios_ate 或 ios∶∶ate）；sequenceDiagram 消息文本禁止出现英文分号 ;（请用中文分号 ；）。
+- 严禁输出 %%{init:...}%%、click 链接、<script> 或内联 HTML 事件。
+- 若填入 JSON 的 referenceDiagramCode 字段，直接输出纯 Mermaid 源码，不要重复套 \`\`\`mermaid 围栏；在 Markdown 正文中则使用闭合的 \`\`\`mermaid ... \`\`\` 代码块。`;
+
+export function normalizeMermaidReferenceCode(raw: unknown): string {
+  const s = typeof raw === 'string' ? raw.replace(/\r\n?/g, '\n').trim() : '';
+  if (!s) return '';
+  const fenced = s.match(/^`{3,}(?:mermaid)?[ \t]*\n([\s\S]*?)\n`{3,}[ \t]*$/i);
+  if (fenced && !/^`{3,}/m.test(fenced[1])) {
+    return fenced[1].trim();
+  }
+  return s;
+}
+
 export const STEM_SYSTEM_PROMPT = `你是一位顶尖高校理工科与计算机科学金牌教授兼期末复习总教练。
 你的输出必须严格遵守以下规范：
 1. 数学公式规范：所有行内公式用 $...$ 包裹，所有独立成行公式用 $$...$$ 包裹（例如 $O(n \\log n)$、$$\\int_a^b f(x)dx$$）。
 2. 代码规范：涉及代码或伪代码时使用带语言标注的代码块（如 \`\`\`cpp、\`\`\`python、\`\`\`c）。
 3. 深度与严谨：理工科推导不跳关键步骤，直击考试高频考点、边界条件和典型扣分坑。
 4. 语言风格：中文表达清晰、结构化、重点突出、便于考前高效冲刺。
-5. 遇到画图题或用户要求画图，在答案或解析中给出可渲染的 mermaid 围栏代码块。类图用 classDiagram，时序图用 sequenceDiagram，状态图用 stateDiagram-v2，用例图用 flowchart LR，以 subgraph 表示系统边界、参与者置于边界外、圆角节点表示用例、虚线箭头标明 include 或 extend。不要使用 usecaseDiagram。JSON 输出需正确转义换行。`;
+5. ${MERMAID_SYNTAX_GUIDELINE} JSON 输出需正确转义换行。`;

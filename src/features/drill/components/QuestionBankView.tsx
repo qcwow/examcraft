@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { drillApi } from '../api';
 import { RichContent } from '../../../components/RichContent';
+import { truncateMarkdownSafely } from '../../../shared/utils/mermaidUtils';
 import { AdminQuestionMediaManager, MissingImageNotice, QuestionMedia } from '../../../shared/components/QuestionMedia';
 import {
   QUESTION_TYPE_META,
@@ -446,7 +447,7 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({
 
                 {/* Stem preview */}
                 <div className="text-sm text-slate-800 leading-relaxed">
-                  <RichContent content={expanded ? q.stem : q.stem.slice(0, 260) + (q.stem.length > 260 ? '…' : '')} />
+                  <RichContent content={expanded ? q.stem : truncateMarkdownSafely(q.stem, 260)} />
                   <QuestionMedia media={q.media} role={['stem', 'option', 'sub_question']} compact />
                   {q.needsImage &&
                     !(q.media || []).some((m) => m.role === 'stem' || m.role === 'option' || m.role === 'sub_question') && (

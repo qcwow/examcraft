@@ -1667,7 +1667,7 @@ export const GlobalAiTeacher: React.FC<{
                     </details>
                   )}
 
-                  {streamingText && <RichContent content={streamingText} />}
+                  {streamingText && <RichContent content={streamingText} streaming />}
                 </div>
               )}
 

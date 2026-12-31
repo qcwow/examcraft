@@ -639,7 +639,7 @@ export const TextbookView: React.FC<TextbookViewProps> = ({ course, isAdmin = fa
                         AI 正在后台撰写本章精讲（已写 {detail.guide_job_chars || activeGuideText.length} 字，可随意切换其他章节同时生成）...
                       </div>
                     )}
-                    <RichContent content={activeGuideText} />
+                    <RichContent content={activeGuideText} streaming={isCurrentGenerating} />
                   </div>
                 ) : isCurrentGenerating ? (
                   <div className="py-16 text-center space-y-2">
@@ -732,7 +732,7 @@ export const TextbookView: React.FC<TextbookViewProps> = ({ course, isAdmin = fa
 
                     {streamingReply && (
                       <div className="mr-3 rounded-xl bg-slate-50 border border-indigo-200 px-3.5 py-2.5">
-                        <RichContent content={streamingReply} className="text-xs" />
+                        <RichContent content={streamingReply} className="text-xs" streaming={chatStreaming} />
                       </div>
                     )}
                     {chatStatusNote && (

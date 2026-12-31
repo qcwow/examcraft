@@ -10,6 +10,7 @@ import {
   AiJsonParseError,
   chatCompletion,
   extractJsonFromLLM,
+  normalizeMermaidReferenceCode,
   QUESTION_TYPE_LABELS,
   STEM_SYSTEM_PROMPT,
   type ChatMessage,
@@ -554,7 +555,7 @@ function validateAndNormalizeBatchResponse(
             : [],
       sourceBasis: typeof q.sourceBasis === 'string' && q.sourceBasis.trim() ? q.sourceBasis.trim() : '依据课程考纲AI补题',
       commonMistake: typeof q.commonMistake === 'string' ? q.commonMistake.trim() : '',
-      referenceDiagramCode: typeof q.referenceDiagramCode === 'string' ? q.referenceDiagramCode.trim() : '',
+      referenceDiagramCode: normalizeMermaidReferenceCode(q.referenceDiagramCode),
       subQuestions,
       stemHash,
     });

@@ -1,7 +1,8 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Camera, ImagePlus, Network, Trash2 } from 'lucide-react';
 import { api } from '../lib/api';
 import { RichContent } from './RichContent';
+import { formatMermaidMarkdown } from '../shared/utils/mermaidUtils';
 
 async function compressPhoto(file: File) {
   const image = new Image();
@@ -86,6 +87,12 @@ export function ReferenceDiagram({ question }: { question: { id: string; referen
   const [code, setCode] = useState(question.referenceDiagramCode || '');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    setCode(question.referenceDiagramCode || '');
+    setError('');
+  }, [question.id, question.referenceDiagramCode]);
+
   if (['single_choice', 'multiple_choice', 'true_false'].includes(question.type)) return null;
   async function draw() {
     setBusy(true);
@@ -99,11 +106,12 @@ export function ReferenceDiagram({ question }: { question: { id: string; referen
       setBusy(false);
     }
   }
+  const formattedDiagram = code ? formatMermaidMarkdown(code) : '';
   return <div className="py-2">
     <button type="button" disabled={busy} onClick={draw} className="inline-flex items-center gap-2 text-sm font-medium text-indigo-700 disabled:opacity-50">
       <Network size={16} />{busy ? '正在绘图…' : code ? '重新生成参考图' : 'AI 生成参考图'}
     </button>
     {error && <p role="alert" className="text-xs text-red-600">{error}</p>}
-    {code && <RichContent content={`\`\`\`mermaid\n${code}\n\`\`\``} />}
+    {formattedDiagram && <RichContent content={formattedDiagram} />}
   </div>;
 }

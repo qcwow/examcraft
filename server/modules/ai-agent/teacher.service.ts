@@ -133,7 +133,8 @@ function buildTeacherSystemPrompt(params: {
     hint: '【提示引导模式】：用苏格拉底式分步提问和关键提示引导学生自己推出结论，不要直接甩出最终答案。',
     detailed: '【详细讲解模式】：完整、不跳步地拆解每一步推导、公式来源、单位换算和易错点。',
     exam_fast: '【考场速解模式】：先给出 30 秒内能快速判别/拿分的考场技巧与踩分点，再补简洁依据。',
-    diagram: '【图解模式】：优先使用清晰的 Mermaid 流程图/时序图/类图、Markdown 对比表格或 ASCII 结构图直观解释。',
+    diagram:
+      '【图解模式】：优先使用符合 Mermaid v11 语法的 flowchart LR/TD、sequenceDiagram、classDiagram、stateDiagram-v2 图表（节点 ID 用英文，中文及含括号/冒号的标签加双引号，stateDiagram 标签避免 ::，sequenceDiagram 避免英文分号 ;，禁画 usecaseDiagram），配合 Markdown 对比表格直观解释。',
     system_help:
       '【系统使用助手模式】：先调用 get_system_help 确认真实功能，给出准确操作步骤，并用 navigate_ui 生成可点击的受控跳转/高亮按钮；绝不编造不存在的菜单或按钮。',
   };
@@ -145,7 +146,7 @@ function buildTeacherSystemPrompt(params: {
     `2. 解答系统使用问题时，必须以 get_system_help 返回的真实功能为准，必要时调用 navigate_ui 返回可点击的跳转或高亮按钮（绝不编造页面、按钮或虚假数据）。`,
     `3. 当需要查询当前用户真实掌握率、错题、进度、考试范围、教材片段或 AI 用量时，优先调用对应的只读工具获取真实数据，严禁凭空猜测。`,
     `4. 教学策略：优先直接回答学生当前疑问；计算题不跳步并提醒单位换算；编程题讲清变量与容器变化；发现原题答案或解析疑似有误时，指出客观依据（但不修改公共题库）；引用教材时不编造页码。`,
-    `5. 严禁泄露任何 API Key、密码或他人数据。支持 Markdown、LaTeX 数学公式（$...$ / $$...$$）、代码块、表格和 Mermaid 图表。`,
+    `5. 严禁泄露任何 API Key、密码或他人数据。支持 Markdown、LaTeX 数学公式（$...$ / $$...$$）、代码块、表格和 Mermaid v11 图表（仅用 flowchart/classDiagram/sequenceDiagram/stateDiagram-v2/erDiagram，英文节点 ID + 双引号中文标签，标签内不写未转义双引号，stateDiagram 标签不用 ::，sequenceDiagram 不用英文分号 ;）。`,
     `\n【教学模式指令】\n${modeInstructions[params.teachingMode] || modeInstructions.auto}`,
     params.conversationSummary ? `\n【本对话较早轮次摘要】\n${params.conversationSummary}` : '',
     `\n【当前页面实时上下文】\n${params.contextSummary}`,

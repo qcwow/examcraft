@@ -22,7 +22,13 @@ import {
   recomputeExamSummaryScore,
 } from '../../services/grading.ts';
 import { autoLinkQuestion } from '../../services/kpMatcher.ts';
-import { chatCompletion, chatJSON, QUESTION_TYPE_LABELS, STEM_SYSTEM_PROMPT } from '../../services/llm.ts';
+import {
+  chatCompletion,
+  chatJSON,
+  normalizeMermaidReferenceCode,
+  QUESTION_TYPE_LABELS,
+  STEM_SYSTEM_PROMPT,
+} from '../../services/llm.ts';
 import { deleteUserExamAndSync, recordQuestionAttempt } from '../../services/mastery.ts';
 import { assertExamOwned, HttpError } from '../../services/permissions.ts';
 import { buildScopePromptInstruction, isQuestionAllowedInExamSlot } from '../../services/scopeEngine.ts';
@@ -588,7 +594,7 @@ export async function createMockExamForUser(user: AuthUser, input: CreateMockExa
           sourceBasis: q.sourceBasis || '依据考纲与课本AI补题',
           commonMistake: q.commonMistake || '',
           subQuestions: Array.isArray(q.subQuestions) ? q.subQuestions : [],
-          referenceDiagramCode: q.referenceDiagramCode || '',
+          referenceDiagramCode: normalizeMermaidReferenceCode(q.referenceDiagramCode),
           codeVerificationStatus: codeVerStatus,
           stemHash: gate.stemHash,
           normalizedFingerprint: gate.fingerprint,

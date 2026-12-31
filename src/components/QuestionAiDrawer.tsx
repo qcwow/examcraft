@@ -865,7 +865,7 @@ export const QuestionAiDrawer: React.FC<QuestionAiDrawerProps> = ({
           <div className="flex flex-col items-start">
             <div className="max-w-[92%] rounded-2xl border border-indigo-200 bg-white px-3.5 py-2.5 text-sm text-slate-800 shadow-xs">
               {streamDraft ? (
-                <RichContent content={streamDraft} />
+                <RichContent content={streamDraft} streaming />
               ) : (
                 <div className="flex items-center gap-2 text-xs text-indigo-600">
                   <span className="inline-block h-2 w-2 animate-ping rounded-full bg-indigo-500" />

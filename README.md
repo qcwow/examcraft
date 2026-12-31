@@ -9,7 +9,7 @@
   <a href="./LICENSE"><img src="https://img.shields.io/github/license/qcwow/examcraft?style=flat&color=007ec6" alt="MIT License" /></a>
   <a href="https://github.com/qcwow/examcraft/stargazers"><img src="https://img.shields.io/github/stars/qcwow/examcraft?style=flat&color=4c1" alt="GitHub Stars" /></a>
   <a href="https://github.com/qcwow/examcraft/commits/main"><img src="https://img.shields.io/github/last-commit/qcwow/examcraft?style=flat&color=007ec6" alt="Last Commit" /></a>
-  <a href="./server/tests"><img src="https://img.shields.io/badge/tests-121%20passed-4c1?style=flat" alt="121 Automated Tests" /></a>
+  <a href="./server/tests"><img src="https://img.shields.io/badge/tests-128%20passed-4c1?style=flat" alt="128 Automated Tests" /></a>
   <a href="./Dockerfile"><img src="https://img.shields.io/badge/docker-ready-2496ED?style=flat&logo=docker&logoColor=white" alt="Docker Ready" /></a>
 </p>
 
