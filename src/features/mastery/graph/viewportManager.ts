@@ -4,6 +4,86 @@ export interface GraphViewport {
   scale: number;
 }
 
+export interface CanvasBackingMetrics {
+  /** Logical CSS width (unclamped on 1080P/2K/4K fullscreen) */
+  width: number;
+  /** Logical CSS height (unclamped on 1080P/2K/4K fullscreen) */
+  height: number;
+  /** Raw window.devicePixelRatio reported by browser */
+  rawDpr: number;
+  /** Effective DPR after applying GPU edge and total-pixel budgets */
+  effectiveDpr: number;
+  /** Backing bitmap width in device pixels (canvas.width) */
+  pixelWidth: number;
+  /** Backing bitmap height in device pixels (canvas.height) */
+  pixelHeight: number;
+  /** Exact horizontal pixel-to-CSS scale (pixelWidth / width) */
+  scaleX: number;
+  /** Exact vertical pixel-to-CSS scale (pixelHeight / height) */
+  scaleY: number;
+}
+
+export const CANVAS_MAX_DPR = 2.5;
+export const CANVAS_MAX_EDGE_PX = 4096;
+export const CANVAS_MAX_TOTAL_PIXELS = 12_000_000; // ~48MB RGBA GPU budget max
+
+/**
+ * Compute exact HiDPI Canvas backing dimensions without EVER capping CSS logical height
+ * (fixes 2K/4K fullscreen vertical stretch & hit-test drift caused by hardcoded 1100px caps).
+ * Controls GPU memory strictly via effective DPR & pixel-area/edge budgets.
+ */
+export function computeCanvasBackingMetrics(
+  cssWidth: number,
+  cssHeight: number,
+  rawDpr = 1,
+  limits?: { maxDpr?: number; maxEdgePx?: number; maxTotalPixels?: number }
+): CanvasBackingMetrics {
+  const width = Math.max(240, Math.round(Number.isFinite(cssWidth) ? cssWidth : 240));
+  const height = Math.max(240, Math.round(Number.isFinite(cssHeight) ? cssHeight : 240));
+  const safeRawDpr = Math.max(1, Math.min(4, Number.isFinite(rawDpr) && rawDpr > 0 ? rawDpr : 1));
+
+  const maxDpr = limits?.maxDpr ?? CANVAS_MAX_DPR;
+  const maxEdgePx = limits?.maxEdgePx ?? CANVAS_MAX_EDGE_PX;
+  const maxTotalPixels = limits?.maxTotalPixels ?? CANVAS_MAX_TOTAL_PIXELS;
+
+  const maxDprByArea = Math.sqrt(maxTotalPixels / Math.max(1, width * height));
+  const maxDprByEdge = Math.min(maxEdgePx / width, maxEdgePx / height);
+  const effectiveDpr = Math.max(0.75, Math.min(safeRawDpr, maxDpr, maxDprByArea, maxDprByEdge));
+
+  const pixelWidth = Math.max(1, Math.round(width * effectiveDpr));
+  const pixelHeight = Math.max(1, Math.round(height * effectiveDpr));
+
+  return {
+    width,
+    height,
+    rawDpr: safeRawDpr,
+    effectiveDpr,
+    pixelWidth,
+    pixelHeight,
+    scaleX: pixelWidth / width,
+    scaleY: pixelHeight / height,
+  };
+}
+
+/**
+ * Map a browser client coordinate (mouse/pointer/touch) accurately into logical canvas space,
+ * compensating for actual rendered CSS rect proportions, browser zoom, and fractional DPR.
+ */
+export function clientToLogicalCanvasPoint(
+  rect: { left: number; top: number; width: number; height: number },
+  clientX: number,
+  clientY: number,
+  logicalWidth: number,
+  logicalHeight: number
+): { x: number; y: number } {
+  const safeRectW = Math.max(1, rect.width);
+  const safeRectH = Math.max(1, rect.height);
+  return {
+    x: ((clientX - rect.left) / safeRectW) * logicalWidth,
+    y: ((clientY - rect.top) / safeRectH) * logicalHeight,
+  };
+}
+
 export interface WorldBounds {
   minX: number;
   maxX: number;

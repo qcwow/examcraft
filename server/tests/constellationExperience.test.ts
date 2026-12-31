@@ -15,9 +15,20 @@ import {
   computeExpandedClusterLayout,
 } from '../../src/features/mastery/graph/overviewLayout.ts';
 import {
+  CANVAS_MAX_EDGE_PX,
+  CANVAS_MAX_TOTAL_PIXELS,
+  clientToLogicalCanvasPoint,
+  computeCanvasBackingMetrics,
   computeCenteredViewport,
   isViewportCompatibleWithBounds,
 } from '../../src/features/mastery/graph/viewportManager.ts';
+import {
+  createGestureState,
+  gesturePointerCancel,
+  gesturePointerDown,
+  gesturePointerMove,
+  gesturePointerUp,
+} from '../../src/features/mastery/graph/gestureMachine.ts';
 
 function makeNode(id: string, name: string, chapterTitle = '待归类知识点', extra?: Partial<KpGraphNode>): KpGraphNode {
   return {
@@ -283,5 +294,154 @@ describe('Knowledge Constellation Progressive UX, Theme & Layout Regression', ()
       ])
     );
     assert.notEqual(dupComms[0].label, dupComms[1].label);
+  });
+
+  it('6. Large-screen 1080P / 2K / 4K / Retina canvas metrics remove 1100px cap while respecting GPU pixel budget & exact coordinate mapping', () => {
+    const cases = [
+      { label: '1080P 1x', w: 1920, h: 1000, dpr: 1 },
+      { label: '2K 1x fullscreen', w: 2560, h: 1360, dpr: 1 },
+      { label: '2K 2x Retina fullscreen', w: 2560, h: 1360, dpr: 2 },
+      { label: '4K 1.5x browser zoom fullscreen', w: 3840, h: 2060, dpr: 1.5 },
+      { label: '4K 2x Retina fullscreen', w: 3840, h: 2060, dpr: 2 },
+      { label: 'Mobile 3x Retina', w: 390, h: 680, dpr: 3 },
+    ];
+
+    for (const c of cases) {
+      const m = computeCanvasBackingMetrics(c.w, c.h, c.dpr);
+      assert.equal(m.width, c.w, `${c.label}: logical CSS width must match exact container width`);
+      assert.equal(m.height, c.h, `${c.label}: logical CSS height must NOT be clamped at 1100px`);
+      assert.ok(m.pixelWidth <= CANVAS_MAX_EDGE_PX, `${c.label}: pixelWidth within GPU edge budget`);
+      assert.ok(m.pixelHeight <= CANVAS_MAX_EDGE_PX, `${c.label}: pixelHeight within GPU edge budget`);
+      assert.ok(
+        m.pixelWidth * m.pixelHeight <= CANVAS_MAX_TOTAL_PIXELS * 1.01,
+        `${c.label}: total pixels within GPU memory budget`
+      );
+      assert.ok(Math.abs(m.scaleX - m.pixelWidth / m.width) < 1e-6);
+      assert.ok(Math.abs(m.scaleY - m.pixelHeight / m.height) < 1e-6);
+    }
+
+    // Exact client -> logical coordinate conversion under 4K fullscreen & CSS scaling
+    const pt4k = clientToLogicalCanvasPoint(
+      { left: 12, top: 76, width: 3816, height: 2060 },
+      1920,
+      1800,
+      3816,
+      2060
+    );
+    assert.equal(pt4k.x, 1908);
+    assert.equal(pt4k.y, 1724);
+
+    // Fractional browser zoom CSS rect vs rounded logical dimensions still maps accurately
+    const ptZoomed = clientToLogicalCanvasPoint(
+      { left: 10, top: 20, width: 1000.5, height: 500.25 },
+      510.25,
+      270.125,
+      1001,
+      500
+    );
+    assert.ok(Math.abs(ptZoomed.x - 500.5) < 0.5);
+    assert.ok(Math.abs(ptZoomed.y - 250) < 0.5);
+  });
+
+  it('7. Unified Pointer Events gesture machine prevents pinch/pan conflicts, accidental clicks, and stuck states on cancel', () => {
+    const vp0 = { x: 400, y: 300, scale: 1.0 };
+
+    // A) Single tap emits click
+    const stTap = createGestureState();
+    gesturePointerDown(stTap, 1, { x: 200, y: 150 }, vp0);
+    const tapMove = gesturePointerMove(stTap, 1, { x: 202, y: 151 }, vp0);
+    assert.equal(tapMove.kind, 'none');
+    const tapUp = gesturePointerUp(stTap, 1, { x: 202, y: 151 });
+    assert.equal(tapUp.shouldEmitClick, true);
+    assert.equal(stTap.mode, 'idle');
+
+    // B) Single-finger pan moves viewport & does NOT emit click
+    const stPan = createGestureState();
+    gesturePointerDown(stPan, 1, { x: 200, y: 150 }, vp0);
+    const panMove = gesturePointerMove(stPan, 1, { x: 260, y: 180 }, vp0);
+    assert.equal(panMove.kind, 'viewport');
+    if (panMove.kind === 'viewport') {
+      assert.equal(panMove.viewport.x, 460);
+      assert.equal(panMove.viewport.y, 330);
+    }
+    const panUp = gesturePointerUp(stPan, 1, { x: 260, y: 180 });
+    assert.equal(panUp.shouldEmitClick, false);
+    assert.equal(panUp.shouldPersistViewport, true);
+    assert.equal(stPan.mode, 'idle');
+
+    // C) Two-finger pinch suspends single drag, scales smoothly, enters cooldown when 1 finger lifts, and NEVER emits accidental cluster click!
+    const stPinch = createGestureState();
+    gesturePointerDown(stPinch, 10, { x: 150, y: 200 }, vp0, { nodeId: 'kp1', x: 0, y: 0 });
+    assert.equal(stPinch.mode, 'single_node');
+    const secondDown = gesturePointerDown(stPinch, 11, { x: 250, y: 200 }, vp0);
+    assert.equal(secondDown.enteredPinch, true);
+    assert.equal(stPinch.mode, 'pinch');
+    assert.equal(stPinch.nodeId, null, '2nd finger must suspend node drag immediately');
+
+    // Spread fingers from 100px apart to 160px apart -> scale 1.0 -> 1.6
+    const pinchMove = gesturePointerMove(stPinch, 11, { x: 310, y: 200 }, vp0);
+    assert.equal(pinchMove.kind, 'viewport');
+    if (pinchMove.kind === 'viewport') {
+      assert.ok(Math.abs(pinchMove.viewport.scale - 1.6) < 0.01);
+    }
+
+    // Lift finger 11 while finger 10 still down -> pinch_cooldown, zero click, zero jump on move
+    const up1 = gesturePointerUp(stPinch, 11, { x: 310, y: 200 });
+    assert.equal(up1.shouldEmitClick, false);
+    assert.equal(stPinch.mode, 'pinch_cooldown');
+    const strayMove = gesturePointerMove(stPinch, 10, { x: 155, y: 205 }, vp0);
+    assert.equal(strayMove.kind, 'none', 'remaining finger during pinch_cooldown must not pan or jump');
+
+    // Lift final finger 10 -> resets cleanly to idle, persists viewport, NO accidental click!
+    const up2 = gesturePointerUp(stPinch, 10, { x: 155, y: 205 });
+    assert.equal(up2.shouldEmitClick, false);
+    assert.equal(up2.shouldPersistViewport, true);
+    assert.equal(stPinch.mode, 'idle');
+
+    // Subsequent single tap after pinch works normally
+    gesturePointerDown(stPinch, 12, { x: 180, y: 180 }, vp0);
+    const tapAfterPinch = gesturePointerUp(stPinch, 12, { x: 180, y: 180 });
+    assert.equal(tapAfterPinch.shouldEmitClick, true);
+
+    // D) pointercancel / lostpointercapture clears stuck state without accidental click
+    const stCancel = createGestureState();
+    gesturePointerDown(stCancel, 20, { x: 100, y: 100 }, vp0);
+    gesturePointerMove(stCancel, 20, { x: 140, y: 120 }, vp0);
+    const cancelRes = gesturePointerCancel(stCancel, 20);
+    assert.equal(cancelRes.shouldPersistViewport, true);
+    assert.equal(stCancel.mode, 'idle');
+    assert.equal(stCancel.activePointers.size, 0);
+  });
+
+  it('8. Code structure & hygiene: no 1100px cap, no Touch/Pointer mixing, and KnowledgeConstellationView cleanly decomposed', () => {
+    const root = process.cwd();
+    const viewSrc = fs.readFileSync(
+      path.join(root, 'src/features/mastery/components/KnowledgeConstellationView.tsx'),
+      'utf8'
+    );
+    const stageSrc = fs.readFileSync(
+      path.join(root, 'src/features/mastery/components/ConstellationCanvasStage.tsx'),
+      'utf8'
+    );
+    const sizeHookSrc = fs.readFileSync(
+      path.join(root, 'src/features/mastery/hooks/useCanvasViewportSize.ts'),
+      'utf8'
+    );
+    const gestureHookSrc = fs.readFileSync(
+      path.join(root, 'src/features/mastery/hooks/useGraphGestures.ts'),
+      'utf8'
+    );
+    const dataHookSrc = fs.readFileSync(
+      path.join(root, 'src/features/mastery/hooks/useConstellationData.ts'),
+      'utf8'
+    );
+
+    assert.ok(!viewSrc.includes('Math.min(1100'), 'must not clamp logical canvas height at 1100px');
+    assert.ok(!sizeHookSrc.includes('1100'), 'size hook must not impose 1100px cap');
+    assert.ok(!stageSrc.includes('onTouchStart') && !viewSrc.includes('onTouchStart'), 'must use unified Pointer Events without TouchEvent conflict');
+    assert.ok(gestureHookSrc.includes('onPointerCancel') && gestureHookSrc.includes('onLostPointerCapture'), 'must handle pointercancel and lostpointercapture');
+    assert.ok(dataHookSrc.includes("'unmeasured'"), 'aspectBucket must distinguish unmeasured canvasMetrics so initial mount computes layout immediately');
+    assert.ok(stageSrc.includes('lg:flex-1') && stageSrc.includes('dvh'), 'non-fullscreen stage must not use flex-1 in mobile flex-col and must cap height by dvh for mobile landscape');
+    assert.ok(viewSrc.split('\n').length < 750, `KnowledgeConstellationView should stay modular (<750 lines, got ${viewSrc.split('\n').length})`);
   });
 });

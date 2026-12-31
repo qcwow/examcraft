@@ -234,11 +234,25 @@ function drawGoldStar(ctx: CanvasRenderingContext2D, cx: number, cy: number, out
   ctx.stroke();
 }
 
+export type CanvasScaleTransform = number | { scaleX: number; scaleY: number };
+
+function resolveScaleXY(dpr: CanvasScaleTransform): { sx: number; sy: number } {
+  if (typeof dpr === 'number') {
+    const v = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+    return { sx: v, sy: v };
+  }
+  return {
+    sx: Number.isFinite(dpr.scaleX) && dpr.scaleX > 0 ? dpr.scaleX : 1,
+    sy: Number.isFinite(dpr.scaleY) && dpr.scaleY > 0 ? dpr.scaleY : 1,
+  };
+}
+
 export function renderAcademicGraphCanvas(
   ctx: CanvasRenderingContext2D,
   state: AcademicRenderState,
-  dpr = window.devicePixelRatio || 1
+  dpr: CanvasScaleTransform = window.devicePixelRatio || 1
 ): void {
+  const { sx: dprX, sy: dprY } = resolveScaleXY(dpr);
   const {
     layout,
     edges,
@@ -262,7 +276,7 @@ export function renderAcademicGraphCanvas(
 
   const tc = getThemeColors(theme);
   ctx.save();
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.setTransform(dprX, 0, 0, dprY, 0, 0);
 
   // 1. Clean academic canvas background + subtle spatial dot grid
   ctx.fillStyle = tc.bg;
@@ -657,7 +671,7 @@ export function renderAcademicGraphCanvas(
 
   // 7. CRISP SCREEN-SPACE COLLISION-FREE NODE LABELS (always >= 12px on screen, zero blurry scaling!)
   ctx.save();
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.setTransform(dprX, 0, 0, dprY, 0, 0);
 
   const placedScreenBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
   const labelCandidates = layout.nodes
@@ -1016,13 +1030,14 @@ function wrapScreenText(ctx: CanvasRenderingContext2D, text: string, maxWidth: n
 export function renderProgressiveOverviewCanvas(
   ctx: CanvasRenderingContext2D,
   state: ProgressiveOverviewRenderState,
-  dpr = window.devicePixelRatio || 1
+  dpr: CanvasScaleTransform = window.devicePixelRatio || 1
 ): void {
   const { overview, viewport, width, height, theme, hoveredClusterId } = state;
   const tc = getThemeColors(theme);
+  const { sx: dprX, sy: dprY } = resolveScaleXY(dpr);
 
   ctx.save();
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.setTransform(dprX, 0, 0, dprY, 0, 0);
   drawCanvasBackground(ctx, width, height, viewport, tc);
 
   // Connected set for hovered cluster highlight
@@ -1139,7 +1154,7 @@ export function renderProgressiveOverviewCanvas(
 
   // 2. Crisp SCREEN-SPACE Cluster Titles & Progress (NEVER shrinks below 14px title / 12px meta!)
   ctx.save();
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.setTransform(dprX, 0, 0, dprY, 0, 0);
 
   for (const c of overview.clusters) {
     const pal = getClusterColor(c.community.colorIndex);
@@ -1227,14 +1242,15 @@ export function renderProgressiveOverviewCanvas(
 export function renderProgressiveClusterCanvas(
   ctx: CanvasRenderingContext2D,
   state: ProgressiveClusterRenderState,
-  dpr = window.devicePixelRatio || 1
+  dpr: CanvasScaleTransform = window.devicePixelRatio || 1
 ): void {
   const { detail, viewport, width, height, theme, selectedNodeId, hoveredNodeId, pulseProgress } = state;
   const tc = getThemeColors(theme);
   const pal = getClusterColor(detail.community.colorIndex);
+  const { sx: dprX, sy: dprY } = resolveScaleXY(dpr);
 
   ctx.save();
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.setTransform(dprX, 0, 0, dprY, 0, 0);
   drawCanvasBackground(ctx, width, height, viewport, tc);
 
   const activeId = hoveredNodeId || selectedNodeId;
@@ -1420,7 +1436,7 @@ export function renderProgressiveClusterCanvas(
 
   // 2. Crisp SCREEN-SPACE KP Labels (12–14px guaranteed + AABB collision avoidance)
   ctx.save();
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.setTransform(dprX, 0, 0, dprY, 0, 0);
 
   const placedBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
   const sortedForLabels = [...detail.nodes].sort((a, b) => {
