@@ -64,10 +64,11 @@ export const questionImportApi = {
   submitForReview: (jobId: string) =>
     api.post<{ job: QuestionImportJob }>(`/api/question-import/jobs/${jobId}/submit`),
   confirmHighConfidence: (jobId: string, minConfidence = 0.85) =>
-    api.post<{ confirmedCount: number; skippedCount: number }>(
-      `/api/question-import/jobs/${jobId}/confirm-high-confidence`,
-      { minConfidence }
-    ),
+    api.post<{
+      confirmedCount: number;
+      skippedCount: number;
+      skippedReasons?: Array<{ itemId: string; rawNumber: string; reason: string }>;
+    }>(`/api/question-import/jobs/${jobId}/confirm-high-confidence`, { minConfidence }),
   batchUpdateItems: (
     jobId: string,
     payload: { itemIds: string[]; chapterId?: string | null; difficulty?: 'easy' | 'medium' | 'hard'; addKpId?: string }
@@ -85,8 +86,8 @@ export const questionImportApi = {
     jobId: string,
     payload: { action: 'needs_revision' | 'rejected'; reviewNote: string; itemIds?: string[] }
   ) => api.post<{ job: QuestionImportJob }>(`/api/question-import/jobs/${jobId}/review-decision`, payload),
-  updateItem: (itemId: string, patch: Record<string, unknown>) =>
-    api.put<{ item: QuestionImportDraftItem }>(`/api/question-import/items/${itemId}`, patch),
+  updateItem: (itemId: string, patch: Record<string, unknown>, options?: RequestInit) =>
+    api.put<{ item: QuestionImportDraftItem }>(`/api/question-import/items/${itemId}`, patch, options),
   deleteItem: (itemId: string) => api.delete<{ ok: true }>(`/api/question-import/items/${itemId}`),
   splitItem: (itemId: string, marker?: string) =>
     api.post<{ items: QuestionImportDraftItem[] }>(`/api/question-import/items/${itemId}/split`, { marker }),

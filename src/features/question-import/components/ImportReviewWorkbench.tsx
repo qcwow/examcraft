@@ -282,6 +282,8 @@ export const ImportReviewWorkbench: React.FC<ImportReviewWorkbenchProps> = ({
     syncItemNow,
     flushAllDirtyItems,
     acceptServerItemOverwrite,
+    mergeConflictItem,
+    confirmExtractionFlags,
   } = useImportDraftStore({
     userId: currentUserId,
     courseId: detail?.job.courseId || '',
@@ -514,13 +516,40 @@ export const ImportReviewWorkbench: React.FC<ImportReviewWorkbenchProps> = ({
 
   const currentIndex = currentItem ? filteredItems.findIndex((i) => i.id === currentItem.id) : -1;
 
+  // Unified draft consistency guard for ALL workbench mutations (batch confirm, publish, submit, AI complete, dual verify, split, merge, batch update)
+  const ensureDraftsSyncedOrAbort = useCallback(
+    async (opts: { targetItemIds?: string[]; actionLabel: string }): Promise<boolean> => {
+      try {
+        const ok = await flushAllDirtyItems({
+          targetItemIds: opts.targetItemIds,
+          throwOnError: true,
+        });
+        if (!ok) {
+          setBanner({
+            type: 'err',
+            text: `已中止「${opts.actionLabel}」：存在尚未同步成功或存在版本冲突的草稿，请先处理后再重试。`,
+          });
+          return false;
+        }
+        return true;
+      } catch (err) {
+        setBanner({
+          type: 'err',
+          text: `已中止「${opts.actionLabel}」：${(err as Error).message || '存在未同步草稿，请检查网络或处理版本冲突'}`,
+        });
+        return false;
+      }
+    },
+    [flushAllDirtyItems]
+  );
+
   const handleSaveDraft = async () => {
     if (!draft || actionLockRef.current) return;
     actionLockRef.current = true;
     setBusy('save');
     setBanner(null);
     try {
-      const saved = await syncItemNow(draft.id, { force: true });
+      const saved = await syncItemNow(draft.id, { force: true, saveMode: 'manual' });
       if (saved) {
         setBanner({ type: 'ok', text: `已保存第 ${saved.rawNumber || '#'} 题全部字段，查重与质检状态已刷新。` });
       }
@@ -539,14 +568,24 @@ export const ImportReviewWorkbench: React.FC<ImportReviewWorkbenchProps> = ({
     setBusy('confirm-hc');
     setBanner(null);
     try {
-      await flushAllDirtyItems({ throwOnError: false });
+      // Strictly verify ALL dirty / conflicted / failed drafts sync cleanly BEFORE batch confirming!
+      const synced = await ensureDraftsSyncedOrAbort({ actionLabel: '批量确认高置信度题' });
+      if (!synced) return;
+
       const res = await questionImportApi.confirmHighConfidence(detail.job.id);
+      const skipHint =
+        res.skippedReasons && res.skippedReasons.length > 0
+          ? `（已跳过 ${res.skippedCount} 道异常/待核对题，例如：${res.skippedReasons
+              .slice(0, 2)
+              .map((s) => `第${s.rawNumber}题：${s.reason}`)
+              .join('；')}）`
+          : '';
       setBanner({
         type: 'ok',
         text:
           res.confirmedCount > 0
-            ? `已一键确认 ${res.confirmedCount} 道高置信度无异常题目为「就绪」，剩余问题题可优先逐题复核。`
-            : '当前没有新增可批量确认的高置信度待审题（所有问题题仍需人工核对）。',
+            ? `已一键确认 ${res.confirmedCount} 道高置信度无异常题目为「就绪」${skipHint}`
+            : `当前没有新增可批量确认的高置信度待审题${skipHint}`,
       });
       await loadDetail(true);
     } catch (err) {
@@ -558,11 +597,13 @@ export const ImportReviewWorkbench: React.FC<ImportReviewWorkbenchProps> = ({
   };
 
   const handleAiComplete = async () => {
-    if (!draft) return;
+    if (!draft || actionLockRef.current) return;
+    actionLockRef.current = true;
     setBusy('ai-complete');
     setBanner(null);
     try {
-      if (isDirty) await syncItemNow(draft.id, { force: true });
+      const synced = await ensureDraftsSyncedOrAbort({ targetItemIds: [draft.id], actionLabel: 'AI 补全答案与解析' });
+      if (!synced) return;
       const res = await questionImportApi.aiCompleteItem(draft.id);
       acceptServerItemOverwrite(res.item.id, res.item);
       setBanner({ type: 'ok', text: 'AI 补全参考答案与分步解析完成（原卷答案已保护未覆盖）。' });
@@ -571,15 +612,18 @@ export const ImportReviewWorkbench: React.FC<ImportReviewWorkbenchProps> = ({
       setBanner({ type: 'err', text: `AI 补全失败：${(err as Error).message}` });
     } finally {
       setBusy(null);
+      actionLockRef.current = false;
     }
   };
 
   const handleDualVerify = async () => {
-    if (!draft) return;
+    if (!draft || actionLockRef.current) return;
+    actionLockRef.current = true;
     setBusy('dual-verify');
     setBanner(null);
     try {
-      if (isDirty) await syncItemNow(draft.id, { force: true });
+      const synced = await ensureDraftsSyncedOrAbort({ targetItemIds: [draft.id], actionLabel: '双模型交叉复核' });
+      if (!synced) return;
       const res = await questionImportApi.dualVerifyItem(draft.id);
       acceptServerItemOverwrite(res.item.id, res.item);
       setBanner({
@@ -591,14 +635,18 @@ export const ImportReviewWorkbench: React.FC<ImportReviewWorkbenchProps> = ({
       setBanner({ type: 'err', text: `双模型复核失败：${(err as Error).message}` });
     } finally {
       setBusy(null);
+      actionLockRef.current = false;
     }
   };
 
   const handleSplit = async () => {
-    if (!draft) return;
+    if (!draft || actionLockRef.current) return;
+    actionLockRef.current = true;
     setBusy('split');
+    setBanner(null);
     try {
-      if (isDirty) await syncItemNow(draft.id, { force: true });
+      const synced = await ensureDraftsSyncedOrAbort({ targetItemIds: [draft.id], actionLabel: '拆分题目' });
+      if (!synced) return;
       await questionImportApi.splitItem(draft.id);
       setBanner({ type: 'ok', text: '已将当前题拆分为 2 道独立待审题目。' });
       await loadDetail(true);
@@ -606,16 +654,23 @@ export const ImportReviewWorkbench: React.FC<ImportReviewWorkbenchProps> = ({
       setBanner({ type: 'err', text: (err as Error).message });
     } finally {
       setBusy(null);
+      actionLockRef.current = false;
     }
   };
 
   const handleMergeNext = async () => {
-    if (!draft || currentIndex < 0 || currentIndex >= filteredItems.length - 1) return;
+    if (!draft || currentIndex < 0 || currentIndex >= filteredItems.length - 1 || actionLockRef.current) return;
     const nextItem = filteredItems[currentIndex + 1];
     if (!confirm(`确定将第 ${draft.rawNumber} 题与下一题（第 ${nextItem.rawNumber} 题）合并为同一道跨页题？`)) return;
+    actionLockRef.current = true;
     setBusy('merge');
+    setBanner(null);
     try {
-      await flushAllDirtyItems({ targetItemIds: [draft.id, nextItem.id], throwOnError: true });
+      const synced = await ensureDraftsSyncedOrAbort({
+        targetItemIds: [draft.id, nextItem.id],
+        actionLabel: '合并跨页题目',
+      });
+      if (!synced) return;
       await questionImportApi.mergeItems(draft.id, nextItem.id);
       setBanner({ type: 'ok', text: '已合并两道跨页题目。' });
       await loadDetail(true);
@@ -623,6 +678,7 @@ export const ImportReviewWorkbench: React.FC<ImportReviewWorkbenchProps> = ({
       setBanner({ type: 'err', text: (err as Error).message });
     } finally {
       setBusy(null);
+      actionLockRef.current = false;
     }
   };
 
@@ -669,8 +725,13 @@ export const ImportReviewWorkbench: React.FC<ImportReviewWorkbenchProps> = ({
     if (!batchChapterId && !batchKpId) return;
     actionLockRef.current = true;
     setBusy('batch');
+    setBanner(null);
     try {
-      await flushAllDirtyItems({ targetItemIds: filteredItems.map((i) => i.id), throwOnError: true });
+      const synced = await ensureDraftsSyncedOrAbort({
+        targetItemIds: filteredItems.map((i) => i.id),
+        actionLabel: '批量设置章节/考点',
+      });
+      if (!synced) return;
       const res = await questionImportApi.batchUpdateItems(detail.job.id, {
         itemIds: filteredItems.map((i) => i.id),
         chapterId: batchChapterId || undefined,
@@ -692,7 +753,8 @@ export const ImportReviewWorkbench: React.FC<ImportReviewWorkbenchProps> = ({
     setBusy('submit');
     setBanner(null);
     try {
-      await flushAllDirtyItems({ throwOnError: true });
+      const synced = await ensureDraftsSyncedOrAbort({ actionLabel: '提交管理员审核' });
+      if (!synced) return;
       await questionImportApi.submitForReview(detail.job.id);
       setBanner({ type: 'ok', text: '已提交至管理员审核队列！审核通过后将自动进入课程公共题库（你的原始上传文件与个人身份不会公开）。' });
       await loadDetail(true);
@@ -711,15 +773,11 @@ export const ImportReviewWorkbench: React.FC<ImportReviewWorkbenchProps> = ({
     setBanner(null);
     try {
       const targetDraftId = currentItem?.id;
-      try {
-        await flushAllDirtyItems({
-          targetItemIds: onlyCurrent && targetDraftId ? [targetDraftId] : undefined,
-          throwOnError: true,
-        });
-      } catch (saveErr) {
-        setBanner({ type: 'err', text: `发布前保存草稿失败，已中止发布：${(saveErr as Error).message}` });
-        return;
-      }
+      const synced = await ensureDraftsSyncedOrAbort({
+        targetItemIds: onlyCurrent && targetDraftId ? [targetDraftId] : undefined,
+        actionLabel: onlyCurrent ? '审核发布本题' : '批量审核并发布合格题',
+      });
+      if (!synced) return;
 
       const res = await questionImportApi.publishJob(detail.job.id, {
         itemIds: onlyCurrent && targetDraftId ? [targetDraftId] : undefined,
@@ -1407,13 +1465,45 @@ export const ImportReviewWorkbench: React.FC<ImportReviewWorkbenchProps> = ({
                       </button>
                       <button
                         type="button"
-                        onClick={() => void syncItemNow(draft.id, { force: true }).catch(() => {})}
+                        data-testid="conflict-merge-btn"
+                        onClick={async () => {
+                          try {
+                            const res = await mergeConflictItem(draft.id);
+                            if (res) {
+                              setBanner({
+                                type: res.conflictFields.length === 0 ? 'ok' : 'err',
+                                text:
+                                  res.conflictFields.length === 0
+                                    ? `已智能合并双方非冲突修改并同步成功（${res.mergedFieldLabels.join('；') || '已对齐最新版本'}）。`
+                                    : `已合并非冲突字段，但「${res.conflictFields.join('、')}」在两个窗口均被修改，已保留你的修改，请核对后点击「保存草稿」。`,
+                              });
+                            }
+                          } catch (err) {
+                            setBanner({ type: 'err', text: `合并保存失败：${(err as Error).message}` });
+                          }
+                        }}
+                        className="rounded-md bg-indigo-600 px-2.5 py-0.5 text-[11px] font-bold text-white hover:bg-indigo-700"
+                      >
+                        智能合并非冲突字段
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="conflict-overwrite-btn"
+                        onClick={() =>
+                          void syncItemNow(draft.id, { force: true, resolveConflict: true, saveMode: 'manual' })
+                            .then(() => {
+                              setBanner({ type: 'ok', text: '已明确使用你的本地修改覆盖服务端版本。' });
+                              void loadDetail(true);
+                            })
+                            .catch((err) => setBanner({ type: 'err', text: `覆盖失败：${(err as Error).message}` }))
+                        }
                         className="rounded-md bg-orange-600 px-2.5 py-0.5 text-[11px] font-bold text-white hover:bg-orange-700"
                       >
                         保留我的本地修改并覆盖服务端
                       </button>
                       <button
                         type="button"
+                        data-testid="conflict-adopt-server-btn"
                         onClick={() => acceptServerItemOverwrite(draft.id, currentDraftEntry.conflictServerItem!)}
                         className="rounded-md border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-bold text-slate-700 hover:bg-slate-50"
                       >
@@ -1446,28 +1536,76 @@ export const ImportReviewWorkbench: React.FC<ImportReviewWorkbenchProps> = ({
               {(draft.extractionMeta?.candidateAnswerEvidence ||
                 (draft.extractionMeta?.removedAnnotations && draft.extractionMeta.removedAnnotations.length > 0) ||
                 draft.extractionMeta?.typeUncertain ||
+                draft.extractionMeta?.suspectedRecognitionError ||
                 draft.extractionMeta?.figureHasUnremovableAnnotations) && (
                 <div
                   data-testid="extraction-cleaning-banner"
                   className="rounded-xl border border-sky-200 bg-sky-50/70 p-2.5 space-y-1.5 text-sky-950"
                 >
-                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                    <span className="font-bold text-sky-800">视觉理解清洗提示：</span>
-                    {draft.extractionMeta?.typeUncertain && (
-                      <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900 border border-amber-300">
-                        题型待人工确认（请核对题型下拉框）
-                      </span>
-                    )}
-                    {draft.extractionMeta?.figureHasUnremovableAnnotations && (
-                      <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-bold text-rose-800 border border-rose-200">
-                        配图含难以自动抹除的板书/批注，请从左侧核对原图
-                      </span>
-                    )}
-                    {draft.extractionMeta?.removedAnnotations && draft.extractionMeta.removedAnnotations.length > 0 && (
-                      <span className="text-[10px] text-sky-700">
-                        已自动过滤教学批注：{draft.extractionMeta.removedAnnotations.slice(0, 4).join('、')}
-                      </span>
-                    )}
+                  <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-bold text-sky-800">视觉理解与识别异常提示：</span>
+                      {draft.extractionMeta?.typeUncertain && (
+                        <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900 border border-amber-300">
+                          题型待人工确认
+                        </span>
+                      )}
+                      {draft.extractionMeta?.suspectedRecognitionError && (
+                        <span className="rounded bg-orange-100 px-1.5 py-0.5 text-[10px] font-bold text-orange-900 border border-orange-300">
+                          疑似识别异常（需人工复核）
+                        </span>
+                      )}
+                      {draft.extractionMeta?.figureHasUnremovableAnnotations && (
+                        <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-bold text-rose-800 border border-rose-200">
+                          配图含难以自动抹除的板书/批注，请从左侧核对原图
+                        </span>
+                      )}
+                      {draft.extractionMeta?.removedAnnotations && draft.extractionMeta.removedAnnotations.length > 0 && (
+                        <span className="text-[10px] text-sky-700">
+                          已自动过滤教学批注：{draft.extractionMeta.removedAnnotations.slice(0, 4).join('、')}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1">
+                      {draft.extractionMeta?.typeUncertain && (
+                        <button
+                          type="button"
+                          data-testid="confirm-type-btn"
+                          disabled={busy !== null}
+                          onClick={async () => {
+                            try {
+                              await confirmExtractionFlags(draft.id, { confirmType: true });
+                              setBanner({ type: 'ok', text: `已人工确认第 ${draft.rawNumber || '#'} 题题型无误（保留原始 AI 判断依据）。` });
+                              await loadDetail(true);
+                            } catch (err) {
+                              setBanner({ type: 'err', text: `确认题型失败：${(err as Error).message}` });
+                            }
+                          }}
+                          className="rounded-md border border-amber-400 bg-white px-2 py-0.5 text-[10px] font-bold text-amber-900 hover:bg-amber-100"
+                        >
+                          确认题型无误
+                        </button>
+                      )}
+                      {(draft.extractionMeta?.suspectedRecognitionError || draft.extractionMeta?.candidateAnswerEvidence) && (
+                        <button
+                          type="button"
+                          data-testid="confirm-recognition-btn"
+                          disabled={busy !== null}
+                          onClick={async () => {
+                            try {
+                              await confirmExtractionFlags(draft.id, { confirmRecognition: true });
+                              setBanner({ type: 'ok', text: `已人工复核确认第 ${draft.rawNumber || '#'} 题识别内容无误（保留原始置信度与 AI 依据）。` });
+                              await loadDetail(true);
+                            } catch (err) {
+                              setBanner({ type: 'err', text: `确认识别内容失败：${(err as Error).message}` });
+                            }
+                          }}
+                          className="rounded-md bg-sky-600 px-2 py-0.5 text-[10px] font-bold text-white hover:bg-sky-700"
+                        >
+                          人工确认识别无误
+                        </button>
+                      )}
+                    </div>
                   </div>
                   {draft.extractionMeta?.candidateAnswerEvidence && (
                     <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-white/80 border border-sky-200 px-2.5 py-1.5 text-[11px]">

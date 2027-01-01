@@ -35,6 +35,7 @@ const {
   loadLocalImportDraft,
   clearLocalImportDraft,
   clearAllLocalImportDraftsForUser,
+  mergeImportDraftThreeWay,
 } = await import('../../src/features/question-import/utils/draftSerializer.ts');
 const { reconcileServerItemWithDraft } = await import(
   '../../src/features/question-import/hooks/useImportDraftStore.ts'
@@ -2250,6 +2251,339 @@ describe('Multimodal Vision Import, Lecture Cleaning, Type Cross-Validation & Pe
       } else {
         Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prevStorage });
       }
+    }
+  });
+
+  test('20. [P1 Auto-Save Anomaly Guard & Batch Confirm Quality Re-Check] Preserves typeUncertain/suspectedRecognitionError across full-payload autosave & requires explicit confirmation', async () => {
+    const createRes = await apiReq('POST', '/api/question-import/jobs', {
+      token: adminToken,
+      body: {
+        courseId: courseSchoolAId,
+        entryMode: 'manual',
+        manualQuestion: {
+          type: 'single_choice',
+          stem: '以下哪项协议负责将 IP 地址解析为 MAC 地址？',
+          options: ['A. DNS', 'B. ARP', 'C. ICMP', 'D. BGP'],
+          answer: 'B',
+          explanation: '初始解析',
+          paperScore: 2,
+        },
+      },
+    });
+    assert.equal(createRes.status, 201);
+    const jobId = String((createRes.json.job as Record<string, unknown>).id);
+    const det0 = await apiReq('GET', `/api/question-import/jobs/${jobId}`, { token: adminToken });
+    const item0 = (det0.json.items as Array<Record<string, unknown>>)[0];
+    const itemId = String(item0.id);
+
+    // Seed original AI recognition anomaly flags + audit evidence directly on this staging item
+    const originalMeta = {
+      engine: 'gemini_vision',
+      providerId: 'gemini',
+      model: 'gemini-2.5-flash',
+      confidence: 0.61,
+      typeConfidence: 0.58,
+      typeUncertain: true,
+      suspectedRecognitionError: true,
+      stage2Reviewed: true,
+      stage2Reason: '截图边缘模糊，题型与选项置信度偏低',
+      candidateAnswerEvidence: '选项 B 旁有红色手写对勾',
+      removedAnnotations: ['红色对勾', 'PPT页脚'],
+    };
+    db.prepare('UPDATE question_import_items SET extraction_meta_json = ? WHERE id = ?').run(
+      JSON.stringify(originalMeta),
+      itemId
+    );
+    const detFlagged = await apiReq('GET', `/api/question-import/jobs/${jobId}`, { token: adminToken });
+    const flagged = (detFlagged.json.items as Array<Record<string, unknown>>)[0];
+
+    // 1) Simulate frontend autosave sending FULL payload where ONLY explanation & paperScore & chapterId changed
+    const autoSaveRes = await apiReq('PUT', `/api/question-import/items/${itemId}`, {
+      token: adminToken,
+      body: {
+        type: flagged.type,
+        stem: flagged.stem,
+        options: flagged.options,
+        answer: flagged.answer,
+        explanation: '补充更详细的解析：ARP 广播请求，单播响应。',
+        paperScore: 4,
+        chapterId: chapterNetId,
+        expectedUpdatedAt: flagged.updatedAt,
+        saveMode: 'autosave',
+        // Even if a buggy client sent status/confirm flags in autosave mode, backend MUST ignore them!
+        status: 'approved',
+        confirmType: true,
+        confirmRecognition: true,
+      },
+    });
+    assert.equal(autoSaveRes.status, 200);
+    const afterAuto = autoSaveRes.json.item as Record<string, unknown>;
+    const afterAutoMeta = afterAuto.extractionMeta as Record<string, unknown>;
+    assert.equal(afterAutoMeta.typeUncertain, true, 'Autosave editing explanation/score/chapter MUST NOT clear typeUncertain');
+    assert.equal(afterAutoMeta.suspectedRecognitionError, true, 'Autosave MUST NOT clear suspectedRecognitionError');
+    assert.equal(afterAutoMeta.confidence, 0.61, 'Original AI confidence MUST be preserved');
+    assert.equal(afterAutoMeta.stage2Reviewed, true, 'Original Stage-2 audit flag MUST be preserved');
+    assert.equal(afterAutoMeta.stage2Reason, originalMeta.stage2Reason);
+    assert.notEqual(afterAuto.status, 'approved', 'Autosave MUST NEVER auto-approve an item');
+
+    // 2) Batch confirm high-confidence MUST skip this unresolved anomaly item!
+    const hcBefore = await apiReq('POST', `/api/question-import/jobs/${jobId}/confirm-high-confidence`, {
+      token: adminToken,
+      body: { minConfidence: 0.5 },
+    });
+    assert.equal(hcBefore.status, 200);
+    assert.equal(hcBefore.json.confirmedCount, 0, 'Unconfirmed anomaly item MUST be skipped by high-confidence batch confirm');
+    assert.equal(hcBefore.json.skippedCount, 1);
+
+    // 3) Explicit manual confirmation resolves anomaly flags while preserving original AI audit evidence!
+    const confirmRes = await apiReq('PUT', `/api/question-import/items/${itemId}`, {
+      token: adminToken,
+      body: {
+        expectedUpdatedAt: afterAuto.updatedAt,
+        saveMode: 'manual',
+        confirmType: true,
+        confirmRecognition: true,
+      },
+    });
+    assert.equal(confirmRes.status, 200);
+    const confirmedItem = confirmRes.json.item as Record<string, unknown>;
+    const confirmedMeta = confirmedItem.extractionMeta as Record<string, unknown>;
+    assert.equal(confirmedMeta.typeUncertain, false);
+    assert.equal(confirmedMeta.suspectedRecognitionError, false);
+    assert.equal(confirmedMeta.humanConfirmedType, true);
+    assert.equal(confirmedMeta.humanConfirmedRecognition, true);
+    assert.equal(confirmedMeta.confidence, 0.61, 'Original AI confidence remains preserved after human confirmation');
+    assert.equal(confirmedMeta.stage2Reason, originalMeta.stage2Reason);
+
+    // 4) High-confidence batch confirm re-runs FULL quality check: break choice options via DB and confirm it STILL rejects!
+    db.prepare('UPDATE question_import_items SET options_json = ? WHERE id = ?').run(
+      JSON.stringify(['A. DNS', 'B. ARPC. ICMP', 'D. BGP']),
+      itemId
+    );
+    const hcBroken = await apiReq('POST', `/api/question-import/jobs/${jobId}/confirm-high-confidence`, {
+      token: adminToken,
+      body: { minConfidence: 0.5 },
+    });
+    assert.equal(hcBroken.status, 200);
+    assert.equal(hcBroken.json.confirmedCount, 0, 'Batch confirm MUST re-run quality validation and reject merged options');
+    assert.ok(Array.isArray(hcBroken.json.skippedReasons) && (hcBroken.json.skippedReasons as unknown[]).length === 1);
+  });
+
+  test('21. [P1 Multi-Window Optimistic Locking (409) & 3-Way Merge] Prevents silent overwrite across concurrent windows and merges non-conflicting fields cleanly', async () => {
+    const createRes = await apiReq('POST', '/api/question-import/jobs', {
+      token: adminToken,
+      body: {
+        courseId: courseSchoolAId,
+        entryMode: 'manual',
+        manualQuestion: {
+          type: 'short_answer',
+          stem: '初始题干：简述 TCP 流量控制与拥塞控制的区别。',
+          answer: '流量控制端到端，拥塞控制全局性。',
+          explanation: '初始解析',
+          paperScore: 5,
+        },
+      },
+    });
+    assert.equal(createRes.status, 201);
+    const jobId = String((createRes.json.job as Record<string, unknown>).id);
+    const det0 = await apiReq('GET', `/api/question-import/jobs/${jobId}`, { token: adminToken });
+    const baseItem = (det0.json.items as Array<Record<string, unknown>>)[0] as unknown as Parameters<
+      typeof mergeImportDraftThreeWay
+    >[0]['base'];
+
+    // Window A edits stem based on v0 -> succeeds (v1)
+    const winARes = await apiReq('PUT', `/api/question-import/items/${baseItem.id}`, {
+      token: adminToken,
+      body: {
+        stem: '窗口A修改后的题干：简述 TCP 流量控制与拥塞控制的本质区别。',
+        explanation: baseItem.explanation,
+        expectedUpdatedAt: baseItem.updatedAt,
+        saveMode: 'autosave',
+      },
+    });
+    assert.equal(winARes.status, 200);
+    const serverV1 = winARes.json.item as unknown as Parameters<typeof mergeImportDraftThreeWay>[0]['server'];
+    assert.notEqual(serverV1.updatedAt, baseItem.updatedAt, 'updatedAt must strictly advance on every update');
+
+    // Window B autosaves explanation edit using stale baseUpdatedAt (v0) -> MUST return HTTP 409 + latestItem!
+    const winBRes = await apiReq('PUT', `/api/question-import/items/${baseItem.id}`, {
+      token: adminToken,
+      body: {
+        stem: baseItem.stem,
+        explanation: '窗口B补充的详细解析：流量控制靠接收窗口 rwnd，拥塞控制靠拥塞窗口 cwnd。',
+        expectedUpdatedAt: baseItem.updatedAt,
+        saveMode: 'autosave',
+      },
+    });
+    assert.equal(winBRes.status, 409, 'Stale expectedUpdatedAt MUST return HTTP 409 VERSION_CONFLICT');
+    assert.equal(winBRes.json.code, 'VERSION_CONFLICT');
+    const latestFrom409 = winBRes.json.latestItem as unknown as Parameters<typeof mergeImportDraftThreeWay>[0]['server'];
+    assert.equal(latestFrom409.updatedAt, serverV1.updatedAt);
+    assert.match(latestFrom409.stem, /窗口A修改后的题干/);
+
+    // Verify DB was NOT overwritten by Window B's stale autosave
+    const checkDb = await apiReq('GET', `/api/question-import/jobs/${jobId}`, { token: adminToken });
+    const dbItem = (checkDb.json.items as Array<Record<string, unknown>>)[0];
+    assert.match(String(dbItem.stem), /窗口A修改后的题干/);
+    assert.equal(dbItem.explanation, '初始解析');
+
+    // 3-way merge combines Window A's stem + Window B's explanation with 0 conflicts!
+    const merged = mergeImportDraftThreeWay({
+      base: baseItem,
+      local: {
+        ...baseItem,
+        explanation: '窗口B补充的详细解析：流量控制靠接收窗口 rwnd，拥塞控制靠拥塞窗口 cwnd。',
+      },
+      localOptionsText: '',
+      localRubricText: '',
+      server: latestFrom409,
+    });
+    assert.equal(merged.conflictFields.length, 0);
+    assert.match(merged.mergedDraft.stem, /窗口A修改后的题干/);
+    assert.match(merged.mergedDraft.explanation, /窗口B补充的详细解析/);
+
+    // Saving merged payload against v1 succeeds cleanly
+    const mergedSave = await apiReq('PUT', `/api/question-import/items/${baseItem.id}`, {
+      token: adminToken,
+      body: {
+        stem: merged.mergedDraft.stem,
+        explanation: merged.mergedDraft.explanation,
+        expectedUpdatedAt: latestFrom409.updatedAt,
+        saveMode: 'manual',
+      },
+    });
+    assert.equal(mergedSave.status, 200);
+    assert.match(String((mergedSave.json.item as Record<string, unknown>).stem), /窗口A修改后的题干/);
+    assert.match(String((mergedSave.json.item as Record<string, unknown>).explanation), /窗口B补充的详细解析/);
+
+    // When BOTH windows edit stem differently, 3-way merge flags '题干' conflict and explicit forceOverwrite succeeds
+    const clash = mergeImportDraftThreeWay({
+      base: baseItem,
+      local: { ...baseItem, stem: '窗口B改写的新题干' },
+      localOptionsText: '',
+      localRubricText: '',
+      server: latestFrom409,
+    });
+    assert.deepEqual(clash.conflictFields, ['题干']);
+
+    const forceRes = await apiReq('PUT', `/api/question-import/items/${baseItem.id}`, {
+      token: adminToken,
+      body: {
+        stem: '窗口B明确选择覆盖的新题干',
+        expectedUpdatedAt: baseItem.updatedAt,
+        forceOverwrite: true,
+        saveMode: 'manual',
+      },
+    });
+    assert.equal(forceRes.status, 200);
+    assert.equal((forceRes.json.item as Record<string, unknown>).stem, '窗口B明确选择覆盖的新题干');
+  });
+
+  test('22. [P1 Workbench Draft Consistency Guard & Gemini 3/2.5 Thinking Matrix] Enforces strict sync before all actions and validates Gemini 3 thinkingLevel', async () => {
+    const wbSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/features/question-import/components/ImportReviewWorkbench.tsx'),
+      'utf8'
+    );
+    // handleBatchConfirmHighConfidence MUST NOT silently ignore sync errors!
+    assert.ok(!wbSrc.includes('throwOnError: false'), 'Workbench must NEVER use throwOnError: false before batch confirm');
+    assert.match(wbSrc, /ensureDraftsSyncedOrAbort\(\{\s*actionLabel:\s*'批量确认高置信度题'\s*\}\)/);
+    assert.match(wbSrc, /ensureDraftsSyncedOrAbort\(\{\s*targetItemIds:\s*\[draft\.id\],\s*actionLabel:\s*'AI 补全答案与解析'\s*\}\)/);
+    assert.match(wbSrc, /ensureDraftsSyncedOrAbort\(\{\s*targetItemIds:\s*\[draft\.id\],\s*actionLabel:\s*'双模型交叉复核'\s*\}\)/);
+    assert.match(wbSrc, /ensureDraftsSyncedOrAbort\(\{\s*targetItemIds:\s*\[draft\.id\],\s*actionLabel:\s*'拆分题目'\s*\}\)/);
+    assert.match(wbSrc, /ensureDraftsSyncedOrAbort\(\{[\s\S]*?actionLabel:\s*'合并跨页题目'/);
+
+    // Verify Gemini 3 model sends thinkingLevel (instead of thinkingBudget) + raw inlineData for multi-column/diagram lecture screenshots!
+    updateAdminProviderConfig('gemini', {
+      enabled: true,
+      apiBaseUrl: `${mockAiUrl}/v1beta`,
+      apiKey: 'AIzaTestImportGeminiKey',
+      defaultModel: 'gemini-3-flash-preview',
+      availableModels: ['gemini-3-flash-preview', 'gemini-2.5-flash'],
+      studentAllowedModels: ['gemini-3-flash-preview', 'gemini-2.5-flash'],
+    });
+    const prevGeminiCount = capturedGeminiRequests.length;
+    const realPng = buildRealSolidPng(360, 260);
+    mockVisionResponseOverride = (_parsed, rawBody) => {
+      if (rawBody.includes('二次精校复核')) return null;
+      return {
+        questions: [
+          {
+            rawNumber: '1',
+            type: 'single_choice',
+            stem: '【左栏第1题】设 $A \\times B \\to C$ 且 $\\sqrt{a^2 + b^2} = 5$，下列关于该电路节点电压的说法正确的是？',
+            options: ['A. 节点电流代数和为零', 'B. 回路电压不为零', 'C. 阻抗恒为负数', 'D. 功率因数为 0'],
+            answer: '',
+            answerSource: 'missing',
+            candidateAnswerEvidence: '选项 A 旁有教师圈选与对勾，选项 C 上有红叉 ×',
+            removedAnnotations: ['红色对勾', '红叉×', '蓝笔圈选', '慕课网水印', '视频播放器进度条'],
+            difficulty: 'medium',
+            confidence: 0.93,
+            typeConfidence: 0.95,
+            sourceBbox: [20, 40, 460, 420],
+            needsDiagram: true,
+            figureBbox: [50, 210, 380, 220],
+          },
+          {
+            rawNumber: '2',
+            type: 'short_answer',
+            stem: '【右栏第2题】根据所示网络拓扑图与 UML 时序图，分析路由收敛过程并说明对象消息交互顺序。',
+            options: [],
+            answer: '通过 OSPF 链路状态通告泛洪更新 LSDB，Dijkstra 计算最短路径树。',
+            answerSource: 'original_paper',
+            removedAnnotations: ['PPT页眉：计算机网络第4章'],
+            difficulty: 'hard',
+            confidence: 0.91,
+            typeConfidence: 0.92,
+            sourceBbox: [510, 40, 460, 880],
+            needsDiagram: true,
+            figureBbox: [530, 320, 420, 480],
+          },
+        ],
+      };
+    };
+
+    try {
+      const res = await apiReq('POST', '/api/question-import/jobs', {
+        token: adminToken,
+        body: {
+          courseId: courseSchoolAId,
+          entryMode: 'image',
+          sourceType: 'lecture_slide',
+          paperName: 'Gemini3多栏网课截图全要素验收',
+          aiCompleteExplanation: false,
+          pastedImages: [{ name: 'multicolumn_circuit_uml.png', dataUrl: `data:image/png;base64,${realPng.toString('base64')}` }],
+        },
+      });
+      assert.equal(res.status, 201);
+      const detail = await waitForJobSettled(String((res.json.job as Record<string, unknown>).id), adminToken);
+      const gCalls = capturedGeminiRequests.slice(prevGeminiCount);
+      assert.ok(gCalls.length >= 1);
+      const gBody = gCalls[0].body as {
+        generationConfig?: { thinkingConfig?: { thinkingLevel?: string; thinkingBudget?: number } };
+      };
+      assert.ok(
+        typeof gBody.generationConfig?.thinkingConfig?.thinkingLevel === 'string',
+        `Gemini 3 vision model must send thinkingLevel, got ${JSON.stringify(gBody.generationConfig?.thinkingConfig)}`
+      );
+      const items = detail.items as Array<Record<string, unknown>>;
+      assert.equal(items.length, 2);
+      assert.equal(items[0].type, 'single_choice');
+      assert.equal(items[1].type, 'short_answer');
+      assert.match(String(items[0].stem), /\\times/);
+      assert.match(String(items[0].stem), /\\to/);
+      assert.match(String(items[0].stem), /\\sqrt\{a\^2 \+ b\^2\}/);
+      assert.equal(items[0].answer, '', 'Teacher circle/tick/cross must NOT be trusted as official answer');
+      assert.ok(((items[0].extractionMeta as { removedAnnotations?: string[] })?.removedAnnotations || []).length >= 4);
+    } finally {
+      mockVisionResponseOverride = null;
+      updateAdminProviderConfig('gemini', {
+        enabled: true,
+        apiBaseUrl: `${mockAiUrl}/v1beta`,
+        apiKey: 'AIzaTestImportGeminiKey',
+        defaultModel: 'gemini-2.5-flash',
+        availableModels: ['gemini-2.5-flash'],
+        studentAllowedModels: ['gemini-2.5-flash'],
+      });
     }
   });
 });

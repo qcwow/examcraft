@@ -218,6 +218,95 @@ export function clearLocalImportDraft(
   }
 }
 
+export interface ThreeWayMergeResult {
+  mergedDraft: QuestionImportDraftItem;
+  mergedOptionsText: string;
+  mergedRubricText: string;
+  mergedFieldLabels: string[];
+  conflictFields: string[];
+}
+
+const MERGEABLE_FIELDS: Array<{
+  key: keyof QuestionImportDraftItem;
+  label: string;
+}> = [
+  { key: 'rawNumber', label: '原题号' },
+  { key: 'sectionTitle', label: '所属大题' },
+  { key: 'type', label: '题型' },
+  { key: 'difficulty', label: '难度' },
+  { key: 'paperScore', label: '原始分值' },
+  { key: 'chapterId', label: '所属章节' },
+  { key: 'sharedMaterial', label: '公共材料' },
+  { key: 'stem', label: '题干' },
+  { key: 'options', label: '选项' },
+  { key: 'answer', label: '标准答案' },
+  { key: 'explanation', label: '答案解析' },
+  { key: 'scoringRubric', label: '评分标准' },
+  { key: 'subQuestions', label: '小问结构' },
+  { key: 'mediaItems', label: '题目配图' },
+  { key: 'answerMediaItems', label: '答案配图' },
+  { key: 'needsImage', label: '缺图标记' },
+  { key: 'recommendedKps', label: '知识点关联' },
+  { key: 'suggestedNewKps', label: '建议新知识点' },
+];
+
+/**
+ * Three-way field merge for multi-window version conflicts:
+ * - Fields changed only locally keep local value.
+ * - Fields changed only on server adopt server value.
+ * - Fields changed differently on BOTH sides keep local value AND are reported in conflictFields so the user can review.
+ */
+export function mergeImportDraftThreeWay(params: {
+  base: QuestionImportDraftItem;
+  local: QuestionImportDraftItem;
+  localOptionsText: string;
+  localRubricText: string;
+  server: QuestionImportDraftItem;
+}): ThreeWayMergeResult {
+  const { base, local, localOptionsText, localRubricText, server } = params;
+  const localNormalized: QuestionImportDraftItem = {
+    ...local,
+    options: CHOICE_TYPES.has(local.type) ? parseMultilineList(localOptionsText) : [],
+    scoringRubric: parseMultilineList(localRubricText),
+  };
+
+  const merged: QuestionImportDraftItem = {
+    ...server,
+  };
+  const mergedFieldLabels: string[] = [];
+  const conflictFields: string[] = [];
+
+  for (const { key, label } of MERGEABLE_FIELDS) {
+    const baseVal = JSON.stringify(base[key] ?? null);
+    const localVal = JSON.stringify(localNormalized[key] ?? null);
+    const serverVal = JSON.stringify(server[key] ?? null);
+
+    if (localVal === serverVal) {
+      continue;
+    }
+    if (localVal !== baseVal && serverVal === baseVal) {
+      // Only local modified this field -> keep local
+      (merged as unknown as Record<string, unknown>)[key] = localNormalized[key];
+      mergedFieldLabels.push(`保留本地「${label}」`);
+    } else if (localVal === baseVal && serverVal !== baseVal) {
+      // Only server modified this field -> adopt server (already in merged)
+      mergedFieldLabels.push(`合并服务端「${label}」`);
+    } else {
+      // Both sides modified the same field differently -> preserve local value & flag conflict for review
+      (merged as unknown as Record<string, unknown>)[key] = localNormalized[key];
+      conflictFields.push(label);
+    }
+  }
+
+  return {
+    mergedDraft: merged,
+    mergedOptionsText: (merged.options || []).join('\n'),
+    mergedRubricText: (merged.scoringRubric || []).join('\n'),
+    mergedFieldLabels,
+    conflictFields,
+  };
+}
+
 export function clearAllLocalImportDraftsForUser(userId: string): void {
   try {
     if (typeof localStorage === 'undefined') return;

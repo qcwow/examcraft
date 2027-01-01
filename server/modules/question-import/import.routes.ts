@@ -11,6 +11,7 @@ import type {
 import { safeJsonParse, UPLOADS_DIR, uid } from '../../db.ts';
 import { getReqUser, requireAdmin } from '../../shared/authContext.ts';
 import {
+  ImportItemVersionConflictError,
   batchConfirmHighConfidenceItemsForUser,
   batchUpdateImportItemsForUser,
   cancelImportJob,
@@ -361,6 +362,14 @@ router.put('/items/:itemId', (req, res, next) => {
     const user = getReqUser(req);
     res.json({ item: updateImportItemForUser(user, req.params.itemId, req.body || {}) });
   } catch (err) {
+    if (err instanceof ImportItemVersionConflictError) {
+      res.status(409).json({
+        error: err.message,
+        code: err.code,
+        latestItem: err.latestItem,
+      });
+      return;
+    }
     next(err);
   }
 });

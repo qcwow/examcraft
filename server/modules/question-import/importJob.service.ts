@@ -43,6 +43,7 @@ import {
   checkQuestionNumberContinuity,
   completeItemAnswerWithAi,
   convertDirectSeedsToExtracted,
+  crossValidateExtractedQuestion,
   crossVerifyItemWithAi,
   extractQuestionsChunkWithAi,
   refineAmbiguousItemsStage2,
@@ -1499,6 +1500,32 @@ export function getImportJobDetailForUser(user: AuthUser, jobId: string): Questi
   };
 }
 
+export class ImportItemVersionConflictError extends HttpError {
+  public readonly latestItem: QuestionImportDraftItem;
+  constructor(latestItem: QuestionImportDraftItem) {
+    super(
+      409,
+      `第 ${latestItem.rawNumber || '#'} 题在服务端已有较新修改（版本 ${latestItem.updatedAt}），已保护本地编辑，请对比合并或确认覆盖`,
+      'VERSION_CONFLICT'
+    );
+    this.name = 'ImportItemVersionConflictError';
+    this.latestItem = latestItem;
+  }
+}
+
+/**
+ * Guarantee a strictly monotonically advancing ISO timestamp so SQLite optimistic locking
+ * detects rapid sequential updates even within the same millisecond.
+ */
+function nextMonotonicIso(prevIso?: string): string {
+  const nowMs = Date.now();
+  const prevMs = prevIso ? Date.parse(prevIso) : NaN;
+  if (Number.isFinite(prevMs) && nowMs <= prevMs) {
+    return new Date(prevMs + 1).toISOString();
+  }
+  return new Date(nowMs).toISOString();
+}
+
 export function updateImportItemForUser(
   user: AuthUser,
   itemId: string,
@@ -1528,6 +1555,14 @@ export function updateImportItemForUser(
     decisionConfirmed: boolean;
     status: ImportItemStatus;
     reviewNote: string;
+    /** Optimistic locking base version from client */
+    expectedUpdatedAt: string;
+    /** Explicit user override when resolving a 409 conflict */
+    forceOverwrite: boolean;
+    /** Explicit human review confirmation flags (autosave NEVER sets these) */
+    confirmType: boolean;
+    confirmRecognition: boolean;
+    saveMode: 'autosave' | 'manual';
   }>
 ): QuestionImportDraftItem {
   const row = db.prepare('SELECT * FROM question_import_items WHERE id = ?').get(itemId) as Record<string, unknown> | undefined;
@@ -1537,6 +1572,15 @@ export function updateImportItemForUser(
   const cur = serializeImportItem(row);
   if (cur.status === 'published' && user.role !== 'admin') {
     throw new HttpError(400, '已发布入库的题目不能由普通学生直接修改', 'ALREADY_PUBLISHED');
+  }
+
+  // Optimistic lock pre-check: reject stale edits with HTTP 409 + latest server item unless user explicitly overwrote
+  const expectedVer =
+    typeof patch.expectedUpdatedAt === 'string' && patch.expectedUpdatedAt.trim()
+      ? patch.expectedUpdatedAt.trim()
+      : null;
+  if (expectedVer && !patch.forceOverwrite && cur.updatedAt !== expectedVer) {
+    throw new ImportItemVersionConflictError(cur);
   }
 
   // Validate chapter belongs to same course if specified
@@ -1592,12 +1636,13 @@ export function updateImportItemForUser(
   const nextKps = patch.recommendedKps !== undefined ? patch.recommendedKps : cur.recommendedKps;
   const nextNeedsImg = patch.needsImage !== undefined ? patch.needsImage : nextMedia.length > 0 ? false : cur.needsImage;
 
-  // Re-run multi-layer + intra-batch dedupe whenever stem, options, OR answer changes!
+  // Compute ACTUAL field diffs (frontend autosave sends full serialized payload, so key presence !== change!)
+  const typeActuallyChanged = nextType !== cur.type;
+  const stemActuallyChanged = nextStem.trim() !== cur.stem.trim();
+  const optionsActuallyChanged = JSON.stringify(nextOpts) !== JSON.stringify(cur.options);
+  const answerActuallyChanged = nextAnswer.trim() !== cur.answer.trim();
   const contentChanged =
-    patch.stem !== undefined ||
-    patch.options !== undefined ||
-    patch.answer !== undefined ||
-    patch.type !== undefined;
+    typeActuallyChanged || stemActuallyChanged || optionsActuallyChanged || answerActuallyChanged;
 
   const nextDup: ImportDuplicateInfo = contentChanged
     ? analyzeQuestionDuplicate(cur.courseId, {
@@ -1617,8 +1662,7 @@ export function updateImportItemForUser(
     nextDup.decisionConfirmed = Boolean(patch.decisionConfirmed);
   }
 
-  const answerEditedByHuman =
-    patch.answer !== undefined && patch.answer.trim() !== '' && patch.answer.trim() !== cur.answer.trim();
+  const answerEditedByHuman = answerActuallyChanged && nextAnswer.trim() !== '';
   let nextAnswerSource = patch.answerSource ?? cur.answerSource;
   if (!patch.answerSource) {
     if (patch.answer !== undefined && !nextAnswer.trim()) {
@@ -1639,9 +1683,10 @@ export function updateImportItemForUser(
         }
       : cur.aiVerify;
 
-  // Students cannot directly set status to 'approved' or 'published'
+  // Students (and plain autosave!) cannot automatically stamp 'approved' or 'published'
+  const isAutosave = patch.saveMode === 'autosave';
   let nextStatus = cur.status;
-  if (patch.status) {
+  if (patch.status && !isAutosave) {
     if (user.role === 'admin' || ['draft', 'pending_contributor', 'pending_admin'].includes(patch.status)) {
       nextStatus = patch.status;
     }
@@ -1652,6 +1697,82 @@ export function updateImportItemForUser(
       nextStatus = user.role === 'admin' ? 'pending_admin' : 'pending_contributor';
     }
   }
+
+  // Preserve ALL original AI evidence, confidence, stage2 review logs & anomaly flags.
+  // Modifying explanation / score / chapter / autosaving full unchanged fields MUST NEVER clear typeUncertain or suspectedRecognitionError!
+  const prevMeta: ImportExtractionMeta = { ...(cur.extractionMeta || {}) };
+  const now = nextMonotonicIso(cur.updatedAt);
+
+  // Re-run deterministic type cross-validation when core question fields actually changed
+  const cvAfterEdit = contentChanged
+    ? crossValidateExtractedQuestion({
+        rawNumber: patch.rawNumber ?? cur.rawNumber,
+        sectionTitle: patch.sectionTitle ?? cur.sectionTitle,
+        type: nextType,
+        stem: nextStem,
+        options: nextOpts,
+        answer: nextAnswer,
+        answerSource: nextAnswerSource,
+        originalAnswer: cur.originalAnswer,
+        explanation: nextExplanation,
+        scoringRubric: nextRubric,
+        subQuestions: nextSubQs,
+        sharedMaterial: nextSharedMat,
+        difficulty: patch.difficulty ?? cur.difficulty,
+        paperScore: patch.paperScore !== undefined ? patch.paperScore : cur.paperScore,
+        sourcePage: cur.sourcePage,
+        kpHints: [],
+        aiModel: cur.aiModel,
+        issues: [],
+        extractionMeta: prevMeta,
+      })
+    : null;
+
+  let nextTypeUncertain = Boolean(prevMeta.typeUncertain);
+  let nextSuspectedError = Boolean(prevMeta.suspectedRecognitionError);
+  let nextHumanConfirmedType = prevMeta.humanConfirmedType;
+  let nextHumanConfirmedRecognition = prevMeta.humanConfirmedRecognition;
+  let nextHumanConfirmedAt = prevMeta.humanConfirmedAt;
+  let nextHumanConfirmedBy = prevMeta.humanConfirmedByUserId;
+
+  // Explicit human confirmation (never sent by plain autosave!)
+  if (patch.confirmType === true && !isAutosave) {
+    nextTypeUncertain = false;
+    nextHumanConfirmedType = true;
+    nextHumanConfirmedAt = now;
+    nextHumanConfirmedBy = user.id;
+  } else if (typeActuallyChanged) {
+    // Human genuinely switched the question type: resolve uncertainty ONLY if the new type is structurally consistent!
+    nextTypeUncertain = cvAfterEdit ? !cvAfterEdit.consistent : false;
+    if (!nextTypeUncertain) {
+      nextHumanConfirmedType = true;
+      nextHumanConfirmedAt = now;
+      nextHumanConfirmedBy = user.id;
+    }
+  } else if (cvAfterEdit && !cvAfterEdit.consistent) {
+    // Edited stem/options/answer introduced a new type contradiction -> flag typeUncertain!
+    nextTypeUncertain = true;
+  }
+
+  if (patch.confirmRecognition === true && !isAutosave) {
+    nextSuspectedError = false;
+    nextHumanConfirmedRecognition = true;
+    nextHumanConfirmedAt = now;
+    nextHumanConfirmedBy = user.id;
+  } else if (cvAfterEdit && !cvAfterEdit.consistent) {
+    nextSuspectedError = true;
+  }
+
+  const nextExtractionMeta: ImportExtractionMeta = {
+    ...prevMeta,
+    originalAiType: prevMeta.originalAiType || (typeActuallyChanged ? cur.type : prevMeta.originalAiType),
+    typeUncertain: nextTypeUncertain,
+    suspectedRecognitionError: nextSuspectedError,
+    humanConfirmedType: nextHumanConfirmedType,
+    humanConfirmedRecognition: nextHumanConfirmedRecognition,
+    humanConfirmedAt: nextHumanConfirmedAt,
+    humanConfirmedByUserId: nextHumanConfirmedBy,
+  };
 
   const nextIssues = buildDraftItemIssues({
     courseId: cur.courseId,
@@ -1672,28 +1793,24 @@ export function updateImportItemForUser(
     aiVerify: nextAiVerify,
     status: nextStatus,
   });
+  if (nextExtractionMeta.typeUncertain && !nextIssues.includes('题型待人工确认')) {
+    nextIssues.push('题型待人工确认');
+  }
+  if (nextExtractionMeta.suspectedRecognitionError && !nextIssues.includes('疑似识别异常（需人工复核确认）')) {
+    nextIssues.push('疑似识别异常（需人工复核确认）');
+  }
+  if (
+    nextExtractionMeta.candidateAnswerEvidence &&
+    !nextExtractionMeta.humanConfirmedRecognition &&
+    !answerEditedByHuman &&
+    !nextIssues.some((s) => s.includes('候选答案线索'))
+  ) {
+    nextIssues.push('含教师手写/勾画候选答案线索（需人工确认为标准答案）');
+  }
 
-  // If human explicitly edited stem/type/options/answer, mark extraction review flags as resolved
-  const nextExtractionMeta: ImportExtractionMeta = {
-    ...(cur.extractionMeta || {}),
-    ...(patch.type !== undefined ? { typeUncertain: false } : {}),
-    ...(patch.stem !== undefined || patch.options !== undefined || patch.answer !== undefined
-      ? { suspectedRecognitionError: false }
-      : {}),
-  };
-
-  const now = nowIso();
-  db.prepare(`
-    UPDATE question_import_items
-    SET section_title = ?, raw_number = ?, type = ?, custom_type_label = ?,
-        stem = ?, options_json = ?, answer = ?, answer_source = ?, explanation = ?,
-        scoring_rubric_json = ?, sub_questions_json = ?, shared_material = ?,
-        difficulty = ?, chapter_id = ?, recommended_kps_json = ?, suggested_new_kps_json = ?,
-        media_items_json = ?, answer_media_items_json = ?, paper_score = ?,
-        needs_image = ?, image_issue_note = ?, ai_verify_json = ?, extraction_meta_json = ?, duplicate_json = ?, issues_json = ?,
-        status = ?, review_note = ?, updated_at = ?
-    WHERE id = ?
-  `).run(
+  // Atomic conditional UPDATE for optimistic locking:
+  // If expectedUpdatedAt is supplied (and not forceOverwrite), WHERE id = ? AND updated_at = ? guarantees zero lost updates!
+  const updateParams = [
     patch.sectionTitle ?? cur.sectionTitle,
     patch.rawNumber ?? cur.rawNumber,
     nextType,
@@ -1722,8 +1839,31 @@ export function updateImportItemForUser(
     nextStatus,
     patch.reviewNote ?? cur.reviewNote,
     now,
-    itemId
-  );
+    itemId,
+  ];
+
+  const whereClause = expectedVer && !patch.forceOverwrite ? 'WHERE id = ? AND updated_at = ?' : 'WHERE id = ?';
+  if (expectedVer && !patch.forceOverwrite) {
+    updateParams.push(expectedVer);
+  }
+
+  const updateRes = db.prepare(`
+    UPDATE question_import_items
+    SET section_title = ?, raw_number = ?, type = ?, custom_type_label = ?,
+        stem = ?, options_json = ?, answer = ?, answer_source = ?, explanation = ?,
+        scoring_rubric_json = ?, sub_questions_json = ?, shared_material = ?,
+        difficulty = ?, chapter_id = ?, recommended_kps_json = ?, suggested_new_kps_json = ?,
+        media_items_json = ?, answer_media_items_json = ?, paper_score = ?,
+        needs_image = ?, image_issue_note = ?, ai_verify_json = ?, extraction_meta_json = ?, duplicate_json = ?, issues_json = ?,
+        status = ?, review_note = ?, updated_at = ?
+    ${whereClause}
+  `).run(...updateParams);
+
+  if (expectedVer && !patch.forceOverwrite && Number(updateRes.changes || 0) === 0) {
+    const latestRow = db.prepare('SELECT * FROM question_import_items WHERE id = ?').get(itemId) as Record<string, unknown> | undefined;
+    if (!latestRow) throw new HttpError(404, '待审题目不存在', 'NOT_FOUND');
+    throw new ImportItemVersionConflictError(serializeImportItem(latestRow));
+  }
 
   recomputeJobStats(cur.jobId);
   const updated = db.prepare('SELECT * FROM question_import_items WHERE id = ?').get(itemId) as Record<string, unknown>;
@@ -1996,34 +2136,58 @@ export function batchConfirmHighConfidenceItemsForUser(
   user: AuthUser,
   jobId: string,
   minConfidence = 0.85
-): { confirmedCount: number; skippedCount: number } {
+): { confirmedCount: number; skippedCount: number; skippedReasons: Array<{ itemId: string; rawNumber: string; reason: string }> } {
   assertImportJobAccess(user, jobId);
   const rows = db
     .prepare("SELECT * FROM question_import_items WHERE job_id = ? AND status NOT IN ('published', 'rejected', 'disabled')")
     .all(jobId) as Array<Record<string, unknown>>;
 
   const targetStatus: ImportItemStatus = user.role === 'admin' ? 'approved' : 'pending_admin';
-  const now = nowIso();
   let confirmedCount = 0;
   let skippedCount = 0;
+  const skippedReasons: Array<{ itemId: string; rawNumber: string; reason: string }> = [];
 
   for (const r of rows) {
     const it = serializeImportItem(r);
     const meta = it.extractionMeta || {};
     const conf = typeof meta.confidence === 'number' ? meta.confidence : 0.9;
     const typeConf = typeof meta.typeConfidence === 'number' ? meta.typeConfidence : 0.9;
-    if (
-      conf < minConfidence ||
-      typeConf < minConfidence ||
-      meta.typeUncertain ||
-      meta.suspectedRecognitionError ||
-      Boolean(meta.candidateAnswerEvidence) ||
-      it.duplicate.actionOnPublish === 'skip'
-    ) {
-      skippedCount += 1;
-      continue;
-    }
 
+    // 1. Re-run deterministic type & structure cross-validation BEFORE high-confidence batch confirm!
+    const cv = crossValidateExtractedQuestion({
+      rawNumber: it.rawNumber,
+      sectionTitle: it.sectionTitle,
+      type: it.type,
+      stem: it.stem,
+      options: it.options,
+      answer: it.answer,
+      answerSource: it.answerSource,
+      originalAnswer: it.originalAnswer,
+      explanation: it.explanation,
+      scoringRubric: it.scoringRubric,
+      subQuestions: it.subQuestions,
+      sharedMaterial: it.sharedMaterial,
+      difficulty: it.difficulty,
+      paperScore: it.paperScore,
+      sourcePage: it.sourcePage,
+      kpHints: [],
+      aiModel: it.aiModel,
+      issues: it.issues,
+      extractionMeta: meta,
+    });
+
+    const reasons: string[] = [];
+    if (conf < minConfidence || typeConf < minConfidence) reasons.push(`置信度偏低 (${Math.round(Math.min(conf, typeConf) * 100)}%)`);
+    if (meta.typeUncertain) reasons.push('题型待人工确认');
+    if (meta.suspectedRecognitionError) reasons.push('存在未确认的识别异常');
+    if (meta.figureHasUnremovableAnnotations) reasons.push('配图含难以清除的教师批注');
+    if (meta.candidateAnswerEvidence && !meta.humanConfirmedRecognition) reasons.push('含未确认的教师手写/勾画候选答案线索');
+    if (!cv.consistent) reasons.push(cv.reasons[0] || '题型与题干/选项结构存在矛盾');
+    if (it.duplicate.actionOnPublish === 'skip') reasons.push('已标记暂不发布');
+    if (it.duplicate.kind === 'answer_conflict' && !it.duplicate.decisionConfirmed) reasons.push('存在答案冲突待人工决策');
+    if (it.aiVerify.status === 'conflict') reasons.push('双模型复核存在分歧');
+
+    // 2. Full publish quality validation (choice options integrity, answer validity, media existence, missing image)
     const v = validateImportItemForPublish({
       courseId: it.courseId,
       type: it.type,
@@ -2043,16 +2207,26 @@ export function batchConfirmHighConfidenceItemsForUser(
       status: it.status,
     });
     if (!v.valid) {
+      reasons.push(...v.blockingReasons);
+    }
+
+    if (reasons.length > 0) {
       skippedCount += 1;
+      skippedReasons.push({
+        itemId: it.id,
+        rawNumber: it.rawNumber || '#',
+        reason: reasons[0],
+      });
       continue;
     }
 
-    db.prepare('UPDATE question_import_items SET status = ?, updated_at = ? WHERE id = ?').run(targetStatus, now, it.id);
+    const nextTs = nextMonotonicIso(it.updatedAt);
+    db.prepare('UPDATE question_import_items SET status = ?, updated_at = ? WHERE id = ?').run(targetStatus, nextTs, it.id);
     confirmedCount += 1;
   }
 
   recomputeJobStats(jobId);
-  return { confirmedCount, skippedCount };
+  return { confirmedCount, skippedCount, skippedReasons };
 }
 
 export function submitImportJobForAdminReview(user: AuthUser, jobId: string): QuestionImportJob {

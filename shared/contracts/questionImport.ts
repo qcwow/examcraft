@@ -104,6 +104,13 @@ export interface ImportExtractionMeta {
   stage2Reason?: string;
   fallbackReason?: string;
   suspectedRecognitionError?: boolean;
+  /** Original AI-predicted type preserved for audit even after human correction */
+  originalAiType?: QuestionType;
+  /** Explicit human confirmation audit (never auto-stamped by plain autosave) */
+  humanConfirmedType?: boolean;
+  humanConfirmedRecognition?: boolean;
+  humanConfirmedAt?: string;
+  humanConfirmedByUserId?: string;
 }
 
 export interface ImportRecognitionSummary {
