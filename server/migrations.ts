@@ -2052,6 +2052,170 @@ const MIGRATIONS: MigrationDef[] = [
       `);
     },
   },
+  {
+    version: '20270101_024_question_import_center',
+    description: 'Create question_import_jobs, question_import_files, question_import_items staging tables, question_source_records multi-year provenance, and question_versions audit history',
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS question_import_jobs (
+          id TEXT PRIMARY KEY,
+          course_id TEXT NOT NULL,
+          contributor_user_id TEXT NOT NULL,
+          entry_mode TEXT NOT NULL DEFAULT 'file' CHECK(entry_mode IN ('file', 'image', 'text', 'manual', 'material')),
+          source_type TEXT NOT NULL DEFAULT 'past_exam',
+          exam_year TEXT DEFAULT '',
+          semester TEXT DEFAULT '',
+          paper_name TEXT DEFAULT '',
+          paper_variant TEXT DEFAULT '',
+          has_answer INTEGER NOT NULL DEFAULT 1,
+          has_separate_answer_file INTEGER NOT NULL DEFAULT 0,
+          ai_complete_explanation INTEGER NOT NULL DEFAULT 1,
+          enable_dual_verify INTEGER NOT NULL DEFAULT 0,
+          page_range TEXT DEFAULT '',
+          publish_mode TEXT NOT NULL DEFAULT 'bank_only' CHECK(publish_mode IN ('bank_only', 'paper_only', 'bank_and_paper')),
+          status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN (
+            'draft', 'queued', 'parsing', 'pausing', 'paused', 'review_ready',
+            'submitted', 'approved', 'partially_published', 'published', 'rejected', 'failed', 'cancelled'
+          )),
+          progress_json TEXT NOT NULL DEFAULT '{}',
+          stats_json TEXT NOT NULL DEFAULT '{}',
+          cost_estimate_json TEXT DEFAULT '{}',
+          source_material_id TEXT DEFAULT '',
+          raw_pasted_text TEXT DEFAULT '',
+          raw_answer_text TEXT DEFAULT '',
+          excel_mapping_json TEXT DEFAULT '{}',
+          error_message TEXT DEFAULT '',
+          reviewer_user_id TEXT,
+          review_note TEXT DEFAULT '',
+          published_template_id TEXT,
+          heartbeat_at TEXT DEFAULT '',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE,
+          FOREIGN KEY (contributor_user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS question_import_files (
+          id TEXT PRIMARY KEY,
+          job_id TEXT NOT NULL,
+          course_id TEXT NOT NULL,
+          role TEXT NOT NULL DEFAULT 'paper' CHECK(role IN ('paper', 'answer', 'image', 'material')),
+          original_name TEXT NOT NULL,
+          file_ext TEXT DEFAULT '',
+          mime_type TEXT DEFAULT '',
+          file_size INTEGER NOT NULL DEFAULT 0,
+          file_hash TEXT DEFAULT '',
+          storage_path TEXT DEFAULT '',
+          page_count INTEGER NOT NULL DEFAULT 1,
+          sort_order INTEGER NOT NULL DEFAULT 0,
+          parse_status TEXT NOT NULL DEFAULT 'pending' CHECK(parse_status IN ('pending', 'parsed', 'needs_vision', 'failed')),
+          parse_engine TEXT DEFAULT '',
+          extracted_text TEXT DEFAULT '',
+          pages_json TEXT NOT NULL DEFAULT '[]',
+          media_ids_json TEXT NOT NULL DEFAULT '[]',
+          error_message TEXT DEFAULT '',
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (job_id) REFERENCES question_import_jobs(id) ON DELETE CASCADE,
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS question_import_items (
+          id TEXT PRIMARY KEY,
+          job_id TEXT NOT NULL,
+          course_id TEXT NOT NULL,
+          contributor_user_id TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'pending_contributor' CHECK(status IN (
+            'draft', 'parsing', 'pending_contributor', 'pending_admin', 'needs_revision',
+            'disputed', 'approved', 'published', 'rejected', 'disabled'
+          )),
+          section_title TEXT DEFAULT '',
+          raw_number TEXT DEFAULT '',
+          sort_order INTEGER NOT NULL DEFAULT 0,
+          type TEXT NOT NULL DEFAULT 'single_choice',
+          custom_type_label TEXT DEFAULT '',
+          stem TEXT NOT NULL DEFAULT '',
+          options_json TEXT NOT NULL DEFAULT '[]',
+          answer TEXT NOT NULL DEFAULT '',
+          answer_source TEXT NOT NULL DEFAULT 'missing',
+          original_answer TEXT DEFAULT '',
+          explanation TEXT NOT NULL DEFAULT '',
+          scoring_rubric_json TEXT NOT NULL DEFAULT '[]',
+          sub_questions_json TEXT NOT NULL DEFAULT '[]',
+          shared_material TEXT DEFAULT '',
+          difficulty TEXT NOT NULL DEFAULT 'medium',
+          chapter_id TEXT,
+          recommended_kps_json TEXT NOT NULL DEFAULT '[]',
+          suggested_new_kps_json TEXT NOT NULL DEFAULT '[]',
+          media_items_json TEXT NOT NULL DEFAULT '[]',
+          answer_media_items_json TEXT NOT NULL DEFAULT '[]',
+          source_file_id TEXT,
+          source_page INTEGER,
+          exam_year TEXT DEFAULT '',
+          paper_name TEXT DEFAULT '',
+          paper_score REAL,
+          needs_image INTEGER NOT NULL DEFAULT 0,
+          image_issue_note TEXT DEFAULT '',
+          ai_model TEXT DEFAULT '',
+          ai_verify_json TEXT NOT NULL DEFAULT '{}',
+          duplicate_json TEXT NOT NULL DEFAULT '{}',
+          issues_json TEXT NOT NULL DEFAULT '[]',
+          review_note TEXT DEFAULT '',
+          reviewer_user_id TEXT,
+          published_question_id TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (job_id) REFERENCES question_import_jobs(id) ON DELETE CASCADE,
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS question_source_records (
+          id TEXT PRIMARY KEY,
+          question_id TEXT NOT NULL,
+          course_id TEXT NOT NULL,
+          import_job_id TEXT,
+          source_type TEXT NOT NULL DEFAULT 'past_exam',
+          exam_year TEXT DEFAULT '',
+          semester TEXT DEFAULT '',
+          paper_name TEXT DEFAULT '',
+          paper_variant TEXT DEFAULT '',
+          raw_number TEXT DEFAULT '',
+          paper_score REAL,
+          file_hash TEXT DEFAULT '',
+          contributor_user_id TEXT,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE,
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS question_versions (
+          id TEXT PRIMARY KEY,
+          question_id TEXT NOT NULL,
+          version_no INTEGER NOT NULL DEFAULT 1,
+          snapshot_json TEXT NOT NULL,
+          change_reason TEXT DEFAULT '',
+          changed_by_user_id TEXT,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_qimport_jobs_user_course ON question_import_jobs(contributor_user_id, course_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_qimport_jobs_status ON question_import_jobs(status, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_qimport_files_job_hash ON question_import_files(job_id, file_hash);
+        CREATE INDEX IF NOT EXISTS idx_qimport_files_course_hash ON question_import_files(course_id, file_hash);
+        CREATE INDEX IF NOT EXISTS idx_qimport_items_job_sort ON question_import_items(job_id, sort_order ASC);
+        CREATE INDEX IF NOT EXISTS idx_qimport_items_status ON question_import_items(course_id, status);
+        CREATE INDEX IF NOT EXISTS idx_qsource_question ON question_source_records(question_id, exam_year);
+        CREATE INDEX IF NOT EXISTS idx_qversions_question ON question_versions(question_id, version_no DESC);
+      `);
+    },
+  },
+  {
+    version: '20270101_025_import_vision_metadata',
+    description: 'Add extraction_meta_json to question_import_items for multimodal bbox, cleaning evidence, type confidence and recognition telemetry',
+    up: (db) => {
+      ensureColumn(db, 'question_import_items', 'extraction_meta_json', "TEXT NOT NULL DEFAULT '{}'");
+    },
+  },
 ];
 
 export function runMigrations(db: DatabaseSync, dbPath: string, options?: { skipBackup?: boolean }): MigrationResult {

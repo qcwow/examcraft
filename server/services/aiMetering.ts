@@ -28,6 +28,15 @@ export type AiFeatureKey =
   | 'sprint_summary'
   | 'connection_test'
   | 'batch_generate'
+  | 'import_vision_ocr'
+  | 'import_stage2_refine'
+  | 'import_ocr_assist'
+  | 'import_structure_extract'
+  | 'import_answer_complete'
+  | 'import_answer_verify'
+  | 'import_kp_match'
+  | 'import_semantic_dedupe'
+  | 'import_format_repair'
   | 'other';
 
 export const AI_FEATURE_LABELS: Record<string, string> = {
@@ -55,6 +64,15 @@ export const AI_FEATURE_LABELS: Record<string, string> = {
   sprint_summary: 'AI 考前总结',
   connection_test: '管理员测试连接',
   batch_generate: '后台批量补题',
+  import_vision_ocr: '录题文件视觉识别',
+  import_stage2_refine: '录题二阶段异常复核',
+  import_ocr_assist: '录题 OCR 辅助识别',
+  import_structure_extract: '录题题目结构化提取',
+  import_answer_complete: '录题答案补全',
+  import_answer_verify: '录题双模型复核',
+  import_kp_match: '录题知识点匹配',
+  import_semantic_dedupe: '录题语义查重',
+  import_format_repair: '录题格式修复',
   other: '其他 AI 调用',
 };
 

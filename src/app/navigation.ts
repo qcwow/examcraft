@@ -7,6 +7,7 @@ import {
   Coins,
   Compass,
   Database,
+  FilePlus2,
   Flame,
   FolderUp,
   Layers,
@@ -22,6 +23,7 @@ export type NavTab =
   | 'library'
   | 'my_notes'
   | 'question_bank'
+  | 'question_import'
   | 'specialty'
   | 'kpmap'
   | 'drill'
@@ -61,6 +63,7 @@ export const NAV_ITEMS: Array<{
   { id: 'drill', label: '专项题型刷题', group: 'practice', icon: Target, requiresCourse: true },
   { id: 'specialty', label: '课程提分专项', group: 'practice', icon: Compass, requiresCourse: true },
   { id: 'question_bank', label: '我的题库', group: 'practice', icon: Database, requiresCourse: false },
+  { id: 'question_import', label: '添加题目', group: 'practice', icon: FilePlus2, requiresCourse: false },
   { id: 'mock', label: '整套模拟考试', group: 'practice', icon: ClipboardList, requiresCourse: true },
   { id: 'memorize', label: '背诵与记忆中心', group: 'sprint', icon: Brain, requiresCourse: true },
   { id: 'mistakes', label: '错题与间隔复测', group: 'sprint', icon: AlertTriangle, requiresCourse: true },

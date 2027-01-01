@@ -101,7 +101,7 @@ router.get('/course/:courseId', (req, res, next) => {
                 COALESCE(visibility, 'course_shared') AS visibility, owner_user_id, uploaded_by_user_id,
                 created_at, substr(raw_text, 1, 300) AS preview
          FROM materials
-         WHERE course_id = ? AND ${vis.clause}
+         WHERE course_id = ? AND COALESCE(file_type, '') != 'import_staging' AND ${vis.clause}
          ORDER BY created_at DESC`
       )
       .all(courseId, ...vis.params) as Array<Record<string, unknown>>;

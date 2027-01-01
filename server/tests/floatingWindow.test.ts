@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
   applyResizeDelta,
@@ -7,7 +9,7 @@ import {
   computeDefaultFloatingRect,
 } from '../../src/features/ai-agent/utils/windowGeometry.ts';
 
-describe('Floating AI Teacher Window Geometry (Drag Clamp, 8-Way Resize & Viewport Shrink)', () => {
+describe('Floating AI Teacher Window Geometry (Drag Clamp, 8-Way Resize, Fullscreen Reflow & Viewport Shrink)', () => {
   it('1. Computes default 440x640 floating window cleanly inside 1440x900 desktop viewport', () => {
     const r = computeDefaultFloatingRect(1440, 900);
     assert.equal(r.width, 440);
@@ -62,5 +64,35 @@ describe('Floating AI Teacher Window Geometry (Drag Clamp, 8-Way Resize & Viewpo
     const ball = clampBallPosition({ right: 5000, bottom: -50 }, 1200, 800);
     assert.equal(ball.right, 1200 - 68);
     assert.equal(ball.bottom, 16);
+  });
+
+  it('4. Fullscreen transition clears leftover imperative inline DOM styles and keeps responsive full-width message layout + ResizeObserver', () => {
+    const hookSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/features/ai-agent/hooks/useFloatingWindow.ts'),
+      'utf8'
+    );
+    const teacherSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/features/ai-agent/components/GlobalAiTeacher.tsx'),
+      'utf8'
+    );
+    const richSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/RichContent.tsx'), 'utf8');
+
+    // Stale inline styles left by drag/resize MUST be explicitly removed when entering fullscreen
+    assert.match(hookSrc, /clearStalePanelInlineStyles/);
+    assert.match(hookSrc, /el\.style\.removeProperty\('width'\)/);
+    assert.match(hookSrc, /el\.style\.removeProperty\('height'\)/);
+    assert.match(hookSrc, /el\.style\.removeProperty\('left'\)/);
+    assert.match(hookSrc, /el\.style\.removeProperty\('top'\)/);
+
+    // Fullscreen message container uses flex-1 min-h-0 w-full, ResizeObserver, scroll preservation, and full-width assistant bubbles
+    assert.match(teacherSrc, /clearStalePanelInlineStyles\(layout,\s*isMobile\)/);
+    assert.match(teacherSrc, /new ResizeObserver/);
+    assert.match(teacherSrc, /scrollRatioRef/);
+    assert.match(teacherSrc, /flex-1 min-h-0 w-full overflow-y-auto/);
+    assert.match(teacherSrc, /w-full max-w-full/);
+
+    // Responsive Markdown tables & full-width RichContent container
+    assert.match(richSrc, /overflow-x-auto/);
+    assert.match(richSrc, /markdown-body w-full min-w-0 max-w-none/);
   });
 });

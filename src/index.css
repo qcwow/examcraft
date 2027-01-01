@@ -10,6 +10,9 @@
 }
 
 .markdown-body {
+  width: 100%;
+  min-width: 0;
+  max-width: none;
   line-height: 1.75;
   color: #1e293b;
   word-break: break-word;
@@ -77,6 +80,7 @@
   color: #e2e8f0;
   padding: 0.9rem 1rem;
   border-radius: 0.65rem;
+  max-width: 100%;
   overflow-x: auto;
   margin: 0.75rem 0;
   font-size: 0.86rem;

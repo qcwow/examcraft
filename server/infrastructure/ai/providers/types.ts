@@ -51,12 +51,18 @@ export interface ResolvedProviderRuntime {
   maxTokens: number;
 }
 
+export interface ProviderThinkingOptions {
+  mode: 'off' | 'low' | 'medium' | 'high';
+  budgetTokens?: number;
+}
+
 export interface UnifiedProviderRequest {
   runtime: ResolvedProviderRuntime;
   messages: UnifiedChatMessage[];
   temperature?: number;
   maxTokens?: number;
   jsonMode?: boolean;
+  thinking?: ProviderThinkingOptions;
   tools?: UnifiedToolDefinition[];
   timeoutMs?: number;
   signal?: AbortSignal;

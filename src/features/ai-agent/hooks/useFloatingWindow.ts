@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { getUserStorageItem, setUserStorageItem } from '../../../shared/storage/userStorage';
 import {
   MOBILE_BREAKPOINT,
@@ -148,6 +148,45 @@ export function useFloatingWindow(params: {
   const rectRef = useRef<FloatingRect>(floatingRect);
   const dockWidthRef = useRef<number>(dockWidth);
   const ballPosRef = useRef<FloatingBallPos>(ballPos);
+
+  // Critical layout-switch guard: dragging/resizing imperatively mutates panelRef.current.style.
+  // Always clear stale inline geometry whenever layout or mobile mode transitions so fullscreen
+  // never inherits leftover floating width/height/left/top!
+  const clearStalePanelInlineStyles = useCallback(
+    (targetLayout: WindowLayoutMode, mobile: boolean) => {
+      const el = panelRef.current;
+      if (!el) return;
+      if (targetLayout === 'fullscreen' || mobile) {
+        el.style.removeProperty('left');
+        el.style.removeProperty('top');
+        el.style.removeProperty('right');
+        el.style.removeProperty('bottom');
+        el.style.removeProperty('width');
+        el.style.removeProperty('height');
+        el.style.removeProperty('max-width');
+        el.style.removeProperty('max-height');
+      } else if (targetLayout === 'docked') {
+        el.style.removeProperty('left');
+        el.style.removeProperty('top');
+        el.style.removeProperty('right');
+        el.style.removeProperty('bottom');
+        el.style.removeProperty('height');
+        el.style.width = `${dockWidthRef.current}px`;
+      } else {
+        el.style.removeProperty('right');
+        el.style.removeProperty('bottom');
+        el.style.left = `${rectRef.current.x}px`;
+        el.style.top = `${rectRef.current.y}px`;
+        el.style.width = `${rectRef.current.width}px`;
+        el.style.height = `${rectRef.current.height}px`;
+      }
+    },
+    []
+  );
+
+  useLayoutEffect(() => {
+    clearStalePanelInlineStyles(layout, isMobile);
+  }, [layout, isMobile, floatingRect, dockWidth, clearStalePanelInlineStyles]);
 
   useEffect(() => {
     rectRef.current = floatingRect;
@@ -499,6 +538,7 @@ export function useFloatingWindow(params: {
     isResizingWindow,
     resetWindow,
     toggleFullscreenFromHeader,
+    clearStalePanelInlineStyles,
     handleWindowDragStart,
     handleHeaderDoubleClick,
     createResizeStartHandler,

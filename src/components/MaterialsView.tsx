@@ -31,6 +31,7 @@ interface MaterialsViewProps {
   isAdmin?: boolean;
   canManageCourse?: boolean;
   onCourseUpdated: (course: Course) => void;
+  onOpenImportFromMaterial?: (materialId?: string) => void;
 }
 
 const CATEGORIES: MaterialCategory[] = ['textbook', 'past_exam', 'key_points', 'question_types'];
@@ -55,6 +56,7 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
   isAdmin = false,
   canManageCourse = false,
   onCourseUpdated,
+  onOpenImportFromMaterial,
 }) => {
   const canManageResources = Boolean(isAdmin || canManageCourse);
   const [activeCat, setActiveCat] = useState<MaterialCategory>('textbook');
@@ -462,6 +464,15 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {onOpenImportFromMaterial && (
+                        <button
+                          onClick={() => onOpenImportFromMaterial(m.id)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-indigo-50 border border-indigo-200 px-2.5 py-1.5 text-xs font-bold text-indigo-700 hover:bg-indigo-100"
+                          title="通过智能录题中心完整提取本资料中的全部题目（无 15 题上限）"
+                        >
+                          <Sparkles className="h-3.5 w-3.5" /> 智能录题提取全部
+                        </button>
+                      )}
                       {canManageResources && m.category === 'past_exam' && (
                         <button
                           onClick={() => handleExtractQuestions(m.id)}

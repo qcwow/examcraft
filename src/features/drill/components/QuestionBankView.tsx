@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronUp,
   Database,
+  FilePlus2,
   Flag,
   Globe,
   Link2,
@@ -47,6 +48,7 @@ interface QuestionBankViewProps {
   activeCourseId: string | null;
   onPracticeQuestion: (courseId: string, question: Question) => void;
   onOpenKpLinks?: (courseId: string) => void;
+  onOpenImport?: (courseId?: string) => void;
 }
 
 const CATEGORIES: Array<{ id: string; label: string }> = [
@@ -67,6 +69,7 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({
   activeCourseId,
   onPracticeQuestion,
   onOpenKpLinks,
+  onOpenImport,
 }) => {
   const [category, setCategory] = useState<string>('all');
   const [courseId, setCourseId] = useState<string>(activeCourseId || 'all');
@@ -212,6 +215,14 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2.5 text-xs shrink-0">
+            {onOpenImport && (
+              <button
+                onClick={() => onOpenImport(courseId !== 'all' ? courseId : activeCourseId || courses[0]?.id)}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 px-3.5 py-2.5 text-xs font-bold text-white shadow-xs transition"
+              >
+                <FilePlus2 className="h-3.5 w-3.5" /> 添加题目
+              </button>
+            )}
             {onOpenKpLinks && (courseId !== 'all' || courses.length > 0) && (
               <button
                 onClick={() => onOpenKpLinks(courseId !== 'all' ? courseId : activeCourseId || courses[0].id)}

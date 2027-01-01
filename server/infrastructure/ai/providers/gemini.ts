@@ -316,6 +316,45 @@ function isGeminiReasoningModel(modelName: string): boolean {
   );
 }
 
+function buildGeminiThinkingConfig(
+  modelName: string,
+  thinking?: UnifiedProviderRequest['thinking']
+): Record<string, unknown> | undefined {
+  if (!thinking || !isGeminiReasoningModel(modelName)) return undefined;
+  const low = modelName.toLowerCase();
+
+  // Gemini 3 / Gemini 4 families support thinkingLevel ('LOW' | 'MEDIUM' | 'HIGH')
+  if (/gemini-3|gemini-4|neon|carbon|hydrogen|helium|argon/.test(low)) {
+    if (thinking.mode === 'off') return undefined;
+    const levelMap: Record<'low' | 'medium' | 'high', string> = {
+      low: 'LOW',
+      medium: 'MEDIUM',
+      high: 'HIGH',
+    };
+    return { thinkingLevel: levelMap[thinking.mode] };
+  }
+
+  // Gemini 2.5 Flash / 2.5 Pro family supports thinkingBudget
+  if (/2\.5-flash|2\.5-pro|thinking/.test(low)) {
+    if (thinking.mode === 'off') {
+      // 2.5-pro cannot use 0 budget; use minimal 128 on pro, 0 on flash
+      return { thinkingBudget: /pro/.test(low) ? 128 : 0 };
+    }
+    const defaultBudgets: Record<'low' | 'medium' | 'high', number> = {
+      low: 1024,
+      medium: 2048,
+      high: 4096,
+    };
+    const budget =
+      typeof thinking.budgetTokens === 'number' && Number.isFinite(thinking.budgetTokens) && thinking.budgetTokens >= 0
+        ? Math.round(thinking.budgetTokens)
+        : defaultBudgets[thinking.mode];
+    return { thinkingBudget: budget };
+  }
+
+  return undefined;
+}
+
 function buildGeminiBody(req: UnifiedProviderRequest): Record<string, unknown> {
   const { systemInstruction, contents } = convertMessagesToGemini(req.messages);
   const requestedMax = req.maxTokens ?? req.runtime.maxTokens;
@@ -331,6 +370,10 @@ function buildGeminiBody(req: UnifiedProviderRequest): Record<string, unknown> {
   };
   if (req.jsonMode) {
     generationConfig.responseMimeType = 'application/json';
+  }
+  const thinkingConfig = buildGeminiThinkingConfig(req.runtime.modelName, req.thinking);
+  if (thinkingConfig) {
+    generationConfig.thinkingConfig = thinkingConfig;
   }
 
   const body: Record<string, unknown> = {

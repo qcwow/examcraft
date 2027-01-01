@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import {
   Settings,
   Plus,
@@ -47,9 +47,13 @@ import { CommandCenterView, studyPlanApi } from './features/study-plan';
 import { GlobalAiTeacher, GlobalSelectionPopover, PageContextProvider } from './features/ai-agent';
 import { formatMultiCurrencyText } from './shared/utils/currency';
 import { resetPersonalNotesStore } from './shared/stores/personalNotesStore';
+import { clearUrlRouteParams, patchUrlRouteParams, readUrlRouteParams } from './shared/utils/urlRouteState';
 
 const CourseLibraryView = lazy(() => import('./features/course').then((m) => ({ default: m.CourseLibraryView })));
 const QuestionBankView = lazy(() => import('./features/drill').then((m) => ({ default: m.QuestionBankView })));
+const QuestionImportCenterView = lazy(() =>
+  import('./features/question-import').then((m) => ({ default: m.QuestionImportCenterView }))
+);
 const AdminHubView = lazy(() => import('./features/admin').then((m) => ({ default: m.AdminHubView })));
 const MaterialsView = lazy(() => import('./features/materials').then((m) => ({ default: m.MaterialsView })));
 const TextbookView = lazy(() => import('./features/textbook').then((m) => ({ default: m.TextbookView })));
@@ -114,11 +118,15 @@ export default function App() {
   const [specialtyId, setSpecialtyId] = useState<string | null>(null);
   const [memorizeMode, setMemorizeMode] = useState<string | undefined>(undefined);
   const [openExamId, setOpenExamId] = useState<string | null>(null);
+  const [importMaterialId, setImportMaterialId] = useState<string | null>(null);
   const [kpmapSubTab, setKpmapSubTab] = useState<'constellation' | 'matrix' | 'links' | 'scope' | 'health' | null>(null);
 
   const isAdmin = currentUser?.role === 'admin';
+  const navHydratedRef = useRef(false);
 
-  const clearPersonalUiState = () => {
+  const clearPersonalUiState = (clearUrl = false) => {
+    navHydratedRef.current = false;
+    if (clearUrl) clearUrlRouteParams();
     setCourses([]);
     setActiveCourseId(null);
     setActiveTab('command');
@@ -131,6 +139,7 @@ export default function App() {
     });
     setAiSettings(null);
     setOpenExamId(null);
+    setImportMaterialId(null);
     setDrillChapterId(null);
     setDrillKpId(null);
     setDrillQuestionId(null);
@@ -153,14 +162,28 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (currentUser?.id) {
+    if (currentUser?.id && navHydratedRef.current) {
       setUserStorageItem(currentUser.id, 'tab', activeTab);
+      if (activeTab === 'question_import') {
+        patchUrlRouteParams({ tab: activeTab });
+      } else {
+        patchUrlRouteParams({
+          tab: activeTab,
+          importSubTab: null,
+          jobId: null,
+          itemId: null,
+          filter: null,
+          fileIdx: null,
+          pageIdx: null,
+        });
+      }
     }
   }, [activeTab, currentUser?.id]);
 
   useEffect(() => {
-    if (currentUser?.id && activeCourseId) {
+    if (currentUser?.id && activeCourseId && navHydratedRef.current) {
       setUserStorageItem(currentUser.id, 'courseId', activeCourseId);
+      patchUrlRouteParams({ courseId: activeCourseId });
     }
   }, [activeCourseId, currentUser?.id]);
 
@@ -205,9 +228,12 @@ export default function App() {
     setCourses(list);
     loadSidebarMeta();
     const uidKey = forUserId || currentUser?.id;
+    const urlParams = readUrlRouteParams();
     const savedCourseId = getUserStorageItem(uidKey, 'courseId');
     if (selectId && list.some((c) => c.id === selectId)) {
       setActiveCourseId(selectId);
+    } else if (urlParams.courseId && list.some((c) => c.id === urlParams.courseId)) {
+      setActiveCourseId(urlParams.courseId);
     } else {
       setActiveCourseId((prev) => {
         if (prev && list.some((c) => c.id === prev)) return prev;
@@ -219,12 +245,17 @@ export default function App() {
 
   const bootstrapData = async (user: AuthUser) => {
     setBootstrapping(true);
+    const urlParams = readUrlRouteParams();
+    const urlTab = urlParams.tab as NavTab | undefined;
     const savedTab = getUserStorageItem(user.id, 'tab') as NavTab | null;
-    setActiveTab(savedTab && NAV_ITEMS.some((n) => n.id === savedTab) ? savedTab : 'command');
+    const validTab = (t?: string | null): t is NavTab =>
+      Boolean(t && NAV_ITEMS.some((n) => n.id === t) && (t !== 'admin_hub' || user.role === 'admin'));
+    const nextTab: NavTab = validTab(urlTab) ? urlTab : validTab(savedTab) ? savedTab : 'command';
+    setActiveTab(nextTab);
     try {
       const [settingsRes] = await Promise.all([
         adminApi.getSettings().catch(() => null),
-        loadCourses(undefined, user.id),
+        loadCourses(urlParams.courseId, user.id),
       ]);
       if (settingsRes) setAiSettings(settingsRes);
     } catch (err) {
@@ -232,6 +263,7 @@ export default function App() {
         // ignore transient bootstrap errors
       }
     } finally {
+      navHydratedRef.current = true;
       setBootstrapping(false);
     }
   };
@@ -284,7 +316,7 @@ export default function App() {
       const incomingUserId = e.newValue;
       if (incomingUserId !== (currentUser?.id || null)) {
         resetAuthSessionEpoch();
-        clearPersonalUiState();
+        clearPersonalUiState(true);
         setAuthChecked(false);
         void syncAuthStatus();
       }
@@ -301,7 +333,7 @@ export default function App() {
 
   const handleBeforeLogin = () => {
     resetAuthSessionEpoch();
-    clearPersonalUiState();
+    clearPersonalUiState(true);
     clearLegacyUnscopedKeys();
   };
 
@@ -323,7 +355,7 @@ export default function App() {
       return;
     }
     resetAuthSessionEpoch();
-    clearPersonalUiState();
+    clearPersonalUiState(true);
     clearLegacyUnscopedKeys();
     broadcastAuthUser(null);
     setAuthenticated(false);
@@ -967,7 +999,7 @@ export default function App() {
           <div className="min-h-[70vh] flex items-center justify-center text-slate-400 text-sm">
             <Loader2 className="h-5 w-5 animate-spin mr-2" /> 正在加载 {currentUser.displayName} 的个人学习空间...
           </div>
-        ) : courses.length === 0 && !['library', 'my_notes', 'question_bank', 'ai_usage', 'admin_hub'].includes(activeTab) ? (
+        ) : courses.length === 0 && !['library', 'my_notes', 'question_bank', 'question_import', 'ai_usage', 'admin_hub'].includes(activeTab) ? (
           <div className="min-h-[80vh] flex items-center justify-center">
             <div className="max-w-xl w-full rounded-3xl border border-slate-200 bg-white p-10 text-center shadow-xs space-y-6">
               <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl bg-indigo-600 text-white shadow-md">
@@ -1025,6 +1057,11 @@ export default function App() {
                   setActiveCourseId(cid);
                   setActiveTab('command');
                 }}
+                onOpenImport={(cid) => {
+                  setActiveCourseId(cid);
+                  setImportMaterialId(null);
+                  setActiveTab('question_import');
+                }}
               />
             )}
 
@@ -1062,6 +1099,24 @@ export default function App() {
                   setActiveTab('drill');
                 }}
                 onOpenKpLinks={(cid) => handleJump(cid, 'kpmap', { subTab: 'links' })}
+                onOpenImport={(cid) => {
+                  if (cid) setActiveCourseId(cid);
+                  setImportMaterialId(null);
+                  setActiveTab('question_import');
+                }}
+              />
+            )}
+
+            {activeTab === 'question_import' && (
+              <QuestionImportCenterView
+                key={`qimport-${currentUser.id}`}
+                currentUser={currentUser}
+                courses={courses}
+                activeCourseId={activeCourseId}
+                initialMaterialId={importMaterialId}
+                onQuestionsPublished={() => {
+                  void loadCourses(activeCourseId || undefined);
+                }}
               />
             )}
 
@@ -1134,6 +1189,10 @@ export default function App() {
                 canManageCourse={Boolean(activeCourse.canManage)}
                 onCourseUpdated={(updated) => {
                   setCourses((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+                }}
+                onOpenImportFromMaterial={(materialId) => {
+                  setImportMaterialId(materialId || null);
+                  setActiveTab('question_import');
                 }}
               />
             )}

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -172,6 +172,7 @@ export const GlobalAiTeacher: React.FC<{
     isDraggingWindow,
     resetWindow,
     toggleFullscreenFromHeader,
+    clearStalePanelInlineStyles,
     handleWindowDragStart,
     handleHeaderDoubleClick,
     createResizeStartHandler,
@@ -230,6 +231,10 @@ export const GlobalAiTeacher: React.FC<{
   const listAbortRef = useRef<AbortController | null>(null);
   const listSeqRef = useRef<number>(0);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const messagesScrollRef = useRef<HTMLDivElement | null>(null);
+  const isAtBottomRef = useRef<boolean>(true);
+  const scrollRatioRef = useRef<number>(1);
+  const [panelContentWidth, setPanelContentWidth] = useState<number>(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -366,9 +371,60 @@ export const GlobalAiTeacher: React.FC<{
     return messages.reduce((acc, m) => acc + Number(m.usageSummary?.totalTokens || 0), 0);
   }, [messages]);
 
+  const handleMessagesScroll = useCallback(() => {
+    const el = messagesScrollRef.current;
+    if (!el) return;
+    const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+    const distFromBottom = maxScroll - el.scrollTop;
+    isAtBottomRef.current = distFromBottom <= 56;
+    scrollRatioRef.current = maxScroll > 0 ? el.scrollTop / maxScroll : 1;
+  }, []);
+
+  // Re-sync inline geometry and preserve scroll position cleanly across floating / docked / fullscreen switches
+  useLayoutEffect(() => {
+    if (!teacherOpen) return;
+    clearStalePanelInlineStyles(layout, isMobile);
+    const scroller = messagesScrollRef.current;
+    if (!scroller) return;
+    const restoreScroll = () => {
+      const el = messagesScrollRef.current;
+      if (!el) return;
+      const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+      if (isAtBottomRef.current) {
+        el.scrollTop = maxScroll;
+      } else {
+        el.scrollTop = Math.round(scrollRatioRef.current * maxScroll);
+      }
+    };
+    restoreScroll();
+    const rafId = window.requestAnimationFrame(restoreScroll);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [teacherOpen, layout, isMobile, clearStalePanelInlineStyles]);
+
+  // Observe message viewport size changes so Markdown tables, KaTeX, code & Mermaid reflow cleanly
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [messages.length, streamingText, pendingConfirmations.length]);
+    if (!teacherOpen || historyOpen) return;
+    const scroller = messagesScrollRef.current;
+    if (!scroller || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      const nextW = Math.round(entry.contentRect.width);
+      setPanelContentWidth((prev) => (Math.abs(prev - nextW) > 8 ? nextW : prev));
+      const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+      if (isAtBottomRef.current) {
+        scroller.scrollTop = maxScroll;
+      }
+    });
+    ro.observe(scroller);
+    return () => ro.disconnect();
+  }, [teacherOpen, historyOpen, layout]);
+
+  useEffect(() => {
+    if (isAtBottomRef.current) {
+      messagesEndRef.current?.scrollIntoView({ behavior: streaming ? 'auto' : 'smooth', block: 'end' });
+    }
+  }, [messages.length, streamingText, pendingConfirmations.length, streaming]);
 
   const handleSelectTeacher = async (providerId: AiProviderId, model?: string) => {
     const teacher = teachersState?.teachers.find((t) => t.providerId === providerId);
@@ -796,10 +852,11 @@ export const GlobalAiTeacher: React.FC<{
   }, [effectiveContext.questionId]);
 
   const isDesktopFloating = layout === 'floating' && !isMobile;
+  const isFullscreenLayout = layout === 'fullscreen';
 
   const panelClasses = useMemo(() => {
     if (layout === 'fullscreen') {
-      return 'fixed inset-3 sm:inset-5 z-[68] rounded-2xl border border-slate-200 bg-white shadow-2xl flex flex-col overflow-hidden';
+      return 'fixed inset-3 sm:inset-5 z-[68] w-auto h-auto rounded-2xl border border-slate-200 bg-white shadow-2xl flex flex-col overflow-hidden';
     }
     if (layout === 'docked' && !isMobile) {
       return 'fixed top-0 right-0 bottom-0 z-[68] border-l border-slate-200 bg-white shadow-2xl flex flex-col overflow-hidden max-w-[100vw]';
@@ -1110,7 +1167,12 @@ export const GlobalAiTeacher: React.FC<{
             <div className="flex items-center gap-1.5 min-w-0">
               <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500" />
               <span className="text-slate-500 shrink-0">{contextLocked ? '已锁定：' : '正在查看：'}</span>
-              <span className="font-semibold text-slate-800 truncate max-w-[175px]" title={contextDisplayLabel}>
+              <span
+                className={`font-semibold text-slate-800 truncate ${
+                  isFullscreenLayout ? 'max-w-[42vw]' : 'max-w-[175px]'
+                }`}
+                title={contextDisplayLabel}
+              >
                 {contextDisplayLabel}
               </span>
               <button
@@ -1287,7 +1349,16 @@ export const GlobalAiTeacher: React.FC<{
             </div>
           ) : (
             /* Main Chat Message Area */
-            <div className="flex-1 overflow-y-auto px-3 py-3 space-y-3 bg-slate-50/40">
+            <div
+              ref={messagesScrollRef}
+              onScroll={handleMessagesScroll}
+              data-testid="global-ai-messages"
+              data-content-width={panelContentWidth}
+              className={`flex-1 min-h-0 w-full overflow-y-auto overflow-x-hidden bg-slate-50/40 ${
+                isFullscreenLayout ? 'px-5 sm:px-8 py-5' : 'px-3 py-3'
+              }`}
+            >
+              <div className={`w-full min-w-0 ${isFullscreenLayout ? 'space-y-4' : 'space-y-3'}`}>
               {messages.length === 0 && !streaming && (
                 <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-3">
                   <div className="flex items-center gap-2.5">
@@ -1327,12 +1398,20 @@ export const GlobalAiTeacher: React.FC<{
                 );
 
                 return (
-                  <div key={m.id} className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}>
+                  <div
+                    key={m.id}
+                    data-testid={isUser ? 'ai-msg-user' : 'ai-msg-assistant'}
+                    className={`flex flex-col w-full min-w-0 ${isUser ? 'items-end' : 'items-stretch'}`}
+                  >
                     <div
-                      className={`max-w-[94%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed shadow-2xs ${
+                      className={`min-w-0 rounded-2xl shadow-2xs leading-relaxed ${
+                        isFullscreenLayout ? 'px-5 py-3.5 text-[13px]' : 'px-3.5 py-2.5 text-xs'
+                      } ${
                         isUser
-                          ? 'bg-indigo-600 text-white rounded-br-sm'
-                          : 'bg-white border border-slate-200 text-slate-800 rounded-bl-sm w-full'
+                          ? `bg-indigo-600 text-white rounded-br-sm ${
+                              isFullscreenLayout ? 'max-w-[min(80%,52rem)]' : 'max-w-[92%]'
+                            }`
+                          : 'bg-white border border-slate-200 text-slate-800 rounded-bl-sm w-full max-w-full'
                       }`}
                     >
                       {!isUser && (
@@ -1632,7 +1711,12 @@ export const GlobalAiTeacher: React.FC<{
 
               {/* Active Streaming Bubble */}
               {streaming && (
-                <div className="rounded-2xl border border-indigo-200 bg-white px-3.5 py-2.5 text-xs shadow-2xs space-y-2">
+                <div
+                  data-testid="ai-msg-streaming"
+                  className={`w-full max-w-full min-w-0 rounded-2xl border border-indigo-200 bg-white shadow-2xs space-y-2 ${
+                    isFullscreenLayout ? 'px-5 py-3.5 text-[13px]' : 'px-3.5 py-2.5 text-xs'
+                  }`}
+                >
                   <div className="flex items-center justify-between text-[10px] text-indigo-700 font-bold">
                     <span className="inline-flex items-center gap-1.5">
                       <Loader2 className="h-3 w-3 animate-spin" /> {currentTeacherInfo?.displayName || badge.label} 正在思考与解答...
@@ -1709,12 +1793,18 @@ export const GlobalAiTeacher: React.FC<{
               )}
 
               <div ref={messagesEndRef} />
+              </div>
             </div>
           )}
 
           {/* Composer Area */}
           {!historyOpen && (
-            <div data-ai-composer="true" className="border-t border-slate-200 bg-white p-2.5 space-y-2 shrink-0">
+            <div
+              data-ai-composer="true"
+              className={`border-t border-slate-200 bg-white space-y-2 shrink-0 w-full ${
+                isFullscreenLayout ? 'px-5 sm:px-8 py-3' : 'p-2.5'
+              }`}
+            >
               {/* Cancellable Quoted Text */}
               {quotedText && (
                 <div className="flex items-start justify-between gap-2 rounded-xl border border-indigo-200 bg-indigo-50/70 px-2.5 py-1.5 text-[11px] text-indigo-900">

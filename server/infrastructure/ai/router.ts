@@ -16,6 +16,7 @@ import { geminiProviderAdapter } from './providers/gemini.ts';
 import {
   sanitizeProviderError,
   type AiProviderAdapter,
+  type ProviderThinkingOptions,
   type ResolvedProviderRuntime,
   type UnifiedChatMessage,
   type UnifiedProviderResponse,
@@ -36,6 +37,7 @@ export interface UnifiedInvokeOptions {
   temperature?: number;
   maxTokens?: number;
   jsonMode?: boolean;
+  thinking?: ProviderThinkingOptions;
   tools?: UnifiedToolDefinition[];
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -142,6 +144,7 @@ export async function invokeUnifiedChat(
           temperature: options?.temperature,
           maxTokens: options?.maxTokens,
           jsonMode: options?.jsonMode,
+          thinking: options?.thinking,
           tools: options?.tools,
           timeoutMs: options?.timeoutMs,
           signal: options?.signal,
@@ -312,6 +315,7 @@ export async function invokeUnifiedStream(
           temperature: options?.temperature,
           maxTokens: options?.maxTokens,
           jsonMode: options?.jsonMode,
+          thinking: options?.thinking,
           tools: options?.tools,
           timeoutMs: options?.timeoutMs,
           signal: options?.signal,

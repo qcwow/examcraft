@@ -30,6 +30,7 @@ interface CourseLibraryViewProps {
   onRefreshShelf: (selectCourseId?: string) => Promise<void> | void;
   onOpenCreateCourse: () => void;
   onOpenCourse: (courseId: string) => void;
+  onOpenImport?: (courseId: string) => void;
 }
 
 const VIS_BADGE: Record<string, { label: string; cls: string; icon: React.ReactNode }> = {
@@ -44,6 +45,7 @@ export const CourseLibraryView: React.FC<CourseLibraryViewProps> = ({
   onRefreshShelf,
   onOpenCreateCourse,
   onOpenCourse,
+  onOpenImport,
 }) => {
   const [data, setData] = useState<CourseLibraryResponse | null>(null);
   const [archivedCourses, setArchivedCourses] = useState<Course[]>([]);
@@ -737,9 +739,23 @@ export const CourseLibraryView: React.FC<CourseLibraryViewProps> = ({
                   </p>
                 )}
               </div>
-              <button onClick={() => setPreview(null)} className="rounded-lg p-1 text-slate-400 hover:bg-slate-100">
-                <X className="h-4 w-4" />
-              </button>
+              <div className="flex items-center gap-1.5">
+                {preview && onOpenImport && (
+                  <button
+                    onClick={() => {
+                      const cid = preview.course.id;
+                      setPreview(null);
+                      onOpenImport(cid);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-bold text-white hover:bg-emerald-700"
+                  >
+                    <Plus className="h-3.5 w-3.5" /> 贡献题目
+                  </button>
+                )}
+                <button onClick={() => setPreview(null)} className="rounded-lg p-1 text-slate-400 hover:bg-slate-100">
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
             </div>
             {loadingPreview || !preview ? (
               <div className="p-10 flex items-center justify-center text-sm text-slate-400">

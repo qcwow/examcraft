@@ -329,11 +329,11 @@ const MermaidBlockInner: React.FC<MermaidBlockProps> = ({ code, debounceMs = 0 }
         {/* Scrollable Inline Viewport */}
         <div
           onClick={openFullscreen}
-          className="cursor-zoom-in overflow-auto p-4 sm:p-5 bg-white max-h-[460px]"
+          className="cursor-zoom-in overflow-auto p-4 sm:p-5 bg-white max-h-[460px] w-full"
           title="点击全屏放大查看"
         >
           <div
-            className="inline-block origin-top-left transition-transform duration-150"
+            className="inline-block min-w-0 max-w-full origin-top-left transition-transform duration-150 [&_svg]:max-w-full [&_svg]:h-auto"
             style={{ transform: `scale(${inlineScale})` }}
             dangerouslySetInnerHTML={{ __html: svg }}
           />
@@ -480,6 +480,15 @@ export const RichContent: React.FC<RichContentProps> = React.memo(
 
     const components = useMemo<NonNullable<Parameters<typeof ReactMarkdown>[0]['components']>>(
       () => ({
+        table({ children, ...props }) {
+          return (
+            <div className="my-3 w-full overflow-x-auto">
+              <table className="w-full" {...props}>
+                {children}
+              </table>
+            </div>
+          );
+        },
         img({ src, alt, ...props }) {
           if (!src) return null;
           return (
@@ -533,7 +542,7 @@ export const RichContent: React.FC<RichContentProps> = React.memo(
     );
 
     return (
-      <div className={`markdown-body ${className}`}>
+      <div className={`markdown-body w-full min-w-0 max-w-none ${className}`}>
         <ReactMarkdown
           remarkPlugins={REMARK_PLUGINS}
           rehypePlugins={REHYPE_PLUGINS}
