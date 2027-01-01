@@ -14,7 +14,13 @@ import {
 import { drillApi } from '../features/drill';
 import { examApi } from '../features/exam';
 import { mistakesApi } from '../features/mistakes';
-import { useAiPageContext, useRegisterAiPageContext } from '../features/ai-agent';
+import {
+  buildMistakeQuestionContext,
+  buildMistakesOverviewContext,
+  useAiPageContext,
+  useRegisterAiPageContext,
+  useRegisterQuestionContextResolver,
+} from '../features/ai-agent';
 import {
   ERROR_CATEGORY_LABELS,
   QUESTION_TYPE_META,
@@ -58,15 +64,35 @@ export const MistakesView: React.FC<MistakesViewProps> = ({
   const [msg, setMsg] = useState('');
   const { openTeacher } = useAiPageContext();
 
-  useRegisterAiPageContext({
-    pageId: 'mistakes',
-    pageTitle: '错题与间隔复测',
-    courseId: course.id,
-    courseName: course.name,
-    questionId: records[0]?.questionId || null,
-    answerRevealed: true,
-    currentAction: `查看错题本（当前筛选 ${records.length} 道错题）`,
-  });
+  const buildContextForMistakeId = (qid: string) => {
+    const idx = records.findIndex((r) => r.question.id === qid || r.questionId === qid);
+    if (idx < 0) return null;
+    const m = records[idx];
+    return buildMistakeQuestionContext({
+      courseId: course.id,
+      courseName: course.name,
+      questionId: m.question.id,
+      chapterId: m.question.chapterId || null,
+      index: idx + 1,
+      total: records.length,
+      lastUserAnswer: m.lastUserAnswer || null,
+      errorCategoryLabel: ERROR_CATEGORY_LABELS[m.errorCategory] || m.errorCategory,
+      errorReason: editingReason[m.id] ?? m.errorReason ?? '',
+      typeLabel: QUESTION_TYPE_META[m.question.type]?.label || m.question.type,
+    });
+  };
+
+  // Do NOT default to records[0] when user has not explicitly selected a mistake!
+  useRegisterAiPageContext(
+    buildMistakesOverviewContext({
+      courseId: course.id,
+      courseName: course.name,
+      count: records.length,
+    })
+  );
+
+  // Unified resolver shared by both "问私人老师" button and GlobalSelectionPopover text selection
+  useRegisterQuestionContextResolver(buildContextForMistakeId);
 
   const loadMistakes = () => {
     mistakesApi
@@ -431,20 +457,8 @@ export const MistakesView: React.FC<MistakesViewProps> = ({
                     data-testid="mistake-ask-teacher-btn"
                     onClick={() =>
                       openTeacher({
-                        pageContextOverride: {
-                          pageId: 'mistakes',
-                          pageTitle: '错题与间隔复测',
-                          courseId: course.id,
-                          courseName: course.name,
-                          questionId: m.question.id,
-                          questionIndex: mIdx + 1,
-                          questionTotal: records.length,
-                          userAnswerDraft: m.lastUserAnswer || null,
-                          answerRevealed: true,
-                          currentAction: m.errorReason
-                            ? `错题精讲（已记录错因：${m.errorReason.slice(0, 80)}）`
-                            : `错题精讲 · ${QUESTION_TYPE_META[m.question.type]?.label || m.question.type}`,
-                        },
+                        targetQuestionId: m.question.id,
+                        pageContextOverride: buildContextForMistakeId(m.question.id) || undefined,
                       })
                     }
                     className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-indigo-700"

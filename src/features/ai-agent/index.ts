@@ -3,8 +3,19 @@ export {
   PageContextProvider,
   useAiPageContext,
   useRegisterAiPageContext,
+  useRegisterQuestionContextResolver,
   type OpenTeacherRequest,
+  type QuestionContextResolver,
 } from './context/PageContextProvider';
+export {
+  QUESTION_SCOPED_CONTEXT_KEYS,
+  mergeCleanPageContextPatch,
+  buildMistakesOverviewContext,
+  buildMistakeQuestionContext,
+  buildDrillQuestionContext,
+  buildSpecialtyQuestionContext,
+  buildMockExamQuestionContext,
+} from './utils/pageContextBuilder';
 export { GlobalAiTeacher } from './components/GlobalAiTeacher';
 export { GlobalSelectionPopover } from './components/GlobalSelectionPopover';
 export { useFloatingWindow } from './hooks/useFloatingWindow';

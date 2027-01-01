@@ -50,7 +50,12 @@ import { MissingImageNotice, QuestionMedia } from '../shared/components/Question
 import { AnswerPhoto, ReferenceDiagram } from './AnswerMedia';
 import { QuestionVerifyBar } from './QuestionVerifyBar';
 import { MaterialAnalysisInput, MaterialSubScoresView } from './MaterialAnalysisSection';
-import { useAiPageContext, useRegisterAiPageContext } from '../features/ai-agent';
+import {
+  buildMockExamQuestionContext,
+  useAiPageContext,
+  useRegisterAiPageContext,
+  useRegisterQuestionContextResolver,
+} from '../features/ai-agent';
 
 interface MockExamViewProps {
   course: Course;
@@ -733,6 +738,30 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
     updateAnswer(itemId, Array.from(cur).sort().join(''));
   };
 
+  const buildContextForMockQuestion = (qid: string) => {
+    if (!activeExam) return null;
+    const idx = activeExam.items.findIndex((it) => it.questionId === qid || it.question.id === qid);
+    if (idx < 0) return null;
+    const item = activeExam.items[idx];
+    return buildMockExamQuestionContext({
+      courseId: course.id,
+      courseName: course.name,
+      examId: activeExam.id,
+      examTitle: activeExam.title,
+      examStatus: activeExam.status,
+      questionId: item.questionId,
+      chapterId: item.question.chapterId || null,
+      index: idx + 1,
+      total: activeExam.items.length,
+      userAnswerDraft: item.userAnswer || localAnswers[item.id] || null,
+      userImageData: item.userImageData || photos[item.id] || null,
+      typeLabel: QUESTION_TYPE_META[item.question.type]?.label || item.question.type,
+      isCorrect: item.isCorrect,
+      earnedScore: item.earnedScore,
+      maxScore: item.maxScore,
+    });
+  };
+
   useRegisterAiPageContext({
     pageId: 'mock',
     pageTitle: '整套模拟考试',
@@ -740,12 +769,16 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
     courseName: course.name,
     examId: activeExam?.id || null,
     examStatus: activeExam?.status || null,
+    questionId: null,
+    answerRevealed: false,
     currentAction: activeExam
       ? activeExam.status === 'in_progress'
         ? `正在进行正式模考：${activeExam.title}`
         : `查看模考成绩与解析：${activeExam.title}`
       : '模拟考试列表与组卷',
   });
+
+  useRegisterQuestionContextResolver(buildContextForMockQuestion);
 
   const publishGuardModal = publishGuard ? (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs">
@@ -1538,20 +1571,8 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
                           data-testid="mock-ask-teacher-btn"
                           onClick={() =>
                             openTeacher({
-                              pageContextOverride: {
-                                pageId: 'mock',
-                                pageTitle: '模拟考复盘',
-                                courseId: course.id,
-                                courseName: course.name,
-                                examId: activeExam.id,
-                                examStatus: activeExam.status,
-                                questionId: item.questionId,
-                                questionIndex: idx + 1,
-                                questionTotal: activeExam.items.length,
-                                userAnswerDraft: item.userAnswer || localAnswers[item.id] || null,
-                                answerRevealed: true,
-                                currentAction: `复盘模拟卷第 ${idx + 1} 题（${QUESTION_TYPE_META[q.type]?.label || q.type}）`,
-                              },
+                              targetQuestionId: item.questionId,
+                              pageContextOverride: buildContextForMockQuestion(item.questionId) || undefined,
                             })
                           }
                           className="no-print inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-indigo-700"

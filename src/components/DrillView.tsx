@@ -45,7 +45,12 @@ import {
   useDrillPersistence,
   useSkimMode,
 } from '../features/drill';
-import { useAiPageContext, useRegisterAiPageContext } from '../features/ai-agent';
+import {
+  buildDrillQuestionContext,
+  useAiPageContext,
+  useRegisterAiPageContext,
+  useRegisterQuestionContextResolver,
+} from '../features/ai-agent';
 import {
   QUESTION_TYPE_META,
   type ChapterSummary,
@@ -630,39 +635,62 @@ export const DrillView: React.FC<DrillViewProps> = ({
     coordinatorRef,
   ]);
 
-  // Register live page context for Global AI Private Teacher
+  const buildContextForDrillQuestion = (qId: string, customAction?: string) => {
+    const idx = filteredQuestions.findIndex((item) => item.id === qId);
+    const q = idx >= 0 ? filteredQuestions[idx] : currentQ?.id === qId ? currentQ : null;
+    if (!q) return null;
+    const isCurrent = currentQ?.id === q.id;
+    const qIndex = idx >= 0 ? idx + 1 : activeIdx + 1;
+    const qRes = results[q.id];
+    const qAns = answers[q.id] || '';
+    const qPhoto = photos[q.id] || '';
+    const skimRec = skim.records[q.id];
+    const qSkimStage = isCurrent
+      ? skim.currentStage
+      : skimRec?.answerRevealed
+        ? 3
+        : Number(skimRec?.maxHintLevel || 0);
+    const revealed = isSkimMode
+      ? Boolean(skimRec?.answerRevealed || (isCurrent && skim.currentStage >= 3))
+      : Boolean(qRes || (isCurrent && previewAnswer));
+
+    return buildDrillQuestionContext({
+      courseId: course.id,
+      courseName: course.name,
+      questionId: q.id,
+      chapterId: q.chapterId || (filterChapter !== 'all' ? filterChapter : null),
+      index: qIndex,
+      total: filteredQuestions.length,
+      isSkimMode,
+      skimStage: qSkimStage,
+      userAnswerDraft: isSkimMode ? null : qAns || null,
+      userImageData: isSkimMode ? null : qPhoto || null,
+      answerRevealed: revealed,
+      customAction,
+    });
+  };
+
+  // Register live page context for Global AI Private Teacher (unified with button + selection)
   useRegisterAiPageContext(
     currentQ
-      ? {
-          pageId: 'drill',
-          pageTitle: isSkimMode ? '专项刷题 · 看刷模式' : '专项题型刷题',
-          courseId: course.id,
-          courseName: course.name,
-          chapterId: currentQ.chapterId || (filterChapter !== 'all' ? filterChapter : null),
-          questionId: currentQ.id,
-          questionIndex: activeIdx + 1,
-          questionTotal: filteredQuestions.length,
-          userAnswerDraft: isSkimMode ? null : currentAns || null,
-          answerRevealed: isSkimMode ? skim.currentStage >= 3 : Boolean(currentRes || previewAnswer),
-          currentAction: isSkimMode
-            ? skim.currentStage >= 3
-              ? '看刷模式：查看完整解析'
-              : skim.currentStage > 0
-                ? `看刷模式：已查看第 ${skim.currentStage} 级提示`
-                : '看刷模式：快速阅题思考中'
-            : currentRes
-              ? '查看判卷解析'
-              : '正在作答题目',
-        }
+      ? buildContextForDrillQuestion(currentQ.id)
       : {
           pageId: 'drill',
           pageTitle: isSkimMode ? '专项刷题 · 看刷模式' : '专项题型刷题',
           courseId: course.id,
           courseName: course.name,
+          chapterId: null,
           questionId: null,
+          questionIndex: null,
+          questionTotal: filteredQuestions.length,
+          userAnswerDraft: null,
+          userImageData: null,
+          answerRevealed: false,
           currentAction: '浏览题目列表',
         }
   );
+
+  useRegisterQuestionContextResolver((qid) => buildContextForDrillQuestion(qid));
 
   // Draft update helper (monotonic per-question edit sequence via coordinator!)
   const updateDraftAnswer = useCallback(
@@ -1654,7 +1682,10 @@ export const DrillView: React.FC<DrillViewProps> = ({
       ) : (
         <div className={immersiveMode ? 'mx-auto max-w-[1440px] flex flex-col lg:flex-row gap-4 items-start' : 'flex flex-col lg:flex-row gap-4 items-start'}>
           {/* Active Question Card */}
-          <div className="flex-1 min-w-0 w-full rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 space-y-5 shadow-xs">
+          <div
+            data-qid={currentQ?.id || undefined}
+            className="flex-1 min-w-0 w-full rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 space-y-5 shadow-xs"
+          >
             {currentQ && (
               <>
                 <div className="flex items-center justify-between border-b border-slate-100 pb-3">
@@ -1719,21 +1750,14 @@ export const DrillView: React.FC<DrillViewProps> = ({
                       data-testid="drill-ask-teacher-btn"
                       onClick={() =>
                         openTeacher({
-                          pageContextOverride: {
-                            pageId: 'drill',
-                            pageTitle: isSkimMode ? '专项刷题 · 看刷模式' : '专项题型刷题',
-                            courseId: course.id,
-                            courseName: course.name,
-                            chapterId: currentQ.chapterId || (filterChapter !== 'all' ? filterChapter : null),
-                            questionId: currentQ.id,
-                            questionIndex: activeIdx + 1,
-                            questionTotal: filteredQuestions.length,
-                            userAnswerDraft: isSkimMode ? null : currentAns || null,
-                            answerRevealed: isSkimMode ? skim.currentStage >= 3 : Boolean(currentRes || previewAnswer),
-                            currentAction: currentRes?.aiFeedbackMarkdown
-                              ? `复盘第 ${activeIdx + 1} 题批改与解析`
-                              : `请私人老师讲解第 ${activeIdx + 1} 题`,
-                          },
+                          targetQuestionId: currentQ.id,
+                          pageContextOverride:
+                            buildContextForDrillQuestion(
+                              currentQ.id,
+                              currentRes?.aiFeedbackMarkdown
+                                ? `复盘第 ${activeIdx + 1} 题批改与解析`
+                                : `请私人老师讲解第 ${activeIdx + 1} 题`
+                            ) || undefined,
                         })
                       }
                       className="inline-flex items-center gap-1 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 px-2.5 py-1 text-xs font-bold transition"
@@ -1836,19 +1860,12 @@ export const DrillView: React.FC<DrillViewProps> = ({
                     }}
                     onOpenAiTutor={() =>
                       openTeacher({
-                        pageContextOverride: {
-                          pageId: 'drill',
-                          pageTitle: '专项刷题 · 看刷模式',
-                          courseId: course.id,
-                          courseName: course.name,
-                          chapterId: currentQ.chapterId || null,
-                          questionId: currentQ.id,
-                          questionIndex: activeIdx + 1,
-                          questionTotal: filteredQuestions.length,
-                          userAnswerDraft: null,
-                          answerRevealed: skim.currentStage >= 3,
-                          currentAction: `看刷模式请私人老师讲解第 ${activeIdx + 1} 题`,
-                        },
+                        targetQuestionId: currentQ.id,
+                        pageContextOverride:
+                          buildContextForDrillQuestion(
+                            currentQ.id,
+                            `看刷模式请私人老师讲解第 ${activeIdx + 1} 题`
+                          ) || undefined,
                       })
                     }
                     onOpenNotes={() => openRightTab('notes')}
@@ -2123,19 +2140,12 @@ export const DrillView: React.FC<DrillViewProps> = ({
                     }}
                     onOpenAiTutor={() =>
                       openTeacher({
-                        pageContextOverride: {
-                          pageId: 'drill',
-                          pageTitle: '专项题型刷题',
-                          courseId: course.id,
-                          courseName: course.name,
-                          chapterId: currentQ.chapterId || null,
-                          questionId: currentQ.id,
-                          questionIndex: activeIdx + 1,
-                          questionTotal: filteredQuestions.length,
-                          userAnswerDraft: currentAns || null,
-                          answerRevealed: Boolean(currentRes || previewAnswer),
-                          currentAction: `追问第 ${activeIdx + 1} 题解析与思路`,
-                        },
+                        targetQuestionId: currentQ.id,
+                        pageContextOverride:
+                          buildContextForDrillQuestion(
+                            currentQ.id,
+                            `追问第 ${activeIdx + 1} 题解析与思路`
+                          ) || undefined,
                       })
                     }
                     onOpenNotes={() => openRightTab('notes')}

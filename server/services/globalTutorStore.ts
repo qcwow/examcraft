@@ -261,19 +261,35 @@ export function getGlobalConversationOwned(userId: string, conversationId: strin
     const msgCnt = db
       .prepare('SELECT COUNT(*) AS c FROM question_ai_messages WHERE conversation_id = ?')
       .get(realId) as { c: number };
+    const legCourseId = row.course_id ? String(row.course_id) : null;
+    const legQuestionId = row.question_id ? String(row.question_id) : null;
+    const legCourseName = legCourseId
+      ? ((db.prepare('SELECT name FROM courses WHERE id = ?').get(legCourseId) as { name?: string } | undefined)?.name ?? null)
+      : null;
+    const legLockedContext: AiPageContext | null = legQuestionId
+      ? {
+          pageId: 'drill',
+          pageTitle: '历史题目对话归档',
+          courseId: legCourseId,
+          courseName: legCourseName,
+          questionId: legQuestionId,
+          answerRevealed: true,
+          currentAction: '查看历史题目AI对话归档（只读）',
+        }
+      : null;
     return {
       id: conversationId,
       userId: String(row.user_id),
-      courseId: row.course_id ? String(row.course_id) : null,
-      questionId: row.question_id ? String(row.question_id) : null,
+      courseId: legCourseId,
+      questionId: legQuestionId,
       chapterId: null,
       pageId: 'drill',
       providerId: 'deepseek',
       model: '',
       title: `[题目历史] ${String(row.title || '题目追问')}`,
       isPinned: false,
-      contextLocked: true,
-      lockedContext: null,
+      contextLocked: Boolean(legLockedContext),
+      lockedContext: legLockedContext,
       summaryText: String(row.summary_text || ''),
       totalTokens: 0,
       messageCount: Number(msgCnt?.c || 0),
@@ -403,11 +419,8 @@ export function updateGlobalConversation(
 
 export function deleteGlobalConversation(userId: string, conversationId: string): void {
   if (conversationId.startsWith('legacy_q:')) {
-    const realId = conversationId.slice('legacy_q:'.length);
-    withDbRetry(() => {
-      db.prepare('DELETE FROM question_ai_conversations WHERE id = ? AND user_id = ?').run(realId, userId);
-    });
-    return;
+    getGlobalConversationOwned(userId, conversationId);
+    throw new HttpError(400, '历史题目对话为只读归档，禁止删除历史记录', 'LEGACY_READONLY');
   }
   getGlobalConversationOwned(userId, conversationId);
   withDbRetry(() => {
@@ -466,6 +479,39 @@ export function listGlobalMessages(userId: string, conversationId: string, limit
 }
 
 export function getGlobalMessageOwned(userId: string, messageId: string): GlobalMessageRecord {
+  if (messageId.startsWith('legacy_m:')) {
+    const realId = messageId.slice('legacy_m:'.length);
+    const row = db
+      .prepare('SELECT * FROM question_ai_messages WHERE id = ? AND user_id = ?')
+      .get(realId, userId) as Record<string, unknown> | undefined;
+    if (!row) {
+      throw new HttpError(404, '历史消息不存在或无权限访问', 'NOT_FOUND');
+    }
+    return {
+      id: messageId,
+      conversationId: `legacy_q:${String(row.conversation_id)}`,
+      userId: String(row.user_id),
+      role: row.role === 'user' ? 'user' : 'assistant',
+      content: String(row.content || ''),
+      providerId: 'deepseek',
+      model: '',
+      teachingMode: String(row.mode || 'detailed'),
+      quotedText: String(row.quoted_text || ''),
+      contextSnapshot: null,
+      attachments: [],
+      toolCalls: [],
+      uiActions: [],
+      usageLogId: row.usage_log_id ? String(row.usage_log_id) : null,
+      usageSummary: row.usage_summary_json
+        ? safeJsonParse<GlobalMessageRecord['usageSummary']>(String(row.usage_summary_json), null)
+        : null,
+      isBookmarked: Boolean(row.is_bookmarked),
+      addedToNote: Boolean(row.added_to_note),
+      status: 'completed',
+      createdAt: String(row.created_at),
+    };
+  }
+
   const row = db
     .prepare('SELECT * FROM ai_messages WHERE id = ? AND user_id = ?')
     .get(messageId, userId) as Record<string, unknown> | undefined;
@@ -551,6 +597,20 @@ export function appendGlobalMessage(params: {
 }
 
 export function toggleBookmarkGlobalMessage(userId: string, messageId: string): { isBookmarked: boolean } {
+  if (messageId.startsWith('legacy_m:')) {
+    const realId = messageId.slice('legacy_m:'.length);
+    const msg = getGlobalMessageOwned(userId, messageId);
+    const next = !msg.isBookmarked;
+    withDbRetry(() => {
+      db.prepare('UPDATE question_ai_messages SET is_bookmarked = ? WHERE id = ? AND user_id = ?').run(
+        next ? 1 : 0,
+        realId,
+        userId
+      );
+    });
+    return { isBookmarked: next };
+  }
+
   const msg = getGlobalMessageOwned(userId, messageId);
   const next = !msg.isBookmarked;
   withDbRetry(() => {
@@ -568,6 +628,7 @@ export function addGlobalMessageToPersonalNote(userId: string, messageId: string
   noteMarkdown: string;
   updatedAt: string;
 } {
+  const isLegacy = messageId.startsWith('legacy_m:');
   const msg = getGlobalMessageOwned(userId, messageId);
   const conv = getGlobalConversationOwned(userId, msg.conversationId);
   const courseId = msg.contextSnapshot?.courseId || conv.courseId;
@@ -604,7 +665,9 @@ export function addGlobalMessageToPersonalNote(userId: string, messageId: string
       'general');
 
   const snippet = msg.content.slice(0, 2500).trim();
-  const header = `**[AI 老师笔记 · ${msg.providerId || 'AI'} ${msg.model || ''}]**`;
+  const header = isLegacy
+    ? '**[历史题目 AI 助教笔记]**'
+    : `**[AI 老师笔记 · ${msg.providerId || 'AI'} ${msg.model || ''}]**`;
 
   const saved = upsertBookmarkForUser(userId, {
     courseId: effectiveCourseId,
@@ -616,7 +679,12 @@ export function addGlobalMessageToPersonalNote(userId: string, messageId: string
   });
 
   withDbRetry(() => {
-    db.prepare('UPDATE ai_messages SET added_to_note = 1 WHERE id = ? AND user_id = ?').run(messageId, userId);
+    if (isLegacy) {
+      const realId = messageId.slice('legacy_m:'.length);
+      db.prepare('UPDATE question_ai_messages SET added_to_note = 1 WHERE id = ? AND user_id = ?').run(realId, userId);
+    } else {
+      db.prepare('UPDATE ai_messages SET added_to_note = 1 WHERE id = ? AND user_id = ?').run(messageId, userId);
+    }
   });
 
   return {
@@ -673,6 +741,27 @@ export function checkActiveFormalMockExam(
         examId: row.id,
         title: row.title,
         reason: `当前正在进行正式模拟考试「${row.title}」，交卷前禁止提供试题答案与解题提示，仅可回答系统使用帮助。`,
+      };
+    }
+  }
+
+  // 3. Even if client navigated to another tab or omitted examId/pageId, block if questionId belongs to an active formal mock exam of this user
+  if (pageContext?.questionId) {
+    const activeByQuestion = db
+      .prepare(
+        `SELECT e.id, e.title
+         FROM exams e
+         JOIN exam_items ei ON ei.exam_id = e.id
+         WHERE e.user_id = ? AND e.mode = 'mock_exam' AND e.status = 'in_progress' AND ei.question_id = ?
+         ORDER BY e.started_at DESC LIMIT 1`
+      )
+      .get(userId, pageContext.questionId) as { id: string; title: string } | undefined;
+    if (activeByQuestion) {
+      return {
+        locked: true,
+        examId: activeByQuestion.id,
+        title: activeByQuestion.title,
+        reason: `当前正在进行正式模拟考试「${activeByQuestion.title}」，交卷前禁止提供试题答案与解题提示，仅可回答系统使用帮助。`,
       };
     }
   }
@@ -780,9 +869,11 @@ export function hydratePageContextForUser(
         .get(user.id, ctx.questionId) as Record<string, unknown> | undefined;
 
       if (latestAttempt) {
-        // If user already submitted an attempt (outside active exam), answer is revealed unless explicitly hidden
-        if (ctx.answerRevealed !== false) answerRevealedServer = true;
-        if (latestAttempt.user_image_data) {
+        // Respect explicit false (e.g. Round 2 unanswered or Skim stage < 3) so older rounds NEVER spoil current unanswered questions.
+        if (ctx.answerRevealed !== false) {
+          answerRevealedServer = true;
+        }
+        if (answerRevealedServer && latestAttempt.user_image_data) {
           questionUserImageData = String(latestAttempt.user_image_data);
         }
       }
@@ -815,7 +906,7 @@ export function hydratePageContextForUser(
       if (ctx.userAnswerDraft) {
         parts.push(`用户当前草稿作答：${ctx.userAnswerDraft.slice(0, 1200)}`);
       }
-      if (latestAttempt) {
+      if (latestAttempt && answerRevealedServer) {
         parts.push(
           `用户最近提交作答：${String(latestAttempt.user_answer || '(图片或空)').slice(0, 1200)} | 判定：${
             Number(latestAttempt.is_correct) === 1 ? '正确' : '错误/部分得分'

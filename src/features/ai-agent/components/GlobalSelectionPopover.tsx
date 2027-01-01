@@ -7,7 +7,7 @@ interface PopoverState {
   text: string;
   x: number;
   y: number;
-  questionId?: string | null;
+  questionId: string | null;
 }
 
 const SELECTION_ACTIONS: Array<{
@@ -25,6 +25,12 @@ const SELECTION_ACTIONS: Array<{
   { id: 'diagram', label: '画图解释', prompt: '请用清晰的流程图、结构图或对比表格帮我图解选中的内容。', mode: 'diagram', autoSend: true, icon: GitBranch },
   { id: 'note', label: '加入笔记', prompt: '请帮我把选中的核心考点整理成精炼的复习笔记（并提示我确认保存到个人笔记）。', mode: 'detailed', autoSend: true, icon: BookMarked },
 ];
+
+function findQuestionIdFromNode(node: Node | null): string | null {
+  if (!node) return null;
+  const el = node instanceof HTMLElement ? node : node.parentElement;
+  return el?.closest('[data-qid]')?.getAttribute('data-qid') || null;
+}
 
 export const GlobalSelectionPopover: React.FC = () => {
   const { openTeacher } = useAiPageContext();
@@ -46,7 +52,7 @@ export const GlobalSelectionPopover: React.FC = () => {
 
       window.setTimeout(() => {
         const sel = window.getSelection();
-        if (!sel || sel.isCollapsed) {
+        if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
           setPop(null);
           return;
         }
@@ -63,9 +69,10 @@ export const GlobalSelectionPopover: React.FC = () => {
         }
         const x = Math.min(Math.max(rect.left + rect.width / 2, 180), window.innerWidth - 180);
         const y = Math.max(rect.top - 10, 56);
-        const anchorNode = sel.anchorNode;
-        const anchorEl = anchorNode instanceof HTMLElement ? anchorNode : anchorNode?.parentElement;
-        const detectedQuestionId = anchorEl?.closest('[data-qid]')?.getAttribute('data-qid') || null;
+        const detectedQuestionId =
+          findQuestionIdFromNode(sel.anchorNode) ||
+          findQuestionIdFromNode(sel.focusNode) ||
+          findQuestionIdFromNode(range.commonAncestorContainer);
         setPop({ text, x, y, questionId: detectedQuestionId });
       }, 20);
     };
@@ -89,6 +96,8 @@ export const GlobalSelectionPopover: React.FC = () => {
   return (
     <div
       data-global-selection-popover="true"
+      data-testid="global-selection-popover"
+      data-detected-qid={pop.questionId || ''}
       style={{
         left: `${pop.x}px`,
         top: `${pop.y}px`,
@@ -102,6 +111,7 @@ export const GlobalSelectionPopover: React.FC = () => {
           <button
             key={act.id}
             type="button"
+            data-testid={`selection-action-${act.id}`}
             onMouseDown={(e) => {
               e.preventDefault();
               e.stopPropagation();
@@ -116,7 +126,8 @@ export const GlobalSelectionPopover: React.FC = () => {
                 message: act.prompt,
                 teachingMode: act.mode,
                 autoSend: act.autoSend,
-                ...(qid ? { pageContextOverride: { questionId: qid } } : {}),
+                targetQuestionId: qid,
+                fromSelection: true,
               });
             }}
             className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-slate-100 hover:bg-indigo-600 transition whitespace-nowrap"

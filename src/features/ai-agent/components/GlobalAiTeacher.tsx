@@ -141,6 +141,8 @@ export const GlobalAiTeacher: React.FC<{
     setContextLocked,
     lockedContext,
     restoreContextLock,
+    lockSwitchNotice,
+    clearLockSwitchNotice,
     teacherOpen,
     setTeacherOpen,
     pendingRequest,
@@ -226,6 +228,7 @@ export const GlobalAiTeacher: React.FC<{
 
   const abortRef = useRef<AbortController | null>(null);
   const activeRequestTokenRef = useRef<number>(0);
+  const prevQuestionCtxKeyRef = useRef<string>('');
   const convLoadAbortRef = useRef<AbortController | null>(null);
   const convLoadSeqRef = useRef<number>(0);
   const listAbortRef = useRef<AbortController | null>(null);
@@ -351,6 +354,29 @@ export const GlobalAiTeacher: React.FC<{
   }, [teachersState, selectedProvider]);
 
   const effectiveContext = contextLocked && lockedContext ? lockedContext : pageContext;
+
+  // When switching to a different question (or leaving a question), clear stale question-bound
+  // composer state (question image toggle, snapshots, uploaded question images, stale quote, mode)
+  // so no transient data from Question A can ever bleed into Question B.
+  useEffect(() => {
+    const nextKey = `${effectiveContext.pageId}:${effectiveContext.courseId || ''}:${effectiveContext.questionId || ''}:${effectiveContext.contextVersion ?? 0}`;
+    if (prevQuestionCtxKeyRef.current && prevQuestionCtxKeyRef.current !== nextKey) {
+      setIncludeQuestionImage(false);
+      setPageSnapshotPreview(null);
+      setImages([]);
+      if (!pendingRequest) {
+        setQuotedText('');
+        setTeachingMode('auto');
+      }
+    }
+    prevQuestionCtxKeyRef.current = nextKey;
+  }, [
+    effectiveContext.pageId,
+    effectiveContext.courseId,
+    effectiveContext.questionId,
+    effectiveContext.contextVersion,
+    pendingRequest,
+  ]);
 
   const contextDisplayLabel = useMemo(() => {
     const parts: string[] = [];
@@ -517,6 +543,9 @@ export const GlobalAiTeacher: React.FC<{
       overrideProviderId?: AiProviderId;
       overrideModel?: string;
       overrideMode?: TeachingMode;
+      overridePageContext?: AiPageContext;
+      overrideContextLocked?: boolean;
+      overrideConversationId?: string | null;
       compareMessageId?: string;
     }) => {
       const msgText = (opts?.overrideMessage !== undefined ? opts.overrideMessage : input).trim();
@@ -524,6 +553,10 @@ export const GlobalAiTeacher: React.FC<{
       const provId = opts?.overrideProviderId || selectedProvider;
       const modelName = opts?.overrideModel !== undefined ? opts.overrideModel : selectedModel;
       const modeToUse = opts?.overrideMode || teachingMode;
+      const contextToSend = opts?.overridePageContext || effectiveContext;
+      const lockedToSend = opts?.overrideContextLocked !== undefined ? opts.overrideContextLocked : contextLocked;
+      const targetConvId =
+        opts?.overrideConversationId !== undefined ? opts.overrideConversationId : activeConvId;
 
       if (!msgText && !qText && images.length === 0 && !includeQuestionImage && !opts?.compareMessageId) {
         return;
@@ -549,7 +582,7 @@ export const GlobalAiTeacher: React.FC<{
         : '';
 
       if (opts?.overrideMessage === undefined) setInput('');
-      if (opts?.overrideQuotedText === undefined) setQuotedText('');
+      setQuotedText('');
       setImages([]);
       setIncludeQuestionImage(false);
       setPageSnapshotPreview(null);
@@ -558,7 +591,7 @@ export const GlobalAiTeacher: React.FC<{
       const tempUserId = `temp_u_${Date.now()}`;
       const optimisticUser: GlobalMessageItem = {
         id: tempUserId,
-        conversationId: activeConvId || 'pending',
+        conversationId: targetConvId || 'pending',
         userId,
         role: 'user',
         content: msgText || (opts?.compareMessageId ? '请换一种方式重新讲解上面的问题' : '请帮我分析引用内容'),
@@ -566,7 +599,7 @@ export const GlobalAiTeacher: React.FC<{
         model: modelName,
         teachingMode: modeToUse,
         quotedText: qText,
-        contextSnapshot: effectiveContext,
+        contextSnapshot: contextToSend,
         attachments: outgoingImages.map((i) => ({ type: 'image', mimeType: i.mimeType, label: i.label })),
         toolCalls: [],
         uiActions: [],
@@ -582,14 +615,15 @@ export const GlobalAiTeacher: React.FC<{
       try {
         await aiAgentApi.streamGlobalChat(
           {
-            conversationId: activeConvId && !activeConvId.startsWith('legacy_q:') ? activeConvId : null,
+            // Passing a legacy_q:* id lets backend carry over its read-only summary into a new unified global conversation
+            conversationId: targetConvId || null,
             message: `${msgText}${snapshotText}`.trim(),
             providerId: provId,
             model: modelName || undefined,
             teachingMode: modeToUse,
             quotedText: qText,
-            pageContext: effectiveContext,
-            contextLocked,
+            pageContext: contextToSend,
+            contextLocked: lockedToSend,
             images: outgoingImages.length > 0 ? outgoingImages : undefined,
             includeQuestionImage,
             compareMessageId: opts?.compareMessageId,
@@ -687,26 +721,40 @@ export const GlobalAiTeacher: React.FC<{
   // Consume external openTeacher(...) requests (from selection popover, drill view, textbook view, etc.)
   useEffect(() => {
     if (!pendingRequest) return;
-    if (pendingRequest.quotedText !== undefined) setQuotedText(pendingRequest.quotedText);
-    if (pendingRequest.teachingMode) setTeachingMode(pendingRequest.teachingMode);
-    if (pendingRequest.includeQuestionImage) setIncludeQuestionImage(true);
+    // Always replace transient composer context so previous question's quote/image/mode NEVER leaks
+    setQuotedText(pendingRequest.quotedText ?? '');
+    setTeachingMode(pendingRequest.teachingMode ?? 'auto');
+    setIncludeQuestionImage(Boolean(pendingRequest.includeQuestionImage));
+    setPageSnapshotPreview(null);
+    setImages([]);
     if (pendingRequest.message && !pendingRequest.autoSend) {
       setInput(pendingRequest.message);
     }
     const req = pendingRequest;
+    // If currently viewing a read-only legacy archive and user opens a new explicit question, don't attach the old legacy archive
+    const shouldDetachLegacy =
+      Boolean(activeConvId?.startsWith('legacy_q:')) &&
+      Boolean(req.targetQuestionId || req.pageContextOverride?.questionId);
+    if (shouldDetachLegacy) {
+      setActiveConvId(null);
+      setMessages([]);
+    }
     consumePendingRequest();
     if (req.autoSend && (req.message || req.quotedText)) {
       window.setTimeout(() => {
         void sendMessage({
           overrideMessage: req.message || '',
           overrideQuotedText: req.quotedText || '',
-          overrideMode: req.teachingMode,
+          overrideMode: req.teachingMode ?? 'auto',
+          overridePageContext: req.resolvedContext,
+          overrideContextLocked: Boolean(req.lockContext),
+          overrideConversationId: shouldDetachLegacy ? null : undefined,
         });
-      }, 60);
+      }, 40);
     } else {
-      window.setTimeout(() => inputRef.current?.focus(), 80);
+      window.setTimeout(() => inputRef.current?.focus(), 60);
     }
-  }, [pendingRequest, consumePendingRequest, sendMessage]);
+  }, [pendingRequest, activeConvId, consumePendingRequest, sendMessage]);
 
   const handleOpenSavedNote = (target: {
     courseId: string;
@@ -1163,11 +1211,20 @@ export const GlobalAiTeacher: React.FC<{
           </div>
 
           {/* Live Context Bar: Auto-Follow vs Lock + Teaching Mode */}
-          <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-slate-200 bg-slate-50 px-3 py-1.5 text-[11px] shrink-0">
+          <div
+            data-testid="global-ai-context-bar"
+            data-context-page={effectiveContext.pageId}
+            data-context-qid={effectiveContext.questionId || ''}
+            data-context-answer-revealed={effectiveContext.answerRevealed ? 'true' : 'false'}
+            data-context-draft={effectiveContext.userAnswerDraft || ''}
+            data-context-action={effectiveContext.currentAction || ''}
+            className="flex flex-wrap items-center justify-between gap-1.5 border-b border-slate-200 bg-slate-50 px-3 py-1.5 text-[11px] shrink-0"
+          >
             <div className="flex items-center gap-1.5 min-w-0">
               <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500" />
               <span className="text-slate-500 shrink-0">{contextLocked ? '已锁定：' : '正在查看：'}</span>
               <span
+                data-testid="global-ai-context-label"
                 className={`font-semibold text-slate-800 truncate ${
                   isFullscreenLayout ? 'max-w-[42vw]' : 'max-w-[175px]'
                 }`}
@@ -1177,6 +1234,7 @@ export const GlobalAiTeacher: React.FC<{
               </span>
               <button
                 type="button"
+                data-testid="global-ai-lock-btn"
                 onClick={() => setContextLocked(!contextLocked)}
                 className={`inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10px] font-bold border transition shrink-0 ${
                   contextLocked
@@ -1203,6 +1261,26 @@ export const GlobalAiTeacher: React.FC<{
               ))}
             </select>
           </div>
+
+          {/* Context Switch Unlock Notice */}
+          {lockSwitchNotice && (
+            <div className="flex items-center justify-between gap-2 border-b border-indigo-200 bg-indigo-50 px-3 py-1 text-[11px] text-indigo-800 shrink-0">
+              <span>{lockSwitchNotice}</span>
+              <button type="button" onClick={clearLockSwitchNotice} className="rounded p-0.5 hover:bg-indigo-100">
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          )}
+
+          {/* Read-only Legacy Archive Banner */}
+          {activeConvId?.startsWith('legacy_q:') && !historyOpen && (
+            <div
+              data-testid="legacy-archive-banner"
+              className="flex items-center justify-between gap-2 border-b border-sky-200 bg-sky-50 px-3 py-1.5 text-[11px] text-sky-900 shrink-0"
+            >
+              <span>历史题目对话归档（只读）· 支持复制、收藏与加入笔记；直接发问将自动转入全局私人老师新对话继续追问。</span>
+            </div>
+          )}
 
           {/* Formal Mock Exam Protection Banner */}
           {(examLockNotice || effectiveContext.examStatus === 'in_progress') && (
@@ -1291,6 +1369,11 @@ export const GlobalAiTeacher: React.FC<{
                             )}
                             <div className="mt-1 flex items-center gap-2 text-[10px] text-slate-400">
                               <span className={`rounded px-1 py-0.5 text-[9px] font-bold ${cBadge.color}`}>{cBadge.code}</span>
+                              {c.legacySource && (
+                                <span className="rounded bg-sky-100 px-1 py-0.5 text-[9px] font-semibold text-sky-700">
+                                  历史归档
+                                </span>
+                              )}
                               <span>{c.messageCount} 条消息</span>
                               {c.totalTokens > 0 && <span>{c.totalTokens.toLocaleString('zh-CN')} Tok</span>}
                               <span className="truncate">{c.updatedAt.slice(5, 16).replace('T', ' ')}</span>
@@ -1323,22 +1406,22 @@ export const GlobalAiTeacher: React.FC<{
                                 >
                                   改名
                                 </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (!confirm('确定删除这条个人对话吗？')) return;
+                                    void aiAgentApi.deleteConversation(c.id).then(() => {
+                                      if (activeConvId === c.id) handleNewConversation();
+                                      void loadConversations(historySearch);
+                                    });
+                                  }}
+                                  className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                                  title="删除对话"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                </button>
                               </>
                             )}
-                            <button
-                              type="button"
-                              onClick={() => {
-                                if (!confirm('确定删除这条个人对话吗？')) return;
-                                void aiAgentApi.deleteConversation(c.id).then(() => {
-                                  if (activeConvId === c.id) handleNewConversation();
-                                  void loadConversations(historySearch);
-                                });
-                              }}
-                              className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                              title="删除对话"
-                            >
-                              <Trash2 className="h-3 w-3" />
-                            </button>
                           </div>
                         </div>
                       </div>
@@ -1518,70 +1601,73 @@ export const GlobalAiTeacher: React.FC<{
                                 {copiedMsgId === m.id ? '已复制' : '复制'}
                               </button>
 
+                              <button
+                                type="button"
+                                data-testid="ai-msg-bookmark-btn"
+                                onClick={async () => {
+                                  try {
+                                    const res = await aiAgentApi.toggleGlobalMessageBookmark(m.id);
+                                    setMessages((prev) =>
+                                      prev.map((x) => (x.id === m.id ? { ...x, isBookmarked: res.isBookmarked } : x))
+                                    );
+                                  } catch (err) {
+                                    setErrorBanner({ message: `收藏状态更新失败：${(err as Error).message}` });
+                                  }
+                                }}
+                                className={`rounded-md px-1.5 py-0.5 text-[10px] inline-flex items-center gap-0.5 ${
+                                  m.isBookmarked
+                                    ? 'bg-amber-50 text-amber-700 font-bold'
+                                    : 'text-slate-500 hover:bg-slate-100'
+                                }`}
+                              >
+                                <Bookmark className="h-3 w-3" /> {m.isBookmarked ? '已收藏' : '收藏'}
+                              </button>
+
+                              <button
+                                type="button"
+                                data-testid="ai-msg-add-note-btn"
+                                onClick={async () => {
+                                  try {
+                                    const added = await aiAgentApi.addGlobalMessageToNote(m.id);
+                                    syncBookmarkFromServerResult(userId, added);
+                                    setMessages((prev) =>
+                                      prev.map((x) => (x.id === m.id ? { ...x, addedToNote: true } : x))
+                                    );
+                                    if (added.targetId) {
+                                      setAddedNoteTargets((prev) => ({
+                                        ...prev,
+                                        [m.id]: {
+                                          courseId: added.courseId || effectiveContext.courseId || '',
+                                          targetType: added.targetType,
+                                          targetId: added.targetId,
+                                        },
+                                      }));
+                                    }
+                                  } catch (err) {
+                                    setErrorBanner({ message: `加入笔记失败：${(err as Error).message}` });
+                                  }
+                                }}
+                                className={`rounded-md px-1.5 py-0.5 text-[10px] inline-flex items-center gap-0.5 ${
+                                  m.addedToNote
+                                    ? 'bg-emerald-50 text-emerald-700 font-bold'
+                                    : 'text-slate-500 hover:bg-slate-100'
+                                }`}
+                              >
+                                <BookMarked className="h-3 w-3" /> {m.addedToNote ? '已入笔记' : '加入笔记'}
+                              </button>
+                              {addedNoteTargets[m.id] && (
+                                <button
+                                  type="button"
+                                  data-testid="ai-msg-view-note-btn"
+                                  onClick={() => handleOpenSavedNote(addedNoteTargets[m.id])}
+                                  className="rounded-md bg-indigo-50 px-1.5 py-0.5 text-[10px] font-bold text-indigo-700 hover:bg-indigo-100"
+                                >
+                                  查看笔记
+                                </button>
+                              )}
+
                               {!m.id.startsWith('legacy_m:') && (
                                 <>
-                                  <button
-                                    type="button"
-                                    onClick={async () => {
-                                      try {
-                                        const res = await aiAgentApi.toggleGlobalMessageBookmark(m.id);
-                                        setMessages((prev) =>
-                                          prev.map((x) => (x.id === m.id ? { ...x, isBookmarked: res.isBookmarked } : x))
-                                        );
-                                      } catch {
-                                        // ignore
-                                      }
-                                    }}
-                                    className={`rounded-md px-1.5 py-0.5 text-[10px] inline-flex items-center gap-0.5 ${
-                                      m.isBookmarked
-                                        ? 'bg-amber-50 text-amber-700 font-bold'
-                                        : 'text-slate-500 hover:bg-slate-100'
-                                    }`}
-                                  >
-                                    <Bookmark className="h-3 w-3" /> {m.isBookmarked ? '已收藏' : '收藏'}
-                                  </button>
-
-                                  <button
-                                    type="button"
-                                    onClick={async () => {
-                                      try {
-                                        const added = await aiAgentApi.addGlobalMessageToNote(m.id);
-                                        syncBookmarkFromServerResult(userId, added);
-                                        setMessages((prev) =>
-                                          prev.map((x) => (x.id === m.id ? { ...x, addedToNote: true } : x))
-                                        );
-                                        if (added.targetId) {
-                                          setAddedNoteTargets((prev) => ({
-                                            ...prev,
-                                            [m.id]: {
-                                              courseId: added.courseId || effectiveContext.courseId || '',
-                                              targetType: added.targetType,
-                                              targetId: added.targetId,
-                                            },
-                                          }));
-                                        }
-                                      } catch (err) {
-                                        setErrorBanner({ message: `加入笔记失败：${(err as Error).message}` });
-                                      }
-                                    }}
-                                    className={`rounded-md px-1.5 py-0.5 text-[10px] inline-flex items-center gap-0.5 ${
-                                      m.addedToNote
-                                        ? 'bg-emerald-50 text-emerald-700 font-bold'
-                                        : 'text-slate-500 hover:bg-slate-100'
-                                    }`}
-                                  >
-                                    <BookMarked className="h-3 w-3" /> {m.addedToNote ? '已入笔记' : '加入笔记'}
-                                  </button>
-                                  {addedNoteTargets[m.id] && (
-                                    <button
-                                      type="button"
-                                      onClick={() => handleOpenSavedNote(addedNoteTargets[m.id])}
-                                      className="rounded-md bg-indigo-50 px-1.5 py-0.5 text-[10px] font-bold text-indigo-700 hover:bg-indigo-100"
-                                    >
-                                      查看笔记
-                                    </button>
-                                  )}
-
                                   <button
                                     type="button"
                                     disabled={streaming}

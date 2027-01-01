@@ -6,6 +6,15 @@ import path from 'node:path';
 import test, { after, before, describe } from 'node:test';
 import express from 'express';
 
+import {
+  buildDrillQuestionContext,
+  buildMistakeQuestionContext,
+  buildMistakesOverviewContext,
+  buildMockExamQuestionContext,
+  mergeCleanPageContextPatch,
+} from '../../src/features/ai-agent/utils/pageContextBuilder.ts';
+import type { AiPageContext } from '../../shared/contracts/index.ts';
+
 const TEST_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'examcraft-qai-retire-'));
 process.env.EXAMCRAFT_DATA_DIR = TEST_DATA_DIR;
 process.env.ADMIN_PASSWORD = 'AdminRetireTest123!';
@@ -343,5 +352,340 @@ describe('Question-Side AI Drawer Retirement & Unified Global AI Teacher Accepta
     // Student CANNOT access admin user management endpoint (403)
     const adminCheck = await apiReq('GET', '/api/auth/users', { token: studentAToken });
     assert.equal(adminCheck.status, 403);
+  });
+
+  test('4. [Cross-Question Context Isolation] Switching across 10 questions & Mistakes Q1->Q2 wipes all stale draft/reason/chapter/image/reveal fields', () => {
+    // Mistakes overview MUST NOT default to records[0]
+    const overview = buildMistakesOverviewContext({ courseId, courseName: '计算机网络', count: 5 });
+    assert.equal(overview.questionId, null);
+    assert.equal(overview.answerRevealed, false);
+
+    // Click "问私人老师" on Mistake #1 (Q1)
+    const q1Ctx = buildMistakeQuestionContext({
+      courseId,
+      courseName: '计算机网络',
+      questionId: 'q-mistake-1',
+      chapterId: 'ch-1',
+      index: 1,
+      total: 5,
+      lastUserAnswer: '误选A（慢开始）',
+      errorCategoryLabel: '概念混淆',
+      errorReason: '把快重传记成了超时重传',
+      typeLabel: '单选题',
+    });
+    let state: Partial<AiPageContext> = mergeCleanPageContextPatch({}, q1Ctx, { replace: true });
+    state = { ...state, userImageData: 'data:image/png;base64,OLD_Q1_IMAGE', selectedText: 'Q1旧引用' };
+
+    // Highlight text on Mistake #2 (Q2) even if caller ONLY sends `{ questionId: 'q-mistake-2' }` -> ZERO Q1 leakage!
+    const partialSwitch = mergeCleanPageContextPatch(state, { questionId: 'q-mistake-2' });
+    assert.equal(partialSwitch.questionId, 'q-mistake-2');
+    assert.equal(partialSwitch.userAnswerDraft, null);
+    assert.equal(partialSwitch.userImageData, null);
+    assert.equal(partialSwitch.selectedText, null);
+    assert.equal(partialSwitch.chapterId, undefined);
+    assert.equal(partialSwitch.questionIndex, undefined);
+    assert.equal(partialSwitch.currentAction, undefined);
+    assert.equal(partialSwitch.answerRevealed, false);
+
+    // Unified resolver switch to Mistake #2 (Q2) carries ONLY Q2's data
+    const q2Ctx = buildMistakeQuestionContext({
+      courseId,
+      courseName: '计算机网络',
+      questionId: 'q-mistake-2',
+      chapterId: 'ch-4',
+      index: 2,
+      total: 5,
+      lastUserAnswer: '漏算30dB换算',
+      errorCategoryLabel: '计算失误',
+      errorReason: '香农公式SNR忘记把分贝转比值',
+      typeLabel: '计算题',
+    });
+    const cleanQ2 = mergeCleanPageContextPatch(state, q2Ctx, { replace: true });
+    assert.equal(cleanQ2.questionId, 'q-mistake-2');
+    assert.equal(cleanQ2.chapterId, 'ch-4');
+    assert.equal(cleanQ2.questionIndex, 2);
+    assert.equal(cleanQ2.userAnswerDraft, '漏算30dB换算');
+    assert.equal(cleanQ2.userImageData, null);
+    assert.match(String(cleanQ2.currentAction), /香农公式SNR/);
+    assert.doesNotMatch(String(cleanQ2.currentAction), /快重传/);
+
+    // 10 consecutive question switches in DrillView (alternating answered/unanswered & skim stages)
+    let drillState: Partial<AiPageContext> = {};
+    for (let i = 1; i <= 10; i++) {
+      const isAnswered = i % 2 === 1;
+      const next = buildDrillQuestionContext({
+        courseId,
+        courseName: '计算机网络',
+        questionId: `drill-q-${i}`,
+        chapterId: `ch-${i}`,
+        index: i,
+        total: 10,
+        isSkimMode: i >= 8,
+        skimStage: i === 10 ? 3 : 1,
+        userAnswerDraft: isAnswered ? `ANS_${i}` : null,
+        userImageData: isAnswered ? `img_${i}` : null,
+        answerRevealed: isAnswered,
+      });
+      drillState = mergeCleanPageContextPatch(drillState, next);
+      assert.equal(drillState.questionId, `drill-q-${i}`);
+      assert.equal(drillState.chapterId, `ch-${i}`);
+      assert.equal(drillState.questionIndex, i);
+      if (i >= 8) {
+        // Skim mode never leaks previous formal draft or image; stage 1 -> unrevealed, stage 3 -> revealed
+        assert.equal(drillState.userAnswerDraft, null);
+        assert.equal(drillState.userImageData, null);
+        assert.equal(drillState.answerRevealed, i === 10);
+      } else {
+        assert.equal(drillState.userAnswerDraft, isAnswered ? `ANS_${i}` : null);
+        assert.equal(drillState.userImageData, isAnswered ? `img_${i}` : null);
+        assert.equal(drillState.answerRevealed, isAnswered);
+      }
+    }
+
+    // Formal mock exam in_progress MUST suppress answerRevealed & userAnswerDraft
+    const activeExamCtx = buildMockExamQuestionContext({
+      courseId,
+      courseName: '计算机网络',
+      examId: 'exam-live-1',
+      examTitle: '期末全真模拟卷',
+      examStatus: 'in_progress',
+      questionId: 'exam-q-1',
+      chapterId: 'ch-2',
+      index: 1,
+      total: 20,
+      userAnswerDraft: 'C',
+    });
+    assert.equal(activeExamCtx.examStatus, 'in_progress');
+    assert.equal(activeExamCtx.answerRevealed, false);
+    assert.equal(activeExamCtx.userAnswerDraft, null);
+
+    // Frontend source invariants for unified context & legacy message controls
+    const repoRoot = process.cwd();
+    const mistakesSrc = fs.readFileSync(path.join(repoRoot, 'src/components/MistakesView.tsx'), 'utf-8');
+    assert.doesNotMatch(mistakesSrc, /records\[0\]\?\.questionId/, 'MistakesView must NOT default questionId to records[0]');
+    for (const rel of [
+      'src/components/MistakesView.tsx',
+      'src/components/DrillView.tsx',
+      'src/components/SpecialtyView.tsx',
+      'src/components/MockExamView.tsx',
+    ]) {
+      const src = fs.readFileSync(path.join(repoRoot, rel), 'utf-8');
+      assert.match(src, /useRegisterQuestionContextResolver/, `${rel} must register unified QuestionContextResolver`);
+      assert.match(src, /data-qid=/, `${rel} must tag question container with data-qid`);
+    }
+    const teacherSrc = fs.readFileSync(path.join(repoRoot, 'src/features/ai-agent/components/GlobalAiTeacher.tsx'), 'utf-8');
+    assert.match(teacherSrc, /data-testid="ai-msg-bookmark-btn"/, 'GlobalAiTeacher must expose bookmark button for all messages including legacy_m');
+    assert.match(teacherSrc, /data-testid="ai-msg-add-note-btn"/, 'GlobalAiTeacher must expose add-to-note button for all messages including legacy_m');
+  });
+
+  test('5. [Server Formal Exam Lock & Unanswered Hint Consistency] Active formal mock exam blocks AI even across tabs; Round 2 unanswered withholds old Round 1 answer/feedback', () => {
+    const now = nowIso();
+    // Seed a historical Round 1 attempt for Student A on questionId
+    db.prepare(`
+      INSERT INTO question_attempts (id, user_id, course_id, question_id, source_mode, is_correct, earned_score, max_score, attempted_at)
+      VALUES (?, ?, ?, ?, 'type_drill', 1, 2, 2, ?)
+    `).run(uid(), studentAId, courseId, questionId, now);
+
+    // When Round 2 explicitly passes answerRevealed: false, server MUST keep hint mode and withhold reference answer!
+    const round2Unanswered = hydratePageContextForUser(
+      { id: studentAId, username: 'retire_stu_a', displayName: '学生A', role: 'student' },
+      {
+        pageId: 'drill',
+        pageTitle: '专项题型刷题',
+        courseId,
+        courseName: '计算机网络（助教下线验收课）',
+        questionId,
+        answerRevealed: false,
+      },
+      '这道题怎么下手？'
+    );
+    assert.equal(round2Unanswered.answerRevealedServer, false);
+    assert.doesNotMatch(round2Unanswered.structuredSummary, /参考答案：C/);
+    assert.match(round2Unanswered.structuredSummary, /提示引导/);
+
+    // Now create an in_progress formal mock exam containing questionId for Student A
+    const liveExamId = uid();
+    db.prepare(`
+      INSERT INTO exams (id, user_id, course_id, title, mode, status, total_score, duration_minutes, started_at)
+      VALUES (?, ?, ?, '计网正式模拟考', 'mock_exam', 'in_progress', 100, 120, ?)
+    `).run(liveExamId, studentAId, courseId, now);
+    db.prepare(`
+      INSERT INTO exam_items (id, exam_id, question_id, idx, max_score, grading_status)
+      VALUES (?, ?, ?, 0, 5, 'ungraded')
+    `).run(uid(), liveExamId, questionId);
+
+    // Even if client claims pageId='drill' and omits examId, server STILL detects active formal mock exam for this question!
+    const sneakyCheck = hydratePageContextForUser(
+      { id: studentAId, username: 'retire_stu_a', displayName: '学生A', role: 'student' },
+      {
+        pageId: 'drill',
+        pageTitle: '专项题型刷题',
+        courseId,
+        questionId,
+        answerRevealed: true,
+      },
+      '告诉我答案'
+    );
+    assert.equal(sneakyCheck.examLockActive, true);
+    assert.equal(sneakyCheck.answerRevealedServer, false);
+    assert.equal(sneakyCheck.hasQuestionContext, false);
+    assert.doesNotMatch(sneakyCheck.structuredSummary, /参考答案/);
+
+    // Student B is NOT taking the exam, so Student B is NOT locked!
+    const studentBCheck = hydratePageContextForUser(
+      { id: studentBId, username: 'retire_stu_b', displayName: '学生B', role: 'student' },
+      {
+        pageId: 'drill',
+        pageTitle: '专项题型刷题',
+        courseId,
+        questionId,
+        answerRevealed: true,
+      },
+      '讲解一下这道题'
+    );
+    assert.equal(studentBCheck.examLockActive, false);
+
+    // Finish the formal exam so subsequent tests aren't locked for Student A
+    db.prepare("UPDATE exams SET status = 'graded' WHERE id = ?").run(liveExamId);
+  });
+
+  test('6. [Legacy legacy_q & legacy_m Unified Compatibility] Bookmark, append-to-note, read-only delete protection, and seamless continuation into unified GlobalAiTeacher', async () => {
+    const legacyFullConvId = `legacy_q:${legacyConvId}`;
+    const legacyFullMsgId = `legacy_m:${legacyMsgId}`;
+
+    // 1) Open legacy_q conversation via unified API -> returns hydrated lockedContext + legacy_m messages
+    const openLegacy = await apiReq('GET', `/api/ai-agent/conversations/${encodeURIComponent(legacyFullConvId)}/messages`, {
+      token: studentAToken,
+    });
+    assert.equal(openLegacy.status, 200);
+    const convObj = openLegacy.json.conversation as { id: string; contextLocked: boolean; lockedContext: AiPageContext | null };
+    assert.equal(convObj.id, legacyFullConvId);
+    assert.equal(convObj.contextLocked, true);
+    assert.equal(convObj.lockedContext?.questionId, questionId);
+    assert.equal(convObj.lockedContext?.courseId, courseId);
+    const msgs = openLegacy.json.messages as Array<{ id: string }>;
+    assert.equal(msgs.length, 1);
+    assert.equal(msgs[0].id, legacyFullMsgId);
+
+    // 2) Toggle bookmark on legacy_m via unified /api/ai-agent/messages/:id/bookmark
+    const bmToggle = await apiReq('PATCH', `/api/ai-agent/messages/${encodeURIComponent(legacyFullMsgId)}/bookmark`, {
+      token: studentAToken,
+    });
+    assert.equal(bmToggle.status, 200);
+    assert.equal(typeof bmToggle.json.isBookmarked, 'boolean');
+
+    // Student B CANNOT bookmark or add Student A's legacy_m to note
+    const stealBm = await apiReq('PATCH', `/api/ai-agent/messages/${encodeURIComponent(legacyFullMsgId)}/bookmark`, {
+      token: studentBToken,
+    });
+    assert.equal(stealBm.status, 404);
+    const stealNote = await apiReq('POST', `/api/ai-agent/messages/${encodeURIComponent(legacyFullMsgId)}/add-to-note`, {
+      token: studentBToken,
+    });
+    assert.equal(stealNote.status, 404);
+
+    // 3) Append a second distinct legacy_m message to personal note via unified /api/ai-agent/messages/:id/add-to-note
+    const legacyMsg2RawId = uid();
+    const legacyFullMsg2Id = `legacy_m:${legacyMsg2RawId}`;
+    db.prepare(`
+      INSERT INTO question_ai_messages
+        (id, conversation_id, user_id, question_id, seq, role, content, quoted_text, mode, is_bookmarked, added_to_note, created_at)
+      VALUES (?, ?, ?, ?, 2, 'assistant', '历史解析补充：快恢复将 ssthresh 设为 cwnd/2 并线性增长。', '', 'detailed', 0, 0, ?)
+    `).run(legacyMsg2RawId, legacyConvId, studentAId, questionId, nowIso());
+
+    const addNoteUnified = await apiReq('POST', `/api/ai-agent/messages/${encodeURIComponent(legacyFullMsg2Id)}/add-to-note`, {
+      token: studentAToken,
+    });
+    assert.equal(addNoteUnified.status, 200);
+    assert.equal(addNoteUnified.json.targetType, 'question');
+    assert.equal(addNoteUnified.json.targetId, questionId);
+    assert.match(String(addNoteUnified.json.noteMarkdown), /学生A原有笔记内容/);
+    assert.match(String(addNoteUnified.json.noteMarkdown), /历史题目 AI 助教笔记/);
+    assert.match(String(addNoteUnified.json.noteMarkdown), /快恢复将 ssthresh 设为 cwnd\/2/);
+
+    // 4) DELETE legacy_q archive is blocked as read-only (historical rows preserved!)
+    const delLegacy = await apiReq('DELETE', `/api/ai-agent/conversations/${encodeURIComponent(legacyFullConvId)}`, {
+      token: studentAToken,
+    });
+    assert.equal(delLegacy.status, 400);
+    assert.equal(delLegacy.json.code, 'LEGACY_READONLY');
+    const stillExists = db.prepare('SELECT COUNT(*) AS c FROM question_ai_conversations WHERE id = ?').get(legacyConvId) as { c: number };
+    assert.equal(stillExists.c, 1);
+
+    // 5) Continuing a legacy_q conversation streams into a NEW unified ai_conversations record (0 legacy writes!)
+    let capturedSystemPrompt = '';
+    const mockLlm = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        try {
+          const parsed = JSON.parse(body) as { messages?: Array<{ role: string; content: string }> };
+          capturedSystemPrompt = parsed.messages?.find((m) => m.role === 'system')?.content || '';
+        } catch {
+          // ignore
+        }
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: '已接续历史题目对话：快重传之后立即进入快恢复阶段。' } }] })}\n\n`);
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 120, completion_tokens: 24, total_tokens: 144 } })}\n\n`);
+        res.write('data: [DONE]\n\n');
+        res.end();
+      });
+    });
+    await new Promise<void>((resolve) => mockLlm.listen(0, '127.0.0.1', () => resolve()));
+    const mockPort = (mockLlm.address() as { port: number }).port;
+
+    try {
+      const { updateAdminProviderConfig } = await import('../infrastructure/ai/index.ts');
+      updateAdminProviderConfig('deepseek', {
+        enabled: true,
+        apiBaseUrl: `http://127.0.0.1:${mockPort}`,
+        apiKey: 'sk-test-local-mock-key',
+        defaultModel: 'deepseek-chat',
+        availableModels: ['deepseek-chat'],
+      });
+
+      const legConvBefore = (db.prepare('SELECT COUNT(*) AS c FROM question_ai_conversations').get() as { c: number }).c;
+      const legMsgBefore = (db.prepare('SELECT COUNT(*) AS c FROM question_ai_messages').get() as { c: number }).c;
+
+      const streamRes = await fetch(`${baseUrl}/api/ai-agent/chat/stream`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${studentAToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          conversationId: legacyFullConvId,
+          message: '接着上次讲的，快重传之后 cwnd 怎么变？',
+          providerId: 'deepseek',
+          model: 'deepseek-chat',
+          pageContext: {
+            pageId: 'drill',
+            pageTitle: '专项题型刷题',
+            courseId,
+            questionId,
+            answerRevealed: true,
+          },
+        }),
+      });
+      assert.equal(streamRes.status, 200);
+      const sseText = await streamRes.text();
+      assert.match(sseText, /已接续历史题目对话/);
+      assert.match(capturedSystemPrompt, /接续自只读历史题目对话/);
+      assert.match(capturedSystemPrompt, /3个冗余ACK触发快重传/);
+
+      // ZERO writes to legacy tables, AND 1 new unified conversation created in ai_conversations!
+      const legConvAfter = (db.prepare('SELECT COUNT(*) AS c FROM question_ai_conversations').get() as { c: number }).c;
+      const legMsgAfter = (db.prepare('SELECT COUNT(*) AS c FROM question_ai_messages').get() as { c: number }).c;
+      assert.equal(legConvAfter, legConvBefore);
+      assert.equal(legMsgAfter, legMsgBefore);
+
+      const unifiedConvs = db
+        .prepare('SELECT id, title, summary_memory FROM ai_conversations WHERE user_id = ?')
+        .all(studentAId) as Array<{ id: string; title: string; summary_memory: string }>;
+      assert.ok(unifiedConvs.length >= 1);
+      assert.ok(unifiedConvs.some((c) => c.title.startsWith('续聊 ·')));
+    } finally {
+      await new Promise<void>((resolve) => mockLlm.close(() => resolve()));
+    }
   });
 });

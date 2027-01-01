@@ -31,7 +31,12 @@ import {
 import { AnswerPhoto, ReferenceDiagram } from './AnswerMedia';
 import { RichContent } from './RichContent';
 import { formatMermaidMarkdown } from '../shared/utils/mermaidUtils';
-import { useAiPageContext, useRegisterAiPageContext } from '../features/ai-agent';
+import {
+  buildSpecialtyQuestionContext,
+  useAiPageContext,
+  useRegisterAiPageContext,
+  useRegisterQuestionContextResolver,
+} from '../features/ai-agent';
 import { MaterialSubScoresView } from './MaterialAnalysisSection';
 import { MissingImageNotice, QuestionMedia } from '../shared/components/QuestionMedia';
 
@@ -222,33 +227,48 @@ export const SpecialtyView: React.FC<SpecialtyViewProps> = ({ course, isAdmin = 
 
   const [processingPhoto, setProcessingPhoto] = useState(false);
 
+  const buildContextForSpecialtyQuestion = (qid: string, customAction?: string) => {
+    const idx = questions.findIndex((item) => item.id === qid);
+    const q = idx >= 0 ? questions[idx] : currentQ?.id === qid ? currentQ : null;
+    if (!q) return null;
+    const isCurrent = currentQ?.id === q.id;
+    const qIndex = idx >= 0 ? idx + 1 : activeQIdx + 1;
+    return buildSpecialtyQuestionContext({
+      courseId: course.id,
+      courseName: course.name,
+      moduleTitle: selectedMod?.title || null,
+      questionId: q.id,
+      chapterId: q.chapterId || null,
+      index: qIndex,
+      total: questions.length,
+      userAnswerDraft: isCurrent ? userAnswer || null : null,
+      userImageData: isCurrent ? userImageData || null : null,
+      answerRevealed: isCurrent ? Boolean(gradeRes) : false,
+      customAction,
+    });
+  };
+
   // Register live specialty module & current question context for Global AI Private Teacher
   useRegisterAiPageContext(
     tab === 'practice' && currentQ
-      ? {
-          pageId: 'specialty',
-          pageTitle: selectedMod ? `课程提分专项 · ${selectedMod.title}` : '课程提分专项',
-          courseId: course.id,
-          courseName: course.name,
-          chapterId: currentQ.chapterId || null,
-          questionId: currentQ.id,
-          questionIndex: activeQIdx + 1,
-          questionTotal: questions.length,
-          userAnswerDraft: userAnswer || null,
-          answerRevealed: Boolean(gradeRes),
-          currentAction: gradeRes
-            ? `查看专项训练第 ${activeQIdx + 1} 题解析`
-            : `正在练习专项训练第 ${activeQIdx + 1} 题`,
-        }
+      ? buildContextForSpecialtyQuestion(currentQ.id)
       : {
           pageId: 'specialty',
           pageTitle: selectedMod ? `课程提分专项 · ${selectedMod.title}` : '课程提分专项',
           courseId: course.id,
           courseName: course.name,
+          chapterId: null,
           questionId: null,
+          questionIndex: null,
+          questionTotal: questions.length,
+          userAnswerDraft: null,
+          userImageData: null,
+          answerRevealed: false,
           currentAction: selectedMod ? `学习专项指南：${selectedMod.title}` : '浏览课程提分专项',
         }
   );
+
+  useRegisterQuestionContextResolver((qid) => buildContextForSpecialtyQuestion(qid));
 
   const getSpecialtyMaxScore = (q: Question): number => {
     if (q.type === 'material_analysis') {
@@ -669,7 +689,7 @@ export const SpecialtyView: React.FC<SpecialtyViewProps> = ({ course, isAdmin = 
                           本专题暂无已入库题目，点击右上角「一键加载考纲校核精选例题」或前往「考点地图 → 题库健康」按缺口补题。
                         </div>
                       ) : (
-                        <div className="space-y-4">
+                        <div data-qid={currentQ.id} className="space-y-4">
                           {/* Question Badges */}
                           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                             <div className="flex flex-wrap items-center gap-1.5">
@@ -717,21 +737,14 @@ export const SpecialtyView: React.FC<SpecialtyViewProps> = ({ course, isAdmin = 
                                 data-testid="specialty-ask-teacher-btn"
                                 onClick={() =>
                                   openTeacher({
-                                    pageContextOverride: {
-                                      pageId: 'specialty',
-                                      pageTitle: selectedMod ? `课程提分专项 · ${selectedMod.title}` : '课程提分专项',
-                                      courseId: course.id,
-                                      courseName: course.name,
-                                      chapterId: currentQ.chapterId || null,
-                                      questionId: currentQ.id,
-                                      questionIndex: activeQIdx + 1,
-                                      questionTotal: questions.length,
-                                      userAnswerDraft: userAnswer || null,
-                                      answerRevealed: Boolean(gradeRes),
-                                      currentAction: gradeRes
-                                        ? `复盘专项训练第 ${activeQIdx + 1} 题解析`
-                                        : `专项训练第 ${activeQIdx + 1} 题请求讲解`,
-                                    },
+                                    targetQuestionId: currentQ.id,
+                                    pageContextOverride:
+                                      buildContextForSpecialtyQuestion(
+                                        currentQ.id,
+                                        gradeRes
+                                          ? `复盘专项训练第 ${activeQIdx + 1} 题解析`
+                                          : `专项训练第 ${activeQIdx + 1} 题请求讲解`
+                                      ) || undefined,
                                   })
                                 }
                                 className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1 text-xs font-bold text-white hover:bg-indigo-700"

@@ -282,10 +282,40 @@ export async function streamGlobalTeacherReply(params: SendTeacherMessageParams)
     purpose: 'chat',
   });
 
-  // Load or create conversation
+  // Load or create conversation (continuing from a read-only legacy_q archive seamlessly creates a unified global conversation!)
   let conv: GlobalConversationRecord;
   if (params.conversationId && !params.conversationId.startsWith('legacy_q:')) {
     conv = getGlobalConversationOwned(user.id, params.conversationId);
+  } else if (params.conversationId && params.conversationId.startsWith('legacy_q:')) {
+    const legacyConv = getGlobalConversationOwned(user.id, params.conversationId);
+    const legacyMsgs = listGlobalMessages(user.id, params.conversationId, 16);
+    const legacyTranscript = legacyMsgs
+      .slice(-8)
+      .map((m) => `${m.role === 'user' ? '学生' : '历史助教'}：${m.content.replace(/\s+/g, ' ').slice(0, 260)}`)
+      .join('\n');
+    const summaryCarryOver = [
+      legacyConv.summaryText ? `历史摘要：${legacyConv.summaryText.slice(0, 400)}` : '',
+      legacyTranscript ? `接续自只读历史题目对话（${legacyConv.title}）：\n${legacyTranscript}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n')
+      .slice(0, 1800);
+
+    const cleanBaseTitle = legacyConv.title.replace(/^\[题目历史\]\s*/, '').trim() || '题目续聊';
+    conv = createGlobalConversation(user.id, {
+      courseId: params.pageContext?.courseId || legacyConv.courseId || null,
+      questionId: params.pageContext?.questionId || legacyConv.questionId || null,
+      chapterId: params.pageContext?.chapterId || legacyConv.chapterId || null,
+      pageId: params.pageContext?.pageId || legacyConv.pageId || 'drill',
+      providerId: runtime.providerId,
+      model: runtime.modelName,
+      title: `续聊 · ${cleanBaseTitle}`.slice(0, 36),
+      contextLocked: Boolean(params.contextLocked ?? legacyConv.contextLocked),
+      lockedContext: (params.contextLocked ? params.pageContext : null) || legacyConv.lockedContext || null,
+    });
+    if (summaryCarryOver) {
+      conv = updateGlobalConversation(user.id, conv.id, { summaryText: summaryCarryOver });
+    }
   } else {
     const autoTitleSource =
       rawMessage || quotedText || (params.pageContext?.pageTitle ? `${params.pageContext.pageTitle}答疑` : '新对话');
@@ -410,7 +440,8 @@ export async function streamGlobalTeacherReply(params: SendTeacherMessageParams)
   attachments.push(...userUploadedAttachments);
 
   // Sync conversation metadata (provider/model/title)
-  const shouldUpdateTitle = conv.messageCount === 0 && effectiveUserPrompt.length > 0;
+  const shouldUpdateTitle =
+    conv.messageCount === 0 && effectiveUserPrompt.length > 0 && !conv.title.startsWith('续聊 ·');
   conv = updateGlobalConversation(user.id, conv.id, {
     providerId: runtime.providerId,
     model: runtime.modelName,
