@@ -72,34 +72,6 @@ export interface GlobalMessageItem {
 }
 
 export const aiAgentApi = {
-  // Legacy question-specific tutor endpoints (still used by QuestionAiDrawer)
-  getQuestionTutorState: <T = Record<string, unknown>>(
-    questionId: string,
-    params: { answerRevealed: boolean; conversationId?: string }
-  ) => {
-    const qs = new URLSearchParams({ answerRevealed: String(params.answerRevealed) });
-    if (params.conversationId) qs.set('conversationId', params.conversationId);
-    return api.get<T>(`/api/question-ai/question/${encodeURIComponent(questionId)}/state?${qs.toString()}`);
-  },
-  createQuestionConversation: <T = Record<string, unknown>>(
-    questionId: string,
-    payload: { title: string; mode: string }
-  ) => api.post<T>(`/api/question-ai/question/${encodeURIComponent(questionId)}/conversations`, payload),
-  clearQuestionConversations: (questionId: string) =>
-    api.delete<{ ok: boolean }>(`/api/question-ai/question/${encodeURIComponent(questionId)}/conversations`),
-  toggleMessageBookmark: (msgId: string) =>
-    api.patch<{ isBookmarked: boolean }>(`/api/question-ai/messages/${msgId}/bookmark`),
-  addMessageToNote: (msgId: string) =>
-    api.post<{
-      addedToNote: boolean;
-      courseId?: string;
-      targetType?: 'question' | 'chapter' | 'kp';
-      targetId?: string;
-      isBookmarked?: boolean;
-      noteMarkdown: string;
-      updatedAt?: string;
-    }>(`/api/question-ai/messages/${msgId}/add-to-note`),
-
   // Global AI Private Teacher & Multi-Provider endpoints
   getTeachers: () => api.get<TeachersStateResponse>('/api/ai-agent/teachers'),
   saveTeacherPreference: (providerId: AiProviderId, model?: string) =>

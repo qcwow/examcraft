@@ -7,6 +7,7 @@ interface PopoverState {
   text: string;
   x: number;
   y: number;
+  questionId?: string | null;
 }
 
 const SELECTION_ACTIONS: Array<{
@@ -62,7 +63,10 @@ export const GlobalSelectionPopover: React.FC = () => {
         }
         const x = Math.min(Math.max(rect.left + rect.width / 2, 180), window.innerWidth - 180);
         const y = Math.max(rect.top - 10, 56);
-        setPop({ text, x, y });
+        const anchorNode = sel.anchorNode;
+        const anchorEl = anchorNode instanceof HTMLElement ? anchorNode : anchorNode?.parentElement;
+        const detectedQuestionId = anchorEl?.closest('[data-qid]')?.getAttribute('data-qid') || null;
+        setPop({ text, x, y, questionId: detectedQuestionId });
       }, 20);
     };
 
@@ -104,6 +108,7 @@ export const GlobalSelectionPopover: React.FC = () => {
             }}
             onClick={() => {
               const quoted = pop.text;
+              const qid = pop.questionId;
               setPop(null);
               window.getSelection()?.removeAllRanges();
               openTeacher({
@@ -111,6 +116,7 @@ export const GlobalSelectionPopover: React.FC = () => {
                 message: act.prompt,
                 teachingMode: act.mode,
                 autoSend: act.autoSend,
+                ...(qid ? { pageContextOverride: { questionId: qid } } : {}),
               });
             }}
             className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-slate-100 hover:bg-indigo-600 transition whitespace-nowrap"

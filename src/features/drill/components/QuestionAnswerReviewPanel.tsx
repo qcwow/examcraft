@@ -313,8 +313,9 @@ export const QuestionAnswerReviewPanel: React.FC<QuestionAnswerReviewPanelProps>
             type="button"
             onClick={onOpenAiTutor}
             className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-indigo-700 shadow-xs"
+            title="唤起右下角全局 AI 私人老师精讲本题"
           >
-            <MessageSquareText className="h-3.5 w-3.5" /> 向AI提问 / 追问解析
+            <MessageSquareText className="h-3.5 w-3.5" /> 问私人老师 / 追问解析
           </button>
         </div>
       </div>

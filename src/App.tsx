@@ -113,7 +113,7 @@ export default function App() {
   const [drillChapterId, setDrillChapterId] = useState<string | null>(null);
   const [drillKpId, setDrillKpId] = useState<string | null>(null);
   const [drillQuestionId, setDrillQuestionId] = useState<string | null>(null);
-  const [drillRightTab, setDrillRightTab] = useState<'nav' | 'ai' | 'notes' | null>(null);
+  const [drillRightTab, setDrillRightTab] = useState<'nav' | 'notes' | null>(null);
   const [textbookChapterId, setTextbookChapterId] = useState<string | null>(null);
   const [specialtyId, setSpecialtyId] = useState<string | null>(null);
   const [memorizeMode, setMemorizeMode] = useState<string | undefined>(undefined);
@@ -374,7 +374,7 @@ export default function App() {
     } else if (tab !== 'drill') {
       setDrillQuestionId(null);
     }
-    if (params?.rightTab === 'nav' || params?.rightTab === 'ai' || params?.rightTab === 'notes') {
+    if (params?.rightTab === 'nav' || params?.rightTab === 'notes') {
       setDrillRightTab(params.rightTab);
     } else if (tab !== 'drill') {
       setDrillRightTab(null);

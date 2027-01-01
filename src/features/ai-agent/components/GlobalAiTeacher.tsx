@@ -355,8 +355,8 @@ export const GlobalAiTeacher: React.FC<{
   const contextDisplayLabel = useMemo(() => {
     const parts: string[] = [];
     if (effectiveContext.courseName) parts.push(effectiveContext.courseName);
-    if (effectiveContext.questionId && effectiveContext.questionIndex) {
-      parts.push(`第 ${effectiveContext.questionIndex} 题`);
+    if (effectiveContext.questionId) {
+      parts.push(effectiveContext.questionIndex ? `第 ${effectiveContext.questionIndex} 题` : '当前题目');
     } else if (effectiveContext.chapterTitle) {
       parts.push(effectiveContext.chapterTitle);
     } else if (effectiveContext.knowledgePointName) {

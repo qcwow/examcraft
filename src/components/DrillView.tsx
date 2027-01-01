@@ -45,7 +45,7 @@ import {
   useDrillPersistence,
   useSkimMode,
 } from '../features/drill';
-import { useRegisterAiPageContext } from '../features/ai-agent';
+import { useAiPageContext, useRegisterAiPageContext } from '../features/ai-agent';
 import {
   QUESTION_TYPE_META,
   type ChapterSummary,
@@ -64,7 +64,6 @@ import {
 import { RichContent } from './RichContent';
 import { MissingImageNotice, QuestionMedia } from '../shared/components/QuestionMedia';
 import { AnswerPhoto } from './AnswerMedia';
-import { QuestionAiDrawer, SelectionAskPopover, type SelectionAskRequest } from './QuestionAiDrawer';
 import { MaterialAnalysisInput, parseMaterialAnswers } from './MaterialAnalysisSection';
 import {
   acceptServerNoteUpdate,
@@ -72,7 +71,6 @@ import {
   makeNoteKey,
   savePersonalNote,
   setLocalNoteDraft,
-  syncBookmarkFromServerResult,
   togglePersonalBookmark,
   usePersonalNotesStore,
   verifyBookmarkItem,
@@ -85,7 +83,7 @@ interface DrillViewProps {
   initialChapterId?: string | null;
   initialKpId?: string | null;
   initialQuestionId?: string | null;
-  initialRightTab?: 'nav' | 'ai' | 'notes' | null;
+  initialRightTab?: 'nav' | 'notes' | null;
   hasExternalTiku?: boolean;
   onRefreshCourse: () => void;
   onOpenChapter?: (chapterId: string) => void;
@@ -173,14 +171,13 @@ export const DrillView: React.FC<DrillViewProps> = ({
   const [configOpen, setConfigOpen] = useState<boolean>(() => localStorage.getItem('ec_drill_cfg_open') !== '0');
   const [immersiveMode, setImmersiveMode] = useState(false);
   const [rightPanelOpen, setRightPanelOpen] = useState<boolean>(() => localStorage.getItem('ec_drill_right_open') !== '0');
-  const [rightTab, setRightTab] = useState<'nav' | 'ai' | 'notes'>('nav');
+  const [rightTab, setRightTab] = useState<'nav' | 'notes'>('nav');
   const [rightPanelWidth, setRightPanelWidth] = useState<number>(() => {
     const saved = Number(localStorage.getItem('ec_drill_right_w') || 360);
     return Number.isFinite(saved) ? Math.max(280, Math.min(620, saved)) : 360;
   });
-  const [pendingSelection, setPendingSelection] = useState<SelectionAskRequest | null>(null);
-  const questionCardRef = useRef<HTMLDivElement | null>(null);
   const rightDragRef = useRef(false);
+  const { openTeacher } = useAiPageContext();
 
   // Generator controls
   const [genType, setGenType] = useState<QuestionType>('single_choice');
@@ -277,7 +274,7 @@ export const DrillView: React.FC<DrillViewProps> = ({
     };
   }, []);
 
-  const openRightTab = (tab: 'nav' | 'ai' | 'notes') => {
+  const openRightTab = (tab: 'nav' | 'notes') => {
     setRightPanelOpen(true);
     setRightTab(tab);
   };
@@ -1657,14 +1654,7 @@ export const DrillView: React.FC<DrillViewProps> = ({
       ) : (
         <div className={immersiveMode ? 'mx-auto max-w-[1440px] flex flex-col lg:flex-row gap-4 items-start' : 'flex flex-col lg:flex-row gap-4 items-start'}>
           {/* Active Question Card */}
-          <div ref={questionCardRef} className="flex-1 min-w-0 w-full rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 space-y-5 shadow-xs">
-            <SelectionAskPopover
-              containerRef={questionCardRef}
-              onAction={(quotedText, autoPrompt) => {
-                openRightTab('ai');
-                setPendingSelection({ quotedText, autoPrompt, seq: Date.now() });
-              }}
-            />
+          <div className="flex-1 min-w-0 w-full rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 space-y-5 shadow-xs">
             {currentQ && (
               <>
                 <div className="flex items-center justify-between border-b border-slate-100 pb-3">
@@ -1725,15 +1715,31 @@ export const DrillView: React.FC<DrillViewProps> = ({
                   </div>
                   <div className="flex items-center gap-1.5">
                     <button
-                      onClick={() => openRightTab('ai')}
-                      className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-bold transition ${
-                        rightPanelOpen && rightTab === 'ai'
-                          ? 'bg-indigo-600 text-white shadow-xs'
-                          : 'bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100'
-                      }`}
-                      title="在右侧面板打开本题专属 AI 助教（支持多轮追问与划词提问）"
+                      type="button"
+                      data-testid="drill-ask-teacher-btn"
+                      onClick={() =>
+                        openTeacher({
+                          pageContextOverride: {
+                            pageId: 'drill',
+                            pageTitle: isSkimMode ? '专项刷题 · 看刷模式' : '专项题型刷题',
+                            courseId: course.id,
+                            courseName: course.name,
+                            chapterId: currentQ.chapterId || (filterChapter !== 'all' ? filterChapter : null),
+                            questionId: currentQ.id,
+                            questionIndex: activeIdx + 1,
+                            questionTotal: filteredQuestions.length,
+                            userAnswerDraft: isSkimMode ? null : currentAns || null,
+                            answerRevealed: isSkimMode ? skim.currentStage >= 3 : Boolean(currentRes || previewAnswer),
+                            currentAction: currentRes?.aiFeedbackMarkdown
+                              ? `复盘第 ${activeIdx + 1} 题批改与解析`
+                              : `请私人老师讲解第 ${activeIdx + 1} 题`,
+                          },
+                        })
+                      }
+                      className="inline-flex items-center gap-1 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 px-2.5 py-1 text-xs font-bold transition"
+                      title="唤起右下角全局 AI 私人老师讲解本题（自动携带本题上下文，支持划词追问）"
                     >
-                      <MessageSquareText className="h-3.5 w-3.5" /> 向AI提问
+                      <MessageSquareText className="h-3.5 w-3.5" /> 问私人老师
                     </button>
                     <button
                       onClick={async () => {
@@ -1828,7 +1834,23 @@ export const DrillView: React.FC<DrillViewProps> = ({
                     onQuestionUpdated={(updated) => {
                       setQuestions((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
                     }}
-                    onOpenAiTutor={() => openRightTab('ai')}
+                    onOpenAiTutor={() =>
+                      openTeacher({
+                        pageContextOverride: {
+                          pageId: 'drill',
+                          pageTitle: '专项刷题 · 看刷模式',
+                          courseId: course.id,
+                          courseName: course.name,
+                          chapterId: currentQ.chapterId || null,
+                          questionId: currentQ.id,
+                          questionIndex: activeIdx + 1,
+                          questionTotal: filteredQuestions.length,
+                          userAnswerDraft: null,
+                          answerRevealed: skim.currentStage >= 3,
+                          currentAction: `看刷模式请私人老师讲解第 ${activeIdx + 1} 题`,
+                        },
+                      })
+                    }
                     onOpenNotes={() => openRightTab('notes')}
                     onGenerateVariant={() => void handleVariant()}
                   />
@@ -2099,7 +2121,23 @@ export const DrillView: React.FC<DrillViewProps> = ({
                           : prev
                       );
                     }}
-                    onOpenAiTutor={() => openRightTab('ai')}
+                    onOpenAiTutor={() =>
+                      openTeacher({
+                        pageContextOverride: {
+                          pageId: 'drill',
+                          pageTitle: '专项题型刷题',
+                          courseId: course.id,
+                          courseName: course.name,
+                          chapterId: currentQ.chapterId || null,
+                          questionId: currentQ.id,
+                          questionIndex: activeIdx + 1,
+                          questionTotal: filteredQuestions.length,
+                          userAnswerDraft: currentAns || null,
+                          answerRevealed: Boolean(currentRes || previewAnswer),
+                          currentAction: `追问第 ${activeIdx + 1} 题解析与思路`,
+                        },
+                      })
+                    }
                     onOpenNotes={() => openRightTab('notes')}
                   />
                 )}
@@ -2109,9 +2147,10 @@ export const DrillView: React.FC<DrillViewProps> = ({
             )}
           </div>
 
-          {/* Unified Resizable & Collapsible Right Workbench Panel: 题目导航 | AI助教 | 个人笔记 */}
+          {/* Unified Resizable & Collapsible Right Workbench Panel: 题目导航 | 个人笔记 */}
           {rightPanelOpen && (
             <div
+              data-testid="drill-right-panel"
               style={{ width: `min(100%, ${rightPanelWidth}px)` }}
               className="relative shrink-0 w-full lg:w-auto rounded-2xl border border-slate-200 bg-white shadow-xs sticky top-4 flex flex-col overflow-hidden"
             >
@@ -2127,7 +2166,7 @@ export const DrillView: React.FC<DrillViewProps> = ({
                 <div className="h-12 w-1 rounded-full bg-slate-200 group-hover:bg-indigo-500 transition" />
               </div>
 
-              {/* 3-Tab Header */}
+              {/* 2-Tab Header: 题目导航 | 个人笔记 */}
               <div className="flex items-center justify-between border-b border-slate-100 bg-slate-50/80 px-2.5 py-2 gap-1">
                 <div className="flex items-center gap-1 flex-1">
                   <button
@@ -2137,14 +2176,6 @@ export const DrillView: React.FC<DrillViewProps> = ({
                     }`}
                   >
                     <ListChecks className="h-3.5 w-3.5" /> 题目导航
-                  </button>
-                  <button
-                    onClick={() => setRightTab('ai')}
-                    className={`flex-1 inline-flex items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-xs font-bold transition ${
-                      rightTab === 'ai' ? 'bg-indigo-600 text-white shadow-xs' : 'text-slate-500 hover:text-indigo-700'
-                    }`}
-                  >
-                    <MessageSquareText className="h-3.5 w-3.5" /> AI助教
                   </button>
                   <button
                     onClick={() => setRightTab('notes')}
@@ -2303,33 +2334,7 @@ export const DrillView: React.FC<DrillViewProps> = ({
                 </div>
                 ))}
 
-              {/* Tab 2: Embedded Question AI Tutor */}
-              {rightTab === 'ai' && currentQ && (
-                <QuestionAiDrawer
-                  open={true}
-                  embedded={true}
-                  onClose={() => setRightTab('nav')}
-                  questionId={currentQ.id}
-                  questionLabel={`第 ${activeIdx + 1} 题`}
-                  answerRevealed={isSkimMode ? skim.currentStage >= 3 : Boolean(results[currentQ.id] || previewAnswer)}
-                  userAnswer={isSkimMode ? '' : answers[currentQ.id] || ''}
-                  latestFeedback={isSkimMode ? '' : results[currentQ.id]?.aiFeedbackMarkdown || ''}
-                  pendingSelection={pendingSelection}
-                  onClearPendingSelection={() => setPendingSelection(null)}
-                  onNoteAdded={(qId, noteMarkdown, meta) => {
-                    syncBookmarkFromServerResult(userId, {
-                      courseId: meta?.courseId || course.id,
-                      targetType: 'question',
-                      targetId: qId,
-                      isBookmarked: meta?.isBookmarked,
-                      noteMarkdown,
-                      updatedAt: meta?.updatedAt,
-                    });
-                  }}
-                />
-              )}
-
-              {/* Tab 3: Per-User Personal Notes & Bookmark (Unified Store + Explicit States + Empty-Overwrite Protection) */}
+              {/* Tab 2: Per-User Personal Notes & Bookmark (Unified Store + Explicit States + Empty-Overwrite Protection) */}
               {rightTab === 'notes' && currentQ && (() => {
                 const qb = getQuestionBookmark(currentQ.id);
                 const isCourseLoading = courseBookmarkState?.status === 'loading';

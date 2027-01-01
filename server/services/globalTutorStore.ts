@@ -791,7 +791,15 @@ export function hydratePageContextForUser(
       contextLabel = `${courseName || '当前课程'} · ${qIndexLabel}`;
 
       const options = safeJsonParse<string[]>(String(q.options_json || '[]'), []);
-      const kps = safeJsonParse<string[]>(String(q.knowledge_points_json || '[]'), []);
+      const rawKps = safeJsonParse<string[]>(String(q.knowledge_points_json || '[]'), []);
+      const linkedKpRows = db
+        .prepare(
+          `SELECT kp.name FROM question_knowledge_points qkp
+           JOIN knowledge_points kp ON kp.id = qkp.kp_id
+           WHERE qkp.question_id = ? AND COALESCE(qkp.status, 'confirmed') != 'rejected'`
+        )
+        .all(ctx.questionId) as Array<{ name: string }>;
+      const kps = Array.from(new Set([...rawKps, ...linkedKpRows.map((r) => String(r.name || '')).filter(Boolean)]));
       const subQs = safeJsonParse<Array<Record<string, unknown>>>(String(q.sub_questions_json || '[]'), []);
 
       parts.push(`\n--- 当前题目 (questionId=${q.id}) ---`);

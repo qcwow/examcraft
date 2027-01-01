@@ -121,6 +121,12 @@ export const PageContextProvider: React.FC<{
     (req?: OpenTeacherRequest) => {
       if (req?.pageContextOverride) {
         updatePageContext(req.pageContextOverride);
+        // When user explicitly opens the teacher from a specific question/page action,
+        // ensure an older locked context does not shadow the newly requested question context!
+        if (!req.lockContext) {
+          setContextLockedState(false);
+          setLockedContext(null);
+        }
       }
       if (req?.lockContext) {
         setContextLockedState(true);

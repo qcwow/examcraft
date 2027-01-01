@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Sparkles,
   CheckCircle2,
@@ -31,7 +31,7 @@ import {
 import { AnswerPhoto, ReferenceDiagram } from './AnswerMedia';
 import { RichContent } from './RichContent';
 import { formatMermaidMarkdown } from '../shared/utils/mermaidUtils';
-import { QuestionAiDrawer, SelectionAskPopover, type SelectionAskRequest } from './QuestionAiDrawer';
+import { useAiPageContext, useRegisterAiPageContext } from '../features/ai-agent';
 import { MaterialSubScoresView } from './MaterialAnalysisSection';
 import { MissingImageNotice, QuestionMedia } from '../shared/components/QuestionMedia';
 
@@ -84,9 +84,7 @@ export const SpecialtyView: React.FC<SpecialtyViewProps> = ({ course, isAdmin = 
   const [gradeRes, setGradeRes] = useState<GradeResult | null>(null);
   const [grading, setGrading] = useState(false);
   const [manualScore, setManualScore] = useState<number>(8);
-  const [aiDrawerOpen, setAiDrawerOpen] = useState(false);
-  const [pendingSelection, setPendingSelection] = useState<SelectionAskRequest | null>(null);
-  const practiceCardRef = useRef<HTMLDivElement | null>(null);
+  const { openTeacher } = useAiPageContext();
   const [manualComment, setManualComment] = useState('');
   const [importing, setImporting] = useState(false);
   const [timedMode, setTimedMode] = useState(false);
@@ -223,6 +221,34 @@ export const SpecialtyView: React.FC<SpecialtyViewProps> = ({ course, isAdmin = 
   };
 
   const [processingPhoto, setProcessingPhoto] = useState(false);
+
+  // Register live specialty module & current question context for Global AI Private Teacher
+  useRegisterAiPageContext(
+    tab === 'practice' && currentQ
+      ? {
+          pageId: 'specialty',
+          pageTitle: selectedMod ? `课程提分专项 · ${selectedMod.title}` : '课程提分专项',
+          courseId: course.id,
+          courseName: course.name,
+          chapterId: currentQ.chapterId || null,
+          questionId: currentQ.id,
+          questionIndex: activeQIdx + 1,
+          questionTotal: questions.length,
+          userAnswerDraft: userAnswer || null,
+          answerRevealed: Boolean(gradeRes),
+          currentAction: gradeRes
+            ? `查看专项训练第 ${activeQIdx + 1} 题解析`
+            : `正在练习专项训练第 ${activeQIdx + 1} 题`,
+        }
+      : {
+          pageId: 'specialty',
+          pageTitle: selectedMod ? `课程提分专项 · ${selectedMod.title}` : '课程提分专项',
+          courseId: course.id,
+          courseName: course.name,
+          questionId: null,
+          currentAction: selectedMod ? `学习专项指南：${selectedMod.title}` : '浏览课程提分专项',
+        }
+  );
 
   const getSpecialtyMaxScore = (q: Question): number => {
     if (q.type === 'material_analysis') {
@@ -643,14 +669,7 @@ export const SpecialtyView: React.FC<SpecialtyViewProps> = ({ course, isAdmin = 
                           本专题暂无已入库题目，点击右上角「一键加载考纲校核精选例题」或前往「考点地图 → 题库健康」按缺口补题。
                         </div>
                       ) : (
-                        <div ref={practiceCardRef} className="space-y-4">
-                          <SelectionAskPopover
-                            containerRef={practiceCardRef}
-                            onAction={(quotedText, autoPrompt) => {
-                              setAiDrawerOpen(true);
-                              setPendingSelection({ quotedText, autoPrompt, seq: Date.now() });
-                            }}
-                          />
+                        <div className="space-y-4">
                           {/* Question Badges */}
                           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                             <div className="flex flex-wrap items-center gap-1.5">
@@ -694,10 +713,31 @@ export const SpecialtyView: React.FC<SpecialtyViewProps> = ({ course, isAdmin = 
                                 <Flag className="h-3.5 w-3.5" /> 纠错 / 图错反馈
                               </button>
                               <button
-                                onClick={() => setAiDrawerOpen((v) => !v)}
+                                type="button"
+                                data-testid="specialty-ask-teacher-btn"
+                                onClick={() =>
+                                  openTeacher({
+                                    pageContextOverride: {
+                                      pageId: 'specialty',
+                                      pageTitle: selectedMod ? `课程提分专项 · ${selectedMod.title}` : '课程提分专项',
+                                      courseId: course.id,
+                                      courseName: course.name,
+                                      chapterId: currentQ.chapterId || null,
+                                      questionId: currentQ.id,
+                                      questionIndex: activeQIdx + 1,
+                                      questionTotal: questions.length,
+                                      userAnswerDraft: userAnswer || null,
+                                      answerRevealed: Boolean(gradeRes),
+                                      currentAction: gradeRes
+                                        ? `复盘专项训练第 ${activeQIdx + 1} 题解析`
+                                        : `专项训练第 ${activeQIdx + 1} 题请求讲解`,
+                                    },
+                                  })
+                                }
                                 className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1 text-xs font-bold text-white hover:bg-indigo-700"
+                                title="唤起右下角全局 AI 私人老师讲解本题"
                               >
-                                <MessageSquareText className="h-3.5 w-3.5" /> 向AI提问
+                                <MessageSquareText className="h-3.5 w-3.5" /> 问私人老师
                               </button>
                             </div>
                           </div>
@@ -985,17 +1025,6 @@ export const SpecialtyView: React.FC<SpecialtyViewProps> = ({ course, isAdmin = 
           </div>
         </div>
       )}
-      <QuestionAiDrawer
-        open={aiDrawerOpen && Boolean(currentQ)}
-        onClose={() => setAiDrawerOpen(false)}
-        questionId={currentQ?.id || null}
-        questionLabel={currentQ ? `专项训练 · ${QUESTION_TYPE_META[currentQ.type]?.label || currentQ.type}` : undefined}
-        answerRevealed={Boolean(gradeRes)}
-        userAnswer={userAnswer}
-        latestFeedback={gradeRes?.aiFeedbackMarkdown || ''}
-        pendingSelection={pendingSelection}
-        onClearPendingSelection={() => setPendingSelection(null)}
-      />
 
       {feedbackOpen && currentQ && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">

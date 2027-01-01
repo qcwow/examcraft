@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -14,7 +14,7 @@ import {
 import { drillApi } from '../features/drill';
 import { examApi } from '../features/exam';
 import { mistakesApi } from '../features/mistakes';
-import { useRegisterAiPageContext } from '../features/ai-agent';
+import { useAiPageContext, useRegisterAiPageContext } from '../features/ai-agent';
 import {
   ERROR_CATEGORY_LABELS,
   QUESTION_TYPE_META,
@@ -26,7 +26,6 @@ import {
 import { RichContent } from './RichContent';
 import { MissingImageNotice, QuestionMedia } from '../shared/components/QuestionMedia';
 import { QuestionVerifyBar } from './QuestionVerifyBar';
-import { QuestionAiDrawer, SelectionAskPopover, type SelectionAskRequest } from './QuestionAiDrawer';
 import { MaterialSubScoresView, parseMaterialAnswers } from './MaterialAnalysisSection';
 
 interface MistakesViewProps {
@@ -57,16 +56,14 @@ export const MistakesView: React.FC<MistakesViewProps> = ({
   const [editingReason, setEditingReason] = useState<Record<string, string>>({});
   const [editingRef, setEditingRef] = useState<Record<string, string>>({});
   const [msg, setMsg] = useState('');
-  const [aiQuestion, setAiQuestion] = useState<{ id: string; label: string; userAnswer: string; feedback: string } | null>(null);
-  const [pendingSelection, setPendingSelection] = useState<SelectionAskRequest | null>(null);
-  const listContainerRef = useRef<HTMLDivElement | null>(null);
+  const { openTeacher } = useAiPageContext();
 
   useRegisterAiPageContext({
     pageId: 'mistakes',
     pageTitle: '错题与间隔复测',
     courseId: course.id,
     courseName: course.name,
-    questionId: aiQuestion?.id || records[0]?.questionId || null,
+    questionId: records[0]?.questionId || null,
     answerRevealed: true,
     currentAction: `查看错题本（当前筛选 ${records.length} 道错题）`,
   });
@@ -225,26 +222,8 @@ export const MistakesView: React.FC<MistakesViewProps> = ({
           <p className="text-xs text-slate-400 mt-1">在专项刷题或模拟考试中失分的题目（不含AI批改失败的待批改题）会自动进入此处。</p>
         </div>
       ) : (
-        <div ref={listContainerRef} className="space-y-4">
-          <SelectionAskPopover
-            containerRef={listContainerRef}
-            onAction={(quotedText, autoPrompt) => {
-              const sel = window.getSelection();
-              const node = sel?.anchorNode;
-              const el = node instanceof HTMLElement ? node : node?.parentElement;
-              const qid = el?.closest('[data-qid]')?.getAttribute('data-qid');
-              const matched = records.find((r) => r.question.id === qid) || records[0];
-              if (!matched) return;
-              setAiQuestion({
-                id: matched.question.id,
-                label: `错题 · ${QUESTION_TYPE_META[matched.question.type]?.label || matched.question.type}`,
-                userAnswer: matched.lastUserAnswer || '',
-                feedback: matched.errorReason || '',
-              });
-              setPendingSelection({ quotedText, autoPrompt, seq: Date.now() });
-            }}
-          />
-          {records.map((m) => {
+        <div className="space-y-4">
+          {records.map((m, mIdx) => {
             const isDue = m.status !== 'graduated' && (!m.nextRetestAt || new Date(m.nextRetestAt).getTime() <= Date.now());
             return (
               <div key={m.id} data-qid={m.question.id} className="rounded-2xl border border-slate-200 bg-white p-5 space-y-4">
@@ -448,17 +427,30 @@ export const MistakesView: React.FC<MistakesViewProps> = ({
                     />
                   </div>
                   <button
+                    type="button"
+                    data-testid="mistake-ask-teacher-btn"
                     onClick={() =>
-                      setAiQuestion({
-                        id: m.question.id,
-                        label: `错题 · ${QUESTION_TYPE_META[m.question.type]?.label || m.question.type}`,
-                        userAnswer: m.lastUserAnswer || '',
-                        feedback: m.errorReason || '',
+                      openTeacher({
+                        pageContextOverride: {
+                          pageId: 'mistakes',
+                          pageTitle: '错题与间隔复测',
+                          courseId: course.id,
+                          courseName: course.name,
+                          questionId: m.question.id,
+                          questionIndex: mIdx + 1,
+                          questionTotal: records.length,
+                          userAnswerDraft: m.lastUserAnswer || null,
+                          answerRevealed: true,
+                          currentAction: m.errorReason
+                            ? `错题精讲（已记录错因：${m.errorReason.slice(0, 80)}）`
+                            : `错题精讲 · ${QUESTION_TYPE_META[m.question.type]?.label || m.question.type}`,
+                        },
                       })
                     }
                     className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-indigo-700"
+                    title="唤起右下角全局 AI 私人老师精讲本题"
                   >
-                    <MessageSquareText className="h-3.5 w-3.5" /> 向AI提问
+                    <MessageSquareText className="h-3.5 w-3.5" /> 问私人老师
                   </button>
                 </div>
               </div>
@@ -509,17 +501,6 @@ export const MistakesView: React.FC<MistakesViewProps> = ({
           </div>
         </div>
       )}
-      <QuestionAiDrawer
-        open={Boolean(aiQuestion)}
-        onClose={() => setAiQuestion(null)}
-        questionId={aiQuestion?.id || null}
-        questionLabel={aiQuestion?.label}
-        answerRevealed={true}
-        userAnswer={aiQuestion?.userAnswer}
-        latestFeedback={aiQuestion?.feedback}
-        pendingSelection={pendingSelection}
-        onClearPendingSelection={() => setPendingSelection(null)}
-      />
     </div>
   );
 };

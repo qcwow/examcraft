@@ -49,9 +49,8 @@ import { RichContent } from './RichContent';
 import { MissingImageNotice, QuestionMedia } from '../shared/components/QuestionMedia';
 import { AnswerPhoto, ReferenceDiagram } from './AnswerMedia';
 import { QuestionVerifyBar } from './QuestionVerifyBar';
-import { QuestionAiDrawer, SelectionAskPopover, type SelectionAskRequest } from './QuestionAiDrawer';
 import { MaterialAnalysisInput, MaterialSubScoresView } from './MaterialAnalysisSection';
-import { useRegisterAiPageContext } from '../features/ai-agent';
+import { useAiPageContext, useRegisterAiPageContext } from '../features/ai-agent';
 
 interface MockExamViewProps {
   course: Course;
@@ -106,9 +105,7 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
   const [manualScoreDraft, setManualScoreDraft] = useState<Record<string, number>>({});
   const [manualNoteDraft, setManualNoteDraft] = useState<Record<string, string>>({});
   const [error, setError] = useState('');
-  const [aiExamItem, setAiExamItem] = useState<{ questionId: string; label: string; userAnswer: string; feedback: string } | null>(null);
-  const [pendingSelection, setPendingSelection] = useState<SelectionAskRequest | null>(null);
-  const examQuestionsRef = useRef<HTMLDivElement | null>(null);
+  const { openTeacher } = useAiPageContext();
 
   // Exam runner local state
   const [localAnswers, setLocalAnswers] = useState<Record<string, string>>({});
@@ -1192,29 +1189,7 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
 
         {/* Paper Grid: Questions + Answer Sheet */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          <div ref={examQuestionsRef} className="lg:col-span-9 space-y-4">
-            <SelectionAskPopover
-              containerRef={examQuestionsRef}
-              disabled={!isGraded}
-              onAction={(quotedText, autoPrompt) => {
-                if (!isGraded) return;
-                const sel = window.getSelection();
-                const node = sel?.anchorNode;
-                const el = node instanceof HTMLElement ? node : node?.parentElement;
-                const qid = el?.closest('[data-qid]')?.getAttribute('data-qid');
-                const foundIdx = activeExam.items.findIndex((it) => it.questionId === qid);
-                const targetIdx = foundIdx >= 0 ? foundIdx : 0;
-                const target = activeExam.items[targetIdx];
-                if (!target) return;
-                setAiExamItem({
-                  questionId: target.questionId,
-                  label: `第 ${targetIdx + 1} 题 · ${QUESTION_TYPE_META[target.question.type]?.label || target.question.type}`,
-                  userAnswer: target.userAnswer || localAnswers[target.id] || '',
-                  feedback: target.aiFeedbackMarkdown || '',
-                });
-                setPendingSelection({ quotedText, autoPrompt, seq: Date.now() });
-              }}
-            />
+          <div className="lg:col-span-9 space-y-4">
             {activeExam.items.map((item, idx) => {
               const q = item.question;
               const ans = localAnswers[item.id] || '';
@@ -1559,17 +1534,30 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
                           />
                         </div>
                         <button
+                          type="button"
+                          data-testid="mock-ask-teacher-btn"
                           onClick={() =>
-                            setAiExamItem({
-                              questionId: item.questionId,
-                              label: `第 ${idx + 1} 题 · ${QUESTION_TYPE_META[q.type]?.label || q.type}`,
-                              userAnswer: item.userAnswer || localAnswers[item.id] || '',
-                              feedback: item.aiFeedbackMarkdown || '',
+                            openTeacher({
+                              pageContextOverride: {
+                                pageId: 'mock',
+                                pageTitle: '模拟考复盘',
+                                courseId: course.id,
+                                courseName: course.name,
+                                examId: activeExam.id,
+                                examStatus: activeExam.status,
+                                questionId: item.questionId,
+                                questionIndex: idx + 1,
+                                questionTotal: activeExam.items.length,
+                                userAnswerDraft: item.userAnswer || localAnswers[item.id] || null,
+                                answerRevealed: true,
+                                currentAction: `复盘模拟卷第 ${idx + 1} 题（${QUESTION_TYPE_META[q.type]?.label || q.type}）`,
+                              },
                             })
                           }
                           className="no-print inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-indigo-700"
+                          title="唤起右下角全局 AI 私人老师精讲本题"
                         >
-                          <MessageSquareText className="h-3.5 w-3.5" /> 向AI提问
+                          <MessageSquareText className="h-3.5 w-3.5" /> 问私人老师
                         </button>
                       </div>
                     </div>
@@ -1629,21 +1617,6 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
           </div>
         </div>
 
-        {/* Post-exam Question AI Drawer (strictly disabled while formal mock exam is in_progress) */}
-        {isGraded && (
-          <QuestionAiDrawer
-            open={Boolean(aiExamItem)}
-            onClose={() => setAiExamItem(null)}
-            questionId={aiExamItem?.questionId || null}
-            questionLabel={aiExamItem?.label}
-            answerRevealed={true}
-            userAnswer={aiExamItem?.userAnswer}
-            latestFeedback={aiExamItem?.feedback}
-            examId={activeExam.id}
-            pendingSelection={pendingSelection}
-            onClearPendingSelection={() => setPendingSelection(null)}
-          />
-        )}
         {publishGuardModal}
       </div>
     );
