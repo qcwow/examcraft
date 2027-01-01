@@ -53,6 +53,7 @@ import {
   findExamRowById,
   findExamTemplateById,
   findInterruptedSubmittedExams,
+  findQuestionAvailabilityForTemplate,
   findShareablePublicQuestionsByType,
   findUserPracticedQuestionIds,
   findVisibleCourseQuestionsByType,
@@ -77,6 +78,15 @@ import {
   updateExamResumed,
 } from './exam.repository.ts';
 import { computeExamTimingState } from './exam.timing.ts';
+import {
+  classifyTemplatePaperKind,
+  computePastPaperAudit,
+  parseTemplateQuestionEntries,
+  resolveOriginalFileInfoForTemplate,
+} from './pastPaper.service.ts';
+import { listAllCourseTemplatesOptimizedForUser } from './pastPaperList.service.ts';
+import { invalidatePastPaperAuditCacheByTemplate } from '../../services/pastPaperCacheInvalidator.ts';
+import { recordPastPaperReviewLog } from './pastPaperReview.service.ts';
 
 export const MAX_GRADING_RECOVERY_RETRIES = 3;
 export const GRADING_STALE_TIMEOUT_MS = 120_000;
@@ -175,6 +185,29 @@ export function getExamDetailForUser(userId: string, examId: string) {
       ? rawJobStatus
       : 'idle';
 
+  const configObj = safeJsonParse<Record<string, unknown>>(String(exam.config_json || '{}'), {});
+  const itemMetaList = Array.isArray(configObj.paperItemMeta)
+    ? (configObj.paperItemMeta as Array<{ questionId?: string; rawNumber?: string; sectionTitle?: string }>)
+    : [];
+  const tplRow = exam.template_id ? findExamTemplateById(String(exam.template_id)) : undefined;
+  const tplPaperKind = tplRow ? classifyTemplatePaperKind(tplRow) : (configObj.paperKind as string | undefined);
+  const isPastExam = tplPaperKind === 'past_exam' || Boolean(configObj.isPastExam);
+  const origFileRes = tplRow ? resolveOriginalFileInfoForTemplate(tplRow) : null;
+  const originalFileBlockedDuringExam = Boolean(
+    exam.status === 'in_progress' && origFileRes?.info.hasOriginalFile && origFileRes.info.containsAnswers
+  );
+  const missingQuestionNumbers = Array.isArray(configObj.missingQuestionNumbers)
+    ? (configObj.missingQuestionNumbers as string[])
+    : [];
+  const missingQuestionCount = Number(configObj.missingQuestionCount || missingQuestionNumbers.length || 0);
+  const isPartialPaper = Boolean(configObj.isPartialPaper || missingQuestionCount > 0);
+  const originalTotalScore =
+    typeof configObj.originalTotalScore === 'number'
+      ? configObj.originalTotalScore
+      : tplRow?.original_total_score !== null && tplRow?.original_total_score !== undefined
+        ? Number(tplRow.original_total_score)
+        : null;
+
   const mediaMap = getQuestionMediaMap(
     items.map((row) => String(row.question_id)),
     showAnswers
@@ -185,12 +218,24 @@ export function getExamDetailForUser(userId: string, examId: string) {
     courseId: exam.course_id,
     title: exam.title,
     mode: exam.mode,
-    config: safeJsonParse(String(exam.config_json || '{}'), {}),
+    config: configObj,
     durationMinutes: exam.duration_minutes,
     totalScore: exam.total_score,
     earnedScore: exam.earned_score,
     status: exam.status,
     templateId: exam.template_id ? String(exam.template_id) : null,
+    isPastExam,
+    paperKind: tplPaperKind || undefined,
+    examYear: String(tplRow?.exam_year || configObj.examYear || ''),
+    semester: String(tplRow?.semester || configObj.semester || ''),
+    schoolName: String(tplRow?.school_name || configObj.schoolName || ''),
+    paperVariant: String(tplRow?.paper_variant || configObj.paperVariant || ''),
+    isPartialPaper,
+    originalTotalScore,
+    missingQuestionCount,
+    missingQuestionNumbers,
+    hasOriginalFile: Boolean(origFileRes?.info.hasOriginalFile),
+    originalFileBlockedDuringExam,
     reusedQuestionCount: Number(exam.reused_question_count || 0),
     generatedQuestionCount: Number(exam.generated_question_count || 0),
     generationTokens: Number(exam.generation_tokens || 0),
@@ -222,42 +267,47 @@ export function getExamDetailForUser(userId: string, examId: string) {
       startedAt: exam.grading_started_at ? String(exam.grading_started_at) : null,
       heartbeatAt: exam.grading_heartbeat_at ? String(exam.grading_heartbeat_at) : null,
     },
-    items: items.map((row) => ({
-      id: row.id,
-      examId: row.exam_id,
-      questionId: row.question_id,
-      idx: row.idx,
-      maxScore: row.max_score,
-      userAnswer: row.user_answer || '',
-      isCorrect: row.is_correct === null ? null : Boolean(row.is_correct),
-      earnedScore: row.earned_score,
-      gradingStatus: row.grading_status || (row.earned_score !== null ? 'graded' : 'not_graded'),
-      gradingError: row.grading_error || '',
-      subScores: safeJsonParse(String(row.sub_scores_json || '[]'), []),
-      userImageData: row.user_image_data || '',
-      userDiagramCode: row.user_diagram_code || '',
-      aiFeedbackMarkdown: row.ai_feedback_markdown || '',
-      rubricBreakdown: safeJsonParse(String(row.rubric_breakdown_json || '[]'), []),
-      knowledgeReviewMarkdown: row.knowledge_review_markdown || '',
-      flagged: Boolean(row.flagged),
-      masteredMistake: Boolean(row.mastered_mistake),
-      question: {
-        id: row.question_id,
-        chapterId: row.chapter_id || null,
-        source: row.source,
-        type: row.type,
-        difficulty: row.difficulty,
-        stem: row.stem,
-        options: safeJsonParse<string[]>(String(row.options_json || '[]'), []),
-        answer: showAnswers ? row.answer : undefined,
-        rubric: showAnswers ? safeJsonParse<string[]>(String(row.rubric_json || '[]'), []) : undefined,
-        explanation: showAnswers ? row.explanation : undefined,
-        knowledgePoints: safeJsonParse<string[]>(String(row.knowledge_points_json || '[]'), []),
-        verifiedStatus: row.verified_status || 'unverified',
-        verifyNote: row.verify_note || '',
-        scopeStatus: row.scope_status || 'in_scope',
-        isAiGenerated: Boolean(row.is_ai_generated),
-        subQuestions: safeJsonParse(String(row.sub_questions_json || '[]'), []),
+    items: items.map((row, idx) => {
+      const meta = itemMetaList[idx];
+      return {
+        id: row.id,
+        examId: row.exam_id,
+        questionId: row.question_id,
+        idx: row.idx,
+        maxScore: row.max_score,
+        rawNumber: meta?.rawNumber || String(row.source_question_no || idx + 1),
+        sectionTitle: meta?.sectionTitle || '',
+        outOfScope: String(row.scope_status || 'in_scope') === 'out_of_scope',
+        userAnswer: row.user_answer || '',
+        isCorrect: row.is_correct === null ? null : Boolean(row.is_correct),
+        earnedScore: row.earned_score,
+        gradingStatus: row.grading_status || (row.earned_score !== null ? 'graded' : 'not_graded'),
+        gradingError: row.grading_error || '',
+        subScores: safeJsonParse(String(row.sub_scores_json || '[]'), []),
+        userImageData: row.user_image_data || '',
+        userDiagramCode: row.user_diagram_code || '',
+        aiFeedbackMarkdown: row.ai_feedback_markdown || '',
+        rubricBreakdown: safeJsonParse(String(row.rubric_breakdown_json || '[]'), []),
+        knowledgeReviewMarkdown: row.knowledge_review_markdown || '',
+        flagged: Boolean(row.flagged),
+        masteredMistake: Boolean(row.mastered_mistake),
+        question: {
+          id: row.question_id,
+          chapterId: row.chapter_id || null,
+          source: row.source,
+          type: row.type,
+          difficulty: row.difficulty,
+          stem: row.stem,
+          options: safeJsonParse<string[]>(String(row.options_json || '[]'), []),
+          answer: showAnswers ? row.answer : undefined,
+          rubric: showAnswers ? safeJsonParse<string[]>(String(row.rubric_json || '[]'), []) : undefined,
+          explanation: showAnswers ? row.explanation : undefined,
+          knowledgePoints: safeJsonParse<string[]>(String(row.knowledge_points_json || '[]'), []),
+          verifiedStatus: row.verified_status || 'unverified',
+          verifyNote: row.verify_note || '',
+          scopeStatus: row.scope_status || 'in_scope',
+          isAiGenerated: Boolean(row.is_ai_generated),
+          subQuestions: safeJsonParse(String(row.sub_questions_json || '[]'), []),
         referenceDiagramCode: showAnswers ? row.reference_diagram_code || '' : '',
         codeVerificationStatus: row.code_verification_status || 'not_applicable',
         commonMistake: showAnswers ? row.common_mistake || '' : '',
@@ -267,7 +317,8 @@ export function getExamDetailForUser(userId: string, examId: string) {
         missingImageReason: String(row.missing_image_reason || ''),
         imageReviewStatus: String(row.image_review_status || 'none'),
       },
-    })),
+      };
+    }),
   };
 }
 
@@ -681,43 +732,12 @@ export async function createMockExamForUser(user: AuthUser, input: CreateMockExa
 
 // ===== SHARED MOCK EXAM PAPER LIBRARY =====
 
-export function listCourseExamTemplatesForUser(user: AuthUser, courseId: string) {
-  assertCourseAccess(user, courseId);
-  const rows = listExamTemplateRows(courseId, user.id);
-  return rows.map((r) => {
-    const items = safeJsonParse<Array<{ questionId: string; maxScore: number }>>(String(r.question_items_json || '[]'), []);
-    const coverage = safeJsonParse<{
-      inScopeCount?: number;
-      verifiedCount?: number;
-      kpCount?: number;
-      sectionSummary?: Array<{ type: string; label: string; count: number; scorePerQuestion: number }>;
-    }>(String(r.scope_coverage_json || '{}'), {});
-    return {
-      id: String(r.id),
-      courseId: String(r.course_id),
-      title: String(r.title),
-      description: String(r.description || ''),
-      questionCount: items.length,
-      durationMinutes: Number(r.duration_minutes || 120),
-      totalScore: Number(r.total_score || 100),
-      difficultyLabel: String(r.difficulty_label || 'medium'),
-      scopeCoverage: {
-        inScopeCount: Number(coverage.inScopeCount ?? items.length),
-        verifiedCount: Number(coverage.verifiedCount ?? 0),
-        kpCount: Number(coverage.kpCount ?? 0),
-        sectionSummary: Array.isArray(coverage.sectionSummary) ? coverage.sectionSummary : [],
-      },
-      sourceMode: String(r.source_mode || 'hybrid'),
-      verifiedStatus: String(r.verified_status || 'unverified'),
-      creatorUserId: String(r.creator_user_id),
-      creatorName: String(r.creator_name || '平台用户'),
-      usageCount: Number(r.usage_count || 0),
-      myAttemptCount: Number(r.my_attempt_count || 0),
-      myBestScore: r.my_best_score !== null && r.my_best_score !== undefined ? Number(r.my_best_score) : null,
-      createdAt: String(r.created_at),
-      updatedAt: String(r.updated_at),
-    };
-  });
+export function listCourseExamTemplatesForUser(
+  user: AuthUser,
+  courseId: string,
+  options?: { includeQuestionItems?: boolean; kind?: 'all' | 'mock_only' | 'past_only' }
+) {
+  return listAllCourseTemplatesOptimizedForUser(user, courseId, options);
 }
 
 export interface ExamPublishPrivateItemInfo {
@@ -1142,7 +1162,7 @@ export function publishExamAsTemplateForUser(
 export function startExamFromTemplateForUser(
   user: AuthUser,
   templateId: string,
-  options?: { timingMode?: 'timed' | 'untimed' }
+  options?: { timingMode?: 'timed' | 'untimed'; allowPartial?: boolean }
 ) {
   const tpl = findExamTemplateById(templateId);
   if (!tpl || String(tpl.verified_status) === 'disabled') {
@@ -1151,25 +1171,67 @@ export function startExamFromTemplateForUser(
   const courseId = String(tpl.course_id);
   assertCourseAccess(user, courseId);
 
-  const tplItems = safeJsonParse<Array<{ questionId: string; maxScore: number }>>(String(tpl.question_items_json || '[]'), []);
+  // Strictly preserve original question IDs, exact order, original numbering, sections & scores —
+  // NEVER shuffle, replace, drop out-of-scope questions, or call AI to fill missing questions!
+  const tplItems = parseTemplateQuestionEntries(tpl.question_items_json);
   if (tplItems.length === 0) {
     throw new HttpError(400, '该试卷模板无有效题目', 'BAD_REQUEST');
   }
-  for (const it of tplItems) {
-    if (!isQuestionPublicShareable(String(it.questionId), courseId)) {
+
+  const availableItems: typeof tplItems = [];
+  const missingSlotNumbers: string[] = [];
+  for (let i = 0; i < tplItems.length; i++) {
+    const it = tplItems[i];
+    const qRow = findQuestionAvailabilityForTemplate(String(it.questionId));
+    if (qRow && qRow.course_id === courseId && (qRow.owner_user_id || qRow.visibility === 'private')) {
       throw new HttpError(
         409,
-        '该共享试卷模板包含已停用或无公开共享资格的题目，已阻止开考以保护数据权限。',
+        '该共享试卷模板包含非公开私人题目，已阻止开考以保护数据权限。',
         'TEMPLATE_QUESTION_UNAVAILABLE'
       );
     }
+    if (!qRow || qRow.course_id !== courseId || qRow.quality_status === 'disabled' || !isQuestionPublicShareable(String(it.questionId), courseId)) {
+      missingSlotNumbers.push(`第${it.rawNumber || i + 1}题`);
+      continue;
+    }
+    availableItems.push(it);
   }
+
+  if (availableItems.length === 0) {
+    throw new HttpError(
+      409,
+      '该试卷模板中的所有题目均已缺失或停用，无法开考。',
+      'TEMPLATE_QUESTION_UNAVAILABLE'
+    );
+  }
+
+  if (missingSlotNumbers.length > 0 && !options?.allowPartial) {
+    throw new HttpError(
+      409,
+      `原卷缺失 ${missingSlotNumbers.length} 道题（${missingSlotNumbers.slice(0, 8).join('、')}${
+        missingSlotNumbers.length > 8 ? ' 等' : ''
+      }），请确认以现有 ${availableItems.length}/${tplItems.length} 题开考（绝不会静默跳题或用 AI 补题）。`,
+      'TEMPLATE_PARTIAL_MISSING_QUESTIONS'
+    );
+  }
+
+  const auditRes = computePastPaperAudit(courseId, tpl);
+  const allMissingNums = Array.from(new Set([...missingSlotNumbers, ...auditRes.audit.missingNumbers]));
+  const isPartialPaper = auditRes.audit.isPartialPaper || missingSlotNumbers.length > 0;
 
   const examId = uid();
   const now = nowIso();
+  const paperKind = classifyTemplatePaperKind(tpl);
+  const isPastExam = paperKind === 'past_exam';
   const safeTimingMode: 'timed' | 'untimed' = options?.timingMode === 'untimed' ? 'untimed' : 'timed';
-  const durationMins = Number(tpl.duration_minutes || 120);
-  const totalScore = Number(tpl.total_score || 100);
+  const durationMins = Number(tpl.original_duration_minutes ?? tpl.duration_minutes ?? 120);
+  const scoredItems = availableItems.map((it) => ({
+    ...it,
+    effectiveMaxScore: Number(it.maxScore || 0) > 0 ? Number(it.maxScore) : 5,
+  }));
+  const totalScore =
+    Math.round(scoredItems.reduce((s, it) => s + it.effectiveMaxScore, 0) * 10) / 10 ||
+    Number(tpl.total_score || 100);
   const expiresAt = safeTimingMode === 'timed' ? new Date(Date.now() + durationMins * 60_000).toISOString() : null;
 
   insertExamWithItems({
@@ -1179,10 +1241,26 @@ export function startExamFromTemplateForUser(
     title: `${String(tpl.title)}`,
     mode: 'mock_exam',
     configJson: JSON.stringify({
-      sourceMode: 'template',
+      sourceMode: isPastExam ? 'past_exam' : 'template',
+      paperKind,
+      isPastExam,
       templateId,
+      examYear: String(tpl.exam_year || ''),
+      semester: String(tpl.semester || ''),
+      schoolName: String(tpl.school_name || ''),
+      paperVariant: String(tpl.paper_variant || ''),
+      isPartialPaper,
+      originalTotalScore: auditRes.audit.originalTotalScore,
+      missingQuestionCount: allMissingNums.length,
+      missingQuestionNumbers: allMissingNums,
       timingMode: safeTimingMode,
       blueprint: safeJsonParse(String(tpl.blueprint_json || '{}'), {}),
+      paperItemMeta: scoredItems.map((it) => ({
+        questionId: it.questionId,
+        rawNumber: it.rawNumber || '',
+        sectionTitle: it.sectionTitle || '',
+        scoreSource: it.scoreSource || 'estimated_by_type',
+      })),
     }),
     durationMinutes: durationMins,
     totalScore,
@@ -1190,12 +1268,12 @@ export function startExamFromTemplateForUser(
     timingMode: safeTimingMode,
     expiresAt,
     templateId,
-    reusedQuestionCount: tplItems.length,
+    reusedQuestionCount: scoredItems.length,
     generatedQuestionCount: 0,
     generationTokens: 0,
     generationCost: null,
     generationCurrency: 'CNY',
-    items: tplItems.map((it) => ({ questionId: String(it.questionId), maxScore: Number(it.maxScore || 5) })),
+    items: scoredItems.map((it) => ({ questionId: String(it.questionId), maxScore: it.effectiveMaxScore })),
   });
   incrementExamTemplateUsage(templateId);
 
@@ -1203,11 +1281,17 @@ export function startExamFromTemplateForUser(
     id: examId,
     templateId,
     title: String(tpl.title),
-    questionCount: tplItems.length,
+    isPastExam,
+    paperKind,
+    isPartialPaper,
+    originalTotalScore: auditRes.audit.originalTotalScore,
+    missingQuestionCount: allMissingNums.length,
+    missingQuestionNumbers: allMissingNums,
+    questionCount: scoredItems.length,
     totalScore,
     timingMode: safeTimingMode,
     expiresAt,
-    reusedQuestionCount: tplItems.length,
+    reusedQuestionCount: scoredItems.length,
     generatedQuestionCount: 0,
     generationTokens: 0,
   };
@@ -1221,8 +1305,28 @@ export function updateExamTemplateStatusByManager(
   const tpl = findExamTemplateById(templateId);
   if (!tpl) throw new HttpError(404, '试卷模板不存在', 'NOT_FOUND');
   assertCourseManage(user, String(tpl.course_id));
-  updateExamTemplateStatusRow(templateId, verifiedStatus, nowIso());
-  return { ok: true, templateId, verifiedStatus };
+  const now = nowIso();
+  const nextReviewStatus =
+    verifiedStatus === 'human_verified'
+      ? 'human_verified'
+      : verifiedStatus === 'ai_reviewed'
+        ? 'ai_prereviewed'
+        : 'pending_review';
+  updateExamTemplateStatusRow(templateId, verifiedStatus, now, {
+    reviewStatus: nextReviewStatus,
+    reviewedBy: user.id,
+  });
+  recordPastPaperReviewLog({
+    templateId,
+    courseId: String(tpl.course_id),
+    actorUserId: user.id,
+    action: 'toggle_verified_status',
+    prevReviewStatus: String(tpl.review_status || 'pending_review'),
+    nextReviewStatus,
+    note: `管理状态调整为 ${verifiedStatus}`,
+  });
+  invalidatePastPaperAuditCacheByTemplate(templateId);
+  return { ok: true, templateId, verifiedStatus, reviewStatus: nextReviewStatus };
 }
 
 export function createWeaknessExamForUser(

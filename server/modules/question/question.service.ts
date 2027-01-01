@@ -5,6 +5,7 @@ import { assertChoiceQuestionValidForVerification } from '../../services/choiceO
 import { buildCourseContext } from '../../services/courseContext.ts';
 import { assertCourseAccess, canManageCourse } from '../../services/coursePermissions.ts';
 import { autoLinkQuestion } from '../../services/kpMatcher.ts';
+import { invalidatePastPaperAuditCacheByQuestion } from '../../services/pastPaperCacheInvalidator.ts';
 import {
   chatCompletion,
   chatJSON,
@@ -568,6 +569,7 @@ export function updateQuestionByAdmin(questionId: string, fields: Record<string,
 
   const updated = updateQuestionFields(questionId, fields);
   if (!updated) throw new HttpError(404, '题目不存在', 'NOT_FOUND');
+  invalidatePastPaperAuditCacheByQuestion(questionId, String(updated.course_id));
   // Auto-link only if question does not already have confirmed links (strictly preserves manual confirmations)
   autoLinkQuestion(String(updated.course_id), questionId, { skipIfConfirmed: true });
   return serializeQuestion(updated);
@@ -619,6 +621,7 @@ ${nextAnswer}`,
     (params.verifyNote || '已人工/搜题软件核验').trim() || '已人工/搜题软件核验'
   );
   if (!updated) throw new HttpError(404, '题目不存在', 'NOT_FOUND');
+  invalidatePastPaperAuditCacheByQuestion(q.id, q.courseId);
   return serializeQuestion(updated);
 }
 
@@ -776,4 +779,5 @@ export async function lookupExternalTiku(user: AuthUser, questionId: string) {
 export function deleteQuestionForUser(user: AuthUser, questionId: string): void {
   assertQuestionManageable(questionId, user);
   deleteQuestionById(questionId);
+  invalidatePastPaperAuditCacheByQuestion(questionId);
 }

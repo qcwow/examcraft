@@ -20,4 +20,18 @@ export {
   type ThreeWayMergeResult,
 } from './utils/autoSaveCoordinator';
 export { submitExamSafely, type SafeSubmitOutcome } from './utils/submitRecovery';
+export {
+  PastPapersTabView,
+  getTemplatePaperKindMeta,
+  getPaperSourceCategoryMeta,
+  getCompletenessMeta,
+} from './components/PastPapersTabView';
+export { PastPaperReviewWorkbench, REVIEW_STATUS_META, PAPER_EDITION_META } from './components/PastPaperReviewWorkbench';
+export {
+  usePastPaperListCache,
+  invalidatePastPaperListCache,
+  clearAllPastPaperListCache,
+  type PastPaperQueryState,
+} from './hooks/usePastPaperListCache';
+export { OriginalPaperViewerModal } from './components/OriginalPaperViewerModal';
 export { MockExamView } from '../../components/MockExamView';

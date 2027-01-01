@@ -26,6 +26,19 @@ export {
   type SkimScopedStats,
   type QuestionHintBundle,
 } from './useSkimMode';
+export {
+  DEFAULT_PAST_PAPER_PROGRESS,
+  getPastPaperProgressStorageKey,
+  getSlotKey,
+  loadPastPaperProgress,
+  savePastPaperProgress,
+  hasActivePaperFilter,
+  filterPastPaperSlots,
+  type PastPaperMode,
+  type PastPaperScopeFilter,
+  type PastPaperProgressState,
+  type PastPaperStorageAdapter,
+} from './pastPaperProgress';
 export { QuestionAnswerReviewPanel } from './components/QuestionAnswerReviewPanel';
 export { SkimQuestionPanel } from './components/SkimQuestionPanel';
 export { SkimNavigatorPanel } from './components/SkimNavigatorPanel';

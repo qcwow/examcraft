@@ -47,6 +47,7 @@ interface QuestionImportCenterViewProps {
   activeCourseId: string | null;
   initialMaterialId?: string | null;
   onQuestionsPublished?: () => void;
+  onOpenPublishedPaperAction?: (action: 'view' | 'exam' | 'drill' | 'skim', courseId: string, templateId: string) => void;
 }
 
 const SOURCE_OPTIONS: Array<{ value: ImportSourceType; label: string }> = [
@@ -65,6 +66,7 @@ export const QuestionImportCenterView: React.FC<QuestionImportCenterViewProps> =
   activeCourseId,
   initialMaterialId,
   onQuestionsPublished,
+  onOpenPublishedPaperAction,
 }) => {
   const isAdmin = currentUser.role === 'admin';
 
@@ -119,7 +121,9 @@ export const QuestionImportCenterView: React.FC<QuestionImportCenterViewProps> =
   const [aiCompleteExplanation, setAiCompleteExplanation] = useState(true);
   const [enableDualVerify, setEnableDualVerify] = useState(false);
   const [pageRange, setPageRange] = useState('');
-  const [publishMode, setPublishMode] = useState<ImportPublishMode>('bank_only');
+  // Default to `bank_and_paper` for past_exam papers so published past exams immediately join the Past Paper Library!
+  const [publishMode, setPublishMode] = useState<ImportPublishMode>('bank_and_paper');
+  const [buildingTemplateJobId, setBuildingTemplateJobId] = useState<string | null>(null);
 
   // Entry payloads
   const [paperFiles, setPaperFiles] = useState<File[]>([]);
@@ -506,7 +510,11 @@ export const QuestionImportCenterView: React.FC<QuestionImportCenterViewProps> =
                 <label className="block text-[11px] font-bold text-slate-500 mb-1">题目来源</label>
                 <select
                   value={sourceType}
-                  onChange={(e) => setSourceType(e.target.value as ImportSourceType)}
+                  onChange={(e) => {
+                    const nextType = e.target.value as ImportSourceType;
+                    setSourceType(nextType);
+                    if (nextType === 'past_exam') setPublishMode('bank_and_paper');
+                  }}
                   className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2"
                 >
                   {SOURCE_OPTIONS.map((o) => (
@@ -572,9 +580,9 @@ export const QuestionImportCenterView: React.FC<QuestionImportCenterViewProps> =
                   onChange={(e) => setPublishMode(e.target.value as ImportPublishMode)}
                   className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2"
                 >
-                  <option value="bank_only">加入课程公共题库</option>
-                  <option value="bank_and_paper">公共题库 + 还原历年试卷库</option>
-                  <option value="paper_only">仅建立试卷模板并关联题库</option>
+                  <option value="bank_and_paper">同时加入公共题库和历年试卷库（真题推荐）</option>
+                  <option value="bank_only">仅加入课程公共题库</option>
+                  <option value="paper_only">仅建立历年试卷模板并关联题库</option>
                 </select>
               </div>
             </div>
@@ -1000,6 +1008,7 @@ export const QuestionImportCenterView: React.FC<QuestionImportCenterViewProps> =
               if (isAdmin) void loadAdminData();
               onQuestionsPublished?.();
             }}
+            onOpenPublishedPaperAction={onOpenPublishedPaperAction}
           />
         ) : (
           <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-12 text-center space-y-2 text-xs text-slate-500">
@@ -1145,17 +1154,57 @@ export const QuestionImportCenterView: React.FC<QuestionImportCenterViewProps> =
                           <span className="rounded-md bg-indigo-50 px-2 py-0.5 text-[10px] font-bold text-indigo-700">{j.status}</span>
                         </td>
                         <td className="px-3 py-2.5 text-right">
-                          <button
-                            type="button"
-                            data-testid={`admin-open-job-${j.id}`}
-                            onClick={() => {
-                              setActiveJobId(j.id);
-                              setSubTab('workbench');
-                            }}
-                            className="rounded-lg bg-emerald-600 px-3 py-1 text-[11px] font-bold text-white hover:bg-emerald-700"
-                          >
-                            进入审核工作台
-                          </button>
+                          <div className="inline-flex items-center gap-1.5 justify-end">
+                            {j.stats.publishedCount > 0 && !j.publishedTemplateId && (
+                              <button
+                                type="button"
+                                disabled={buildingTemplateJobId === j.id}
+                                data-testid={`admin-build-template-${j.id}`}
+                                onClick={async () => {
+                                  setBuildingTemplateJobId(j.id);
+                                  try {
+                                    const tpl = await api.post<{ id: string; title: string; questionCount: number }>(
+                                      `/api/exams/past-papers/from-import-job/${j.id}`,
+                                      {}
+                                    );
+                                    setBanner({
+                                      type: 'ok',
+                                      text: `已零 Token 建立历年真题原卷模板《${tpl.title}》（${tpl.questionCount} 题），现可在「整套模拟考试 → 历年真题」直接开考或练习。`,
+                                    });
+                                    void loadAdminData();
+                                    void loadContributions();
+                                  } catch (err) {
+                                    setBanner({ type: 'err', text: `建卷失败：${(err as Error).message}` });
+                                  } finally {
+                                    setBuildingTemplateJobId(null);
+                                  }
+                                }}
+                                className="rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-[11px] font-bold text-indigo-700 hover:bg-indigo-100 disabled:opacity-50"
+                              >
+                                {buildingTemplateJobId === j.id ? '建卷中...' : '建立原卷模板'}
+                              </button>
+                            )}
+                            {j.publishedTemplateId && onOpenPublishedPaperAction && (
+                              <button
+                                type="button"
+                                onClick={() => onOpenPublishedPaperAction('view', j.courseId, j.publishedTemplateId!)}
+                                className="rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] font-bold text-emerald-700 hover:bg-emerald-100"
+                              >
+                                查看原卷
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              data-testid={`admin-open-job-${j.id}`}
+                              onClick={() => {
+                                setActiveJobId(j.id);
+                                setSubTab('workbench');
+                              }}
+                              className="rounded-lg bg-emerald-600 px-3 py-1 text-[11px] font-bold text-white hover:bg-emerald-700"
+                            >
+                              进入审核工作台
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     ))

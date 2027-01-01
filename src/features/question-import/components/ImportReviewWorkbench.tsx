@@ -37,6 +37,7 @@ import {
   type QuestionImportJobDetail,
   type QuestionType,
 } from '../../../shared/types';
+import { api } from '../../../shared/api/client';
 import { getUserStorageItem, setUserStorageItem } from '../../../shared/storage/userStorage';
 import { patchUrlRouteParams, readUrlRouteParams } from '../../../shared/utils/urlRouteState';
 import { questionImportApi } from '../api';
@@ -207,6 +208,7 @@ interface ImportReviewWorkbenchProps {
   isAdmin: boolean;
   onBack?: () => void;
   onPublished?: () => void;
+  onOpenPublishedPaperAction?: (action: 'view' | 'exam' | 'drill' | 'skim', courseId: string, templateId: string) => void;
 }
 
 export const ImportReviewWorkbench: React.FC<ImportReviewWorkbenchProps> = ({
@@ -215,6 +217,7 @@ export const ImportReviewWorkbench: React.FC<ImportReviewWorkbenchProps> = ({
   isAdmin,
   onBack,
   onPublished,
+  onOpenPublishedPaperAction,
 }) => {
   const initialPos = useMemo(() => readSavedWorkbenchPosition(currentUserId, jobId), [currentUserId, jobId]);
 
@@ -241,6 +244,12 @@ export const ImportReviewWorkbench: React.FC<ImportReviewWorkbenchProps> = ({
 
   const [busy, setBusy] = useState<string | null>(null);
   const [banner, setBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [publishedPaperCard, setPublishedPaperCard] = useState<{
+    templateId: string;
+    courseId: string;
+    importedCount: number;
+    completenessPct: number | null;
+  } | null>(null);
 
   const actionLockRef = useRef(false);
   const wbHydratedRef = useRef(false);
@@ -800,8 +809,18 @@ export const ImportReviewWorkbench: React.FC<ImportReviewWorkbenchProps> = ({
         type: res.publishedCount > 0 || res.reusedDuplicateCount > 0 ? 'ok' : 'err',
         text: `发布完成：新入公共题库 ${res.publishedCount} 题，复用重复题并补充来源 ${res.reusedDuplicateCount} 题${
           res.skippedAlreadyPublished > 0 ? `，已跳过重复发布 ${res.skippedAlreadyPublished} 题` : ''
-        }${res.publishedTemplateId ? '，已同步更新共享历年试卷模板' : ''}${warnText ? `。提示：${warnText}` : ''}`,
+        }${res.publishedTemplateId ? '，已建立历年真题试卷模板' : ''}${warnText ? `。提示：${warnText}` : ''}`,
       });
+      if (res.publishedTemplateId) {
+        const comp = res.paperCompleteness;
+        const pct = comp && comp.expectedCount > 0 ? Math.min(100, Math.round((comp.publishedCount / comp.expectedCount) * 100)) : 100;
+        setPublishedPaperCard({
+          templateId: res.publishedTemplateId,
+          courseId: detail.job.courseId,
+          importedCount: (comp?.publishedCount ?? (res.publishedCount + res.reusedDuplicateCount)),
+          completenessPct: pct,
+        });
+      }
       await loadDetail(true);
       onPublished?.();
     } catch (err) {
@@ -843,6 +862,105 @@ export const ImportReviewWorkbench: React.FC<ImportReviewWorkbenchProps> = ({
 
   return (
     <div data-testid="import-review-workbench" className="space-y-3">
+      {/* Post-Publish Past Paper Quick Action Card (Section VII) */}
+      {(publishedPaperCard || (job.publishedTemplateId && stats.publishedCount > 0)) && onOpenPublishedPaperAction && (
+        <div
+          data-testid="workbench-published-paper-actions"
+          className="rounded-2xl border border-emerald-200 bg-emerald-50/80 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-emerald-950"
+        >
+          <div className="space-y-0.5">
+            <div className="font-extrabold">
+              已成功导入 {publishedPaperCard?.importedCount ?? stats.publishedCount} 道题 · 已建立历年真题试卷
+              {publishedPaperCard?.completenessPct !== null && publishedPaperCard?.completenessPct !== undefined
+                ? ` · 试卷完整度 ${publishedPaperCard.completenessPct}%`
+                : stats.totalExtracted > 0
+                  ? ` · 试卷完整度 ${Math.min(100, Math.round((stats.publishedCount / stats.totalExtracted) * 100))}%`
+                  : ''}
+            </div>
+            <div className="text-[11px] text-emerald-800">
+              所有同课程授权用户现可在「整套模拟考试 → 历年真题」中按原卷顺序开考、逐题练习或看刷。
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() =>
+                onOpenPublishedPaperAction('view', job.courseId, publishedPaperCard?.templateId || job.publishedTemplateId!)
+              }
+              className="rounded-lg border border-emerald-300 bg-white px-3 py-1.5 font-bold text-emerald-800 hover:bg-emerald-100"
+            >
+              立即查看原卷
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                onOpenPublishedPaperAction('exam', job.courseId, publishedPaperCard?.templateId || job.publishedTemplateId!)
+              }
+              className="rounded-lg bg-indigo-600 px-3 py-1.5 font-bold text-white hover:bg-indigo-700"
+            >
+              开始原卷考试
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                onOpenPublishedPaperAction('drill', job.courseId, publishedPaperCard?.templateId || job.publishedTemplateId!)
+              }
+              className="rounded-lg bg-emerald-600 px-3 py-1.5 font-bold text-white hover:bg-emerald-700"
+            >
+              逐题练习
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                onOpenPublishedPaperAction('skim', job.courseId, publishedPaperCard?.templateId || job.publishedTemplateId!)
+              }
+              className="rounded-lg bg-amber-600 px-3 py-1.5 font-bold text-white hover:bg-amber-700"
+            >
+              原卷看刷
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Retroactive Build Original Paper Template for Previously bank_only Published Jobs */}
+      {isAdmin && stats.publishedCount > 0 && !job.publishedTemplateId && !publishedPaperCard && (
+        <div className="rounded-2xl border border-indigo-200 bg-indigo-50/60 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-indigo-950">
+          <span>
+            本批次已入公共题库 <strong>{stats.publishedCount}</strong> 题，但尚未建立历年真题原卷模板。
+          </span>
+          <button
+            type="button"
+            disabled={busy === 'build-tpl'}
+            data-testid="workbench-build-template-btn"
+            onClick={async () => {
+              setBusy('build-tpl');
+              try {
+                const tpl = await api.post<{ id: string; questionCount: number }>(
+                  `/api/exams/past-papers/from-import-job/${job.id}`,
+                  {}
+                );
+                setPublishedPaperCard({
+                  templateId: tpl.id,
+                  courseId: job.courseId,
+                  importedCount: tpl.questionCount,
+                  completenessPct: stats.totalExtracted > 0 ? Math.min(100, Math.round((tpl.questionCount / stats.totalExtracted) * 100)) : 100,
+                });
+                setBanner({ type: 'ok', text: `已零 Token 建立历年真题原卷模板（共 ${tpl.questionCount} 题）。` });
+                await loadDetail(true);
+                onPublished?.();
+              } catch (err) {
+                setBanner({ type: 'err', text: `建立原卷模板失败：${(err as Error).message}` });
+              } finally {
+                setBusy(null);
+              }
+            }}
+            className="rounded-lg bg-indigo-600 px-3 py-1.5 font-bold text-white hover:bg-indigo-700 disabled:opacity-50"
+          >
+            {busy === 'build-tpl' ? '建卷中...' : '建立原卷模板（0 Token）'}
+          </button>
+        </div>
+      )}
+
       {/* Top Batch Summary & Control Header */}
       <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-3 dark:border-slate-800 dark:bg-slate-900">
         <div className="flex flex-wrap items-center justify-between gap-2">

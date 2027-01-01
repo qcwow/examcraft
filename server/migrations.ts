@@ -2216,6 +2216,224 @@ const MIGRATIONS: MigrationDef[] = [
       ensureColumn(db, 'question_import_items', 'extraction_meta_json', "TEXT NOT NULL DEFAULT '{}'");
     },
   },
+  {
+    version: '20270101_026_past_paper_templates_and_recovery',
+    description: 'Add structured past-exam metadata, completeness audit, original file linkage, and paper_kind classification columns to exam_templates',
+    up: (db) => {
+      ensureColumn(db, 'exam_templates', 'paper_kind', "TEXT NOT NULL DEFAULT 'hybrid'");
+      ensureColumn(db, 'exam_templates', 'exam_year', "TEXT NOT NULL DEFAULT ''");
+      ensureColumn(db, 'exam_templates', 'semester', "TEXT NOT NULL DEFAULT ''");
+      ensureColumn(db, 'exam_templates', 'school_name', "TEXT NOT NULL DEFAULT ''");
+      ensureColumn(db, 'exam_templates', 'paper_variant', "TEXT NOT NULL DEFAULT ''");
+      ensureColumn(db, 'exam_templates', 'original_total_score', 'REAL DEFAULT NULL');
+      ensureColumn(db, 'exam_templates', 'original_duration_minutes', 'INTEGER DEFAULT NULL');
+      ensureColumn(db, 'exam_templates', 'expected_question_count', 'INTEGER DEFAULT NULL');
+      ensureColumn(db, 'exam_templates', 'source_material_id', 'TEXT DEFAULT NULL');
+      ensureColumn(db, 'exam_templates', 'import_job_id', 'TEXT DEFAULT NULL');
+      ensureColumn(db, 'exam_templates', 'original_file_contains_answers', 'INTEGER NOT NULL DEFAULT 0');
+      ensureColumn(db, 'exam_templates', 'completeness_status', "TEXT NOT NULL DEFAULT 'complete'");
+      ensureColumn(db, 'exam_templates', 'paper_meta_json', "TEXT NOT NULL DEFAULT '{}'");
+
+      // Safely classify existing exam_templates without losing any legacy records
+      const rows = db
+        .prepare('SELECT id, title, source_mode, scope_coverage_json FROM exam_templates')
+        .all() as Array<{ id: string; title: string; source_mode: string; scope_coverage_json: string }>;
+
+      for (const r of rows) {
+        let cov: Record<string, unknown> = {};
+        try {
+          cov = JSON.parse(r.scope_coverage_json || '{}') as Record<string, unknown>;
+        } catch {
+          cov = {};
+        }
+        const hasPastProvenance =
+          Boolean(cov.importJobId) ||
+          Boolean(cov.sourceMaterialId) ||
+          Boolean(cov.examYear) ||
+          Boolean(cov.paperVariant) ||
+          r.source_mode === 'past_exam' ||
+          r.source_mode === 'past_exam_import';
+        const paperKind = hasPastProvenance
+          ? 'past_exam'
+          : r.source_mode === 'ai_fresh'
+            ? 'ai_fresh'
+            : r.source_mode === 'bank_only'
+              ? 'bank_only'
+              : r.source_mode === 'shared_bank'
+                ? 'user_shared'
+                : 'hybrid';
+        const examYear = typeof cov.examYear === 'string' ? cov.examYear : '';
+        const paperVariant = cov.paperVariant === 'A' || cov.paperVariant === 'B' ? cov.paperVariant : '';
+        const importJobId = typeof cov.importJobId === 'string' && cov.importJobId ? cov.importJobId : null;
+        const expectedCnt = typeof cov.expectedCount === 'number' ? cov.expectedCount : null;
+        const missingCnt = typeof cov.missingCount === 'number' ? cov.missingCount : 0;
+        const compStatus = missingCnt > 0 ? 'partial' : 'complete';
+
+        db.prepare(`
+          UPDATE exam_templates
+          SET paper_kind = ?,
+              exam_year = CASE WHEN exam_year = '' THEN ? ELSE exam_year END,
+              paper_variant = CASE WHEN paper_variant = '' THEN ? ELSE paper_variant END,
+              import_job_id = COALESCE(import_job_id, ?),
+              expected_question_count = COALESCE(expected_question_count, ?),
+              completeness_status = ?
+          WHERE id = ?
+        `).run(paperKind, examYear, paperVariant, importJobId, expectedCnt, compStatus, r.id);
+      }
+
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_exam_templates_kind ON exam_templates(course_id, paper_kind, exam_year DESC);
+        CREATE INDEX IF NOT EXISTS idx_exam_templates_material ON exam_templates(source_material_id);
+        CREATE INDEX IF NOT EXISTS idx_exam_templates_import_job ON exam_templates(import_job_id);
+      `);
+    },
+  },
+  {
+    version: '20270101_027_paper_source_category',
+    description: 'Add paper_source_category column to exam_templates to distinguish past_exam, textbook_paper, teacher_paper, and practice_set',
+    up: (db) => {
+      ensureColumn(db, 'exam_templates', 'paper_source_category', "TEXT NOT NULL DEFAULT 'past_exam'");
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_exam_templates_source_category
+        ON exam_templates(course_id, paper_kind, paper_source_category);
+      `);
+    },
+  },
+  {
+    version: '20270101_028_past_paper_review_and_perf_cache',
+    description: 'Add past paper review status, edition, expected_count_source, confirmed skips, public audit cache, review logs, AI pre-review jobs, student feedbacks, and query performance indexes',
+    up: (db) => {
+      ensureColumn(db, 'exam_templates', 'review_status', "TEXT NOT NULL DEFAULT 'pending_review'");
+      ensureColumn(db, 'exam_templates', 'paper_edition', "TEXT NOT NULL DEFAULT 'full_original'");
+      ensureColumn(db, 'exam_templates', 'expected_count_source', "TEXT NOT NULL DEFAULT 'unknown'");
+      ensureColumn(db, 'exam_templates', 'confirmed_normal_skips_json', "TEXT NOT NULL DEFAULT '[]'");
+      ensureColumn(db, 'exam_templates', 'reviewed_by', 'TEXT DEFAULT NULL');
+      ensureColumn(db, 'exam_templates', 'reviewed_at', 'TEXT DEFAULT NULL');
+      ensureColumn(db, 'exam_templates', 'review_note', "TEXT NOT NULL DEFAULT ''");
+      ensureColumn(db, 'exam_templates', 'legacy_review_unconfirmed', 'INTEGER NOT NULL DEFAULT 0');
+
+      // Non-destructively classify legacy templates without real reviewer evidence
+      const rows = db
+        .prepare(
+          `SELECT id, verified_status, expected_question_count, import_job_id, reviewed_by, completeness_status
+           FROM exam_templates`
+        )
+        .all() as Array<{
+        id: string;
+        verified_status: string;
+        expected_question_count: number | null;
+        import_job_id: string | null;
+        reviewed_by: string | null;
+        completeness_status: string | null;
+      }>;
+
+      for (const r of rows) {
+        const legacyUnconfirmed = r.verified_status === 'human_verified' && !r.reviewed_by ? 1 : 0;
+        const reviewStatus =
+          r.verified_status === 'human_verified' && r.reviewed_by
+            ? 'human_verified'
+            : r.verified_status === 'ai_reviewed'
+              ? 'ai_prereviewed'
+              : 'pending_review';
+        const expectedCountSource =
+          r.expected_question_count !== null && r.expected_question_count !== undefined
+            ? r.import_job_id
+              ? 'original_paper'
+              : 'inferred'
+            : 'unknown';
+        const paperEdition =
+          r.completeness_status === 'partial' ? 'partial_original' : 'full_original';
+
+        db.prepare(`
+          UPDATE exam_templates
+          SET review_status = ?,
+              paper_edition = ?,
+              expected_count_source = ?,
+              legacy_review_unconfirmed = ?
+          WHERE id = ?
+        `).run(reviewStatus, paperEdition, expectedCountSource, legacyUnconfirmed, r.id);
+      }
+
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS past_paper_audit_cache (
+          template_id TEXT PRIMARY KEY,
+          course_id TEXT NOT NULL,
+          audit_json TEXT NOT NULL,
+          original_file_json TEXT NOT NULL,
+          question_count INTEGER NOT NULL DEFAULT 0,
+          cache_version INTEGER NOT NULL DEFAULT 1,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (template_id) REFERENCES exam_templates(id) ON DELETE CASCADE,
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS past_paper_review_logs (
+          id TEXT PRIMARY KEY,
+          template_id TEXT NOT NULL,
+          course_id TEXT NOT NULL,
+          actor_user_id TEXT NOT NULL,
+          action TEXT NOT NULL,
+          prev_review_status TEXT DEFAULT '',
+          next_review_status TEXT DEFAULT '',
+          note TEXT NOT NULL DEFAULT '',
+          diff_json TEXT NOT NULL DEFAULT '{}',
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (template_id) REFERENCES exam_templates(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS past_paper_ai_review_jobs (
+          id TEXT PRIMARY KEY,
+          template_id TEXT NOT NULL,
+          course_id TEXT NOT NULL,
+          user_id TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'pending',
+          total_pages INTEGER NOT NULL DEFAULT 0,
+          processed_pages INTEGER NOT NULL DEFAULT 0,
+          estimated_tokens INTEGER NOT NULL DEFAULT 0,
+          estimated_cost REAL DEFAULT NULL,
+          actual_tokens INTEGER NOT NULL DEFAULT 0,
+          actual_cost REAL DEFAULT NULL,
+          currency TEXT NOT NULL DEFAULT 'CNY',
+          model_used TEXT NOT NULL DEFAULT '',
+          result_json TEXT NOT NULL DEFAULT '{}',
+          error_message TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (template_id) REFERENCES exam_templates(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS past_paper_feedbacks (
+          id TEXT PRIMARY KEY,
+          template_id TEXT NOT NULL,
+          course_id TEXT NOT NULL,
+          question_id TEXT DEFAULT NULL,
+          raw_number TEXT NOT NULL DEFAULT '',
+          user_id TEXT NOT NULL,
+          feedback_type TEXT NOT NULL DEFAULT 'other',
+          detail TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'open',
+          resolved_by TEXT DEFAULT NULL,
+          resolved_note TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (template_id) REFERENCES exam_templates(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_exams_user_template_status
+          ON exams(user_id, template_id, status, started_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_exams_course_user_template
+          ON exams(course_id, user_id, template_id);
+        CREATE INDEX IF NOT EXISTS idx_past_paper_audit_cache_course
+          ON past_paper_audit_cache(course_id, template_id);
+        CREATE INDEX IF NOT EXISTS idx_past_paper_review_logs_tpl
+          ON past_paper_review_logs(template_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_past_paper_ai_review_jobs_tpl
+          ON past_paper_ai_review_jobs(template_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_past_paper_feedbacks_tpl
+          ON past_paper_feedbacks(template_id, status, created_at DESC);
+      `);
+    },
+  },
 ];
 
 export function runMigrations(db: DatabaseSync, dbPath: string, options?: { skipBackup?: boolean }): MigrationResult {

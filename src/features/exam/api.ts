@@ -1,5 +1,26 @@
 import { api } from '../../shared/api/client';
-import type { ExamDetail, ExamListItem, ExamTemplateItemSummary } from '../../shared/types';
+import type {
+  ExamCompletenessStatus,
+  ExamDetail,
+  ExamListItem,
+  ExamTemplateItemSummary,
+  ExpectedCountSource,
+  HistoricalPaperCandidate,
+  LegacyReviewStatusMigrationPreview,
+  PaperSourceCategory,
+  PastPaperAiReviewEstimate,
+  PastPaperAiReviewJob,
+  PastPaperEdition,
+  PastPaperFeedbackItem,
+  PastPaperFeedbackType,
+  PastPaperPaginatedResponse,
+  PastPaperReviewStatus,
+  PastPaperReviewWorkbenchPayload,
+  PastPaperViewPayload,
+  QuestionDifficulty,
+  QuestionScoreSource,
+  QuestionType,
+} from '../../shared/types';
 import type { SaveProgressPayload, SaveProgressResponse } from './utils/autoSaveCoordinator';
 
 export interface MockPreflightResult {
@@ -51,7 +72,202 @@ export const examApi = {
       generationCost?: number;
       generationCurrency?: string;
     }>(`/api/exams/course/${courseId}/generate-mock`, payload),
-  listTemplates: (courseId: string) => api.get<ExamTemplateItemSummary[]>(`/api/exams/course/${courseId}/templates`),
+  listTemplates: (courseId: string, options?: { lite?: boolean; kind?: 'all' | 'mock_only' | 'past_only' }) => {
+    const qs = new URLSearchParams();
+    if (options?.lite) qs.set('lite', '1');
+    if (options?.kind && options.kind !== 'all') qs.set('kind', options.kind);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return api.get<ExamTemplateItemSummary[]>(`/api/exams/course/${courseId}/templates${suffix}`);
+  },
+  listPastPapersPaginated: (
+    courseId: string,
+    params?: {
+      page?: number;
+      pageSize?: number;
+      sourceCategory?: string;
+      year?: string;
+      semester?: string;
+      variant?: string;
+      status?: string;
+      reviewStatus?: string;
+      edition?: string;
+      keyword?: string;
+    }
+  ) => {
+    const qs = new URLSearchParams();
+    if (params?.page) qs.set('page', String(params.page));
+    if (params?.pageSize) qs.set('pageSize', String(params.pageSize));
+    if (params?.sourceCategory && params.sourceCategory !== 'all') qs.set('sourceCategory', params.sourceCategory);
+    if (params?.year && params.year !== 'all') qs.set('year', params.year);
+    if (params?.semester && params.semester !== 'all') qs.set('semester', params.semester);
+    if (params?.variant && params.variant !== 'all') qs.set('variant', params.variant);
+    if (params?.status && params.status !== 'all') qs.set('status', params.status);
+    if (params?.reviewStatus && params.reviewStatus !== 'all') qs.set('reviewStatus', params.reviewStatus);
+    if (params?.edition && params.edition !== 'all') qs.set('edition', params.edition);
+    if (params?.keyword?.trim()) qs.set('keyword', params.keyword.trim());
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return api.get<PastPaperPaginatedResponse>(`/api/exams/course/${courseId}/past-papers${suffix}`);
+  },
+  getPastPaperReviewWorkbench: (templateId: string) =>
+    api.get<PastPaperReviewWorkbenchPayload>(`/api/exams/templates/${templateId}/review`),
+  searchPastPaperBank: (templateId: string, params: { q?: string; type?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params.q) qs.set('q', params.q);
+    if (params.type && params.type !== 'all') qs.set('type', params.type);
+    if (params.limit) qs.set('limit', String(params.limit));
+    return api.get<{
+      items: Array<{
+        id: string;
+        type: string;
+        stem: string;
+        answer: string;
+        sourceBasis: string;
+        sourceQuestionNo: string;
+        needsImage: boolean;
+        alreadyInPaper: boolean;
+      }>;
+    }>(`/api/exams/templates/${templateId}/review/search-bank?${qs.toString()}`);
+  },
+  linkPastPaperSlotQuestion: (
+    templateId: string,
+    body: {
+      questionId: string;
+      insertAtOrder?: number;
+      replaceOrder?: number;
+      rawNumber?: string;
+      sectionTitle?: string;
+      score?: number | null;
+      scoreSource?: QuestionScoreSource;
+      sourcePage?: number | null;
+      bbox?: [number, number, number, number] | null;
+      note?: string;
+    }
+  ) => api.post<PastPaperReviewWorkbenchPayload>(`/api/exams/templates/${templateId}/review/slots/link`, body),
+  createPastPaperSlotQuestion: (
+    templateId: string,
+    body: {
+      insertAtOrder?: number;
+      replaceOrder?: number;
+      rawNumber?: string;
+      sectionTitle?: string;
+      score?: number | null;
+      scoreSource?: QuestionScoreSource;
+      type: QuestionType;
+      difficulty?: QuestionDifficulty;
+      stem: string;
+      options?: string[];
+      answer?: string;
+      explanation?: string;
+      sourcePage?: number | null;
+      bbox?: [number, number, number, number] | null;
+      note?: string;
+    }
+  ) => api.post<PastPaperReviewWorkbenchPayload>(`/api/exams/templates/${templateId}/review/slots/create`, body),
+  patchPastPaperSlot: (
+    templateId: string,
+    body: {
+      order: number;
+      rawNumber?: string;
+      sectionTitle?: string;
+      maxScore?: number | null;
+      scoreSource?: QuestionScoreSource;
+      sourcePage?: number | null;
+      bbox?: [number, number, number, number] | null;
+      itemReviewStatus?: 'pending' | 'ai_checked' | 'verified' | 'flagged';
+      reviewNote?: string;
+      newOrder?: number;
+      remove?: boolean;
+    }
+  ) => api.patch<PastPaperReviewWorkbenchPayload>(`/api/exams/templates/${templateId}/review/slots`, body),
+  confirmPastPaperSkip: (
+    templateId: string,
+    body: {
+      rawNumber: string;
+      sectionTitle?: string;
+      reason?: string;
+      status?: 'normal_skip' | 'unconfirmed';
+      remove?: boolean;
+    }
+  ) => api.post<PastPaperReviewWorkbenchPayload>(`/api/exams/templates/${templateId}/review/skips`, body),
+  updatePastPaperEdition: (
+    templateId: string,
+    body: {
+      paperEdition?: PastPaperEdition;
+      expectedQuestionCount?: number | null;
+      expectedCountSource?: ExpectedCountSource;
+      originalTotalScore?: number | null;
+      originalDurationMinutes?: number | null;
+      note?: string;
+    }
+  ) => api.patch<PastPaperReviewWorkbenchPayload>(`/api/exams/templates/${templateId}/review/edition`, body),
+  updatePastPaperReviewStatus: (
+    templateId: string,
+    body: { reviewStatus: PastPaperReviewStatus; note?: string }
+  ) => api.patch<PastPaperReviewWorkbenchPayload>(`/api/exams/templates/${templateId}/review/status`, body),
+  extractPastPaperRegion: (
+    templateId: string,
+    body: {
+      imageBase64: string;
+      mimeType?: string;
+      rawNumber?: string;
+      sectionTitle?: string;
+      sourcePage?: number | null;
+      bbox?: [number, number, number, number] | null;
+    }
+  ) =>
+    api.post<{
+      type: QuestionType;
+      stem: string;
+      options: string[];
+      answer: string;
+      explanation: string;
+      score: number | null;
+      rawNumber: string;
+      sectionTitle: string;
+      modelUsed: string;
+    }>(`/api/exams/templates/${templateId}/review/extract-region`, body),
+  estimatePastPaperAiReview: (templateId: string) =>
+    api.get<PastPaperAiReviewEstimate>(`/api/exams/templates/${templateId}/ai-review/estimate`),
+  startPastPaperAiReview: (templateId: string, resumeJobId?: string) =>
+    api.post<PastPaperAiReviewJob>(
+      `/api/exams/templates/${templateId}/ai-review/start`,
+      resumeJobId ? { resumeJobId } : {}
+    ),
+  pausePastPaperAiReview: (jobId: string) =>
+    api.post<PastPaperAiReviewJob>(`/api/exams/ai-review/${jobId}/pause`, {}),
+  getPastPaperAiReviewJob: (jobId: string) =>
+    api.get<PastPaperAiReviewJob>(`/api/exams/ai-review/${jobId}`),
+  applyPastPaperAiReviewFindings: (
+    jobId: string,
+    body: { findingIds?: string[]; minConfidence?: number }
+  ) => api.post<{ appliedCount: number; job: PastPaperAiReviewJob }>(`/api/exams/ai-review/${jobId}/apply`, body),
+  previewLegacyReviewMigration: (courseId: string) =>
+    api.get<LegacyReviewStatusMigrationPreview>(
+      `/api/exams/course/${courseId}/past-papers/legacy-review-migration`
+    ),
+  applyLegacyReviewMigration: (courseId: string) =>
+    api.post<{ batchId: string; migratedCount: number; templateIds: string[] }>(
+      `/api/exams/course/${courseId}/past-papers/legacy-review-migration/apply`,
+      {}
+    ),
+  rollbackLegacyReviewMigration: (courseId: string, batchId: string) =>
+    api.post<{ restoredCount: number }>(
+      `/api/exams/course/${courseId}/past-papers/legacy-review-migration/rollback`,
+      { batchId }
+    ),
+  submitPastPaperFeedback: (
+    templateId: string,
+    body: {
+      feedbackType: PastPaperFeedbackType;
+      detail: string;
+      questionId?: string | null;
+      rawNumber?: string;
+    }
+  ) => api.post<PastPaperFeedbackItem>(`/api/exams/templates/${templateId}/feedback`, body),
+  resolvePastPaperFeedback: (
+    feedbackId: string,
+    body: { status: 'resolved' | 'dismissed'; resolvedNote?: string }
+  ) => api.patch<{ ok: boolean }>(`/api/exams/feedback/${feedbackId}`, body),
   publishPreflight: (examId: string) =>
     api.get<ExamPublishPreflightResult>(`/api/exams/${examId}/publish-preflight`),
   publishTemplate: (
@@ -77,12 +293,18 @@ export const examApi = {
     }>(`/api/exams/${examId}/publish-template`, payload || {}),
   startFromTemplate: (
     templateId: string,
-    payload?: { timingMode?: 'timed' | 'untimed' }
+    payload?: { timingMode?: 'timed' | 'untimed'; allowPartial?: boolean }
   ) =>
     api.post<{
       id: string;
       templateId: string;
       title: string;
+      isPastExam?: boolean;
+      paperKind?: string;
+      isPartialPaper?: boolean;
+      originalTotalScore?: number | null;
+      missingQuestionCount?: number;
+      missingQuestionNumbers?: string[];
       questionCount: number;
       totalScore: number;
       reusedQuestionCount: number;
@@ -93,6 +315,60 @@ export const examApi = {
     templateId: string,
     verifiedStatus: 'unverified' | 'ai_reviewed' | 'human_verified' | 'disputed' | 'disabled'
   ) => api.patch<{ ok: boolean; verifiedStatus: string }>(`/api/exams/templates/${templateId}`, { verifiedStatus }),
+  getPastPaperCandidates: (courseId: string) =>
+    api.get<{ candidates: HistoricalPaperCandidate[] }>(`/api/exams/course/${courseId}/past-papers/candidates`),
+  restorePastPaper: (
+    courseId: string,
+    payload: {
+      title: string;
+      paperSourceCategory?: PaperSourceCategory;
+      examYear?: string;
+      semester?: string;
+      schoolName?: string;
+      paperVariant?: '' | 'A' | 'B';
+      sourceMaterialId?: string | null;
+      importJobId?: string | null;
+      originalTotalScore?: number | null;
+      originalDurationMinutes?: number | null;
+      expectedQuestionCount?: number | null;
+      originalFileContainsAnswers?: boolean;
+      completenessStatus?: ExamCompletenessStatus;
+      items: Array<{
+        questionId: string;
+        rawNumber?: string;
+        sectionTitle?: string;
+        maxScore?: number | null;
+        scoreSource?: 'original_paper' | 'manual_confirmed' | 'estimated_by_type' | 'none';
+      }>;
+    }
+  ) => api.post<ExamTemplateItemSummary>(`/api/exams/course/${courseId}/past-papers/restore`, payload),
+  buildPastPaperFromImportJob: (jobId: string) =>
+    api.post<ExamTemplateItemSummary>(`/api/exams/past-papers/from-import-job/${jobId}`, {}),
+  getPastPaperView: (templateId: string) =>
+    api.get<PastPaperViewPayload>(`/api/exams/templates/${templateId}/paper-view`),
+  updatePastPaperTemplate: (
+    templateId: string,
+    payload: {
+      title?: string;
+      paperSourceCategory?: PaperSourceCategory;
+      examYear?: string;
+      semester?: string;
+      schoolName?: string;
+      paperVariant?: '' | 'A' | 'B';
+      originalTotalScore?: number | null;
+      originalDurationMinutes?: number | null;
+      expectedQuestionCount?: number | null;
+      originalFileContainsAnswers?: boolean;
+      completenessStatus?: ExamCompletenessStatus;
+      items?: Array<{
+        questionId: string;
+        rawNumber?: string;
+        sectionTitle?: string;
+        maxScore?: number | null;
+        scoreSource?: 'original_paper' | 'manual_confirmed' | 'estimated_by_type' | 'none';
+      }>;
+    }
+  ) => api.put<ExamTemplateItemSummary>(`/api/exams/templates/${templateId}/past-paper`, payload),
   createWeaknessExam: (courseId: string, payload: { questionIds: string[]; mode: 'weakness_drill' | 'retest_drill'; title: string }) =>
     api.post<{ id: string }>(`/api/exams/course/${courseId}/weakness-exam`, payload),
   pause: (examId: string) =>

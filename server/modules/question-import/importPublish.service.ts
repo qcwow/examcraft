@@ -591,17 +591,36 @@ export function publishImportJobItemsByAdmin(params: {
       );
 
       const questionItemsJson = JSON.stringify(
-        uniquePaperItems.map((it, idx) => ({
-          questionId: it.qid,
-          order: idx + 1,
-          rawNumber: it.rawNumber,
-          score: it.score,
-          type: it.type,
-          sectionTitle: it.sectionTitle,
-          sharedMaterial: it.sharedMaterial || undefined,
-          subQuestions: it.subQuestions.length > 0 ? it.subQuestions : undefined,
-        }))
+        uniquePaperItems.map((it, idx) => {
+          const rawRow = validNonRejectedItems.find((r) => String(r.id) === it.itemId);
+          const rawPaperScore = rawRow ? Number(rawRow.paper_score || 0) : 0;
+          const hasExplicitPaperScore = Number.isFinite(rawPaperScore) && rawPaperScore > 0;
+          return {
+            questionId: it.qid,
+            order: idx + 1,
+            rawNumber: it.rawNumber,
+            maxScore: hasExplicitPaperScore ? rawPaperScore : it.score,
+            score: hasExplicitPaperScore ? rawPaperScore : undefined,
+            originalScore: hasExplicitPaperScore ? rawPaperScore : null,
+            scoreSource: hasExplicitPaperScore ? 'original_paper' : 'estimated_by_type',
+            type: it.type,
+            sectionTitle: it.sectionTitle,
+            sharedMaterial: it.sharedMaterial || undefined,
+            subQuestions: it.subQuestions.length > 0 ? it.subQuestions : undefined,
+          };
+        })
       );
+
+      const courseSchoolRow = db.prepare('SELECT school FROM courses WHERE id = ?').get(courseId) as { school?: string } | undefined;
+      const schoolName = String(courseSchoolRow?.school || '');
+      const hasExplicitScoresOnAll = uniquePaperItems.every((it) => {
+        const rawRow = validNonRejectedItems.find((r) => String(r.id) === it.itemId);
+        return Boolean(rawRow && Number(rawRow.paper_score || 0) > 0);
+      });
+      const origTotalScore = hasExplicitScoresOnAll && missingCount === 0 ? currentTotalScore : null;
+      const origContainsAnswers = Number(jobRow.has_answer || 0) === 1 && Number(jobRow.has_separate_answer_file || 0) === 0 ? 1 : 0;
+      const completenessStatus = missingCount > 0 ? 'partial' : 'complete';
+      const srcMatId = jobRow.source_material_id ? String(jobRow.source_material_id) : null;
 
       const templateTitle =
         paperName ||
@@ -613,8 +632,10 @@ export function publishImportJobItemsByAdmin(params: {
             ? `已还原 ${uniquePaperItems.length}/${expectedCount} 题（还缺 ${missingCount} 题）`
             : `还原原卷顺序共 ${uniquePaperItems.length} 题`,
         examYear,
+        semester,
         paperVariant,
         importJobId: jobId,
+        sourceMaterialId: srcMatId,
         publishedCount: uniquePaperItems.length,
         expectedCount,
         missingCount,
@@ -634,11 +655,17 @@ export function publishImportJobItemsByAdmin(params: {
           INSERT INTO exam_templates (
             id, course_id, title, description, question_items_json, blueprint_json,
             duration_minutes, total_score, difficulty_label, scope_coverage_json,
-            source_mode, verified_status, creator_user_id, usage_count, created_at, updated_at
+            source_mode, paper_kind, exam_year, semester, school_name, paper_variant,
+            original_total_score, original_duration_minutes, expected_question_count,
+            source_material_id, import_job_id, original_file_contains_answers,
+            completeness_status, verified_status, creator_user_id, usage_count, created_at, updated_at
           ) VALUES (
             ?, ?, ?, ?, ?, ?,
             120, ?, 'mixed', ?,
-            'shared_bank', 'human_verified', ?, 0, ?, ?
+            'past_exam', 'past_exam', ?, ?, ?, ?,
+            ?, NULL, ?,
+            ?, ?, ?,
+            ?, 'human_verified', ?, 0, ?, ?
           )
         `).run(
           publishedTemplateId,
@@ -649,6 +676,16 @@ export function publishImportJobItemsByAdmin(params: {
           sectionsJson,
           currentTotalScore,
           scopeCoverageJson,
+          examYear,
+          semester,
+          schoolName,
+          paperVariant,
+          origTotalScore,
+          expectedCount,
+          srcMatId,
+          jobId,
+          origContainsAnswers,
+          completenessStatus,
           contributorId,
           now,
           now
@@ -656,7 +693,13 @@ export function publishImportJobItemsByAdmin(params: {
       } else {
         db.prepare(`
           UPDATE exam_templates
-          SET title = ?, description = ?, question_items_json = ?, blueprint_json = ?, total_score = ?, scope_coverage_json = ?, updated_at = ?
+          SET title = ?, description = ?, question_items_json = ?, blueprint_json = ?,
+              total_score = ?, scope_coverage_json = ?, source_mode = 'past_exam', paper_kind = 'past_exam',
+              exam_year = ?, semester = ?, school_name = ?, paper_variant = ?,
+              original_total_score = COALESCE(original_total_score, ?),
+              expected_question_count = ?, source_material_id = COALESCE(source_material_id, ?),
+              import_job_id = COALESCE(import_job_id, ?), original_file_contains_answers = ?,
+              completeness_status = ?, updated_at = ?
           WHERE id = ?
         `).run(
           templateTitle,
@@ -665,6 +708,16 @@ export function publishImportJobItemsByAdmin(params: {
           sectionsJson,
           currentTotalScore,
           scopeCoverageJson,
+          examYear,
+          semester,
+          schoolName,
+          paperVariant,
+          origTotalScore,
+          expectedCount,
+          srcMatId,
+          jobId,
+          origContainsAnswers,
+          completenessStatus,
           now,
           publishedTemplateId
         );

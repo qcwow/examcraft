@@ -2,7 +2,39 @@ import { Router } from 'express';
 import { DEFAULT_BLUEPRINT, type ExamBlueprint } from '../../db.ts';
 import { buildCourseContext } from '../../services/courseContext.ts';
 import { HttpError, requireAuthUser } from '../../services/permissions.ts';
-import { getReqUserId } from '../../shared/authContext.ts';
+import { getReqUserId, requireAdmin } from '../../shared/authContext.ts';
+import {
+  buildTemplateFromPublishedImportJobByAdmin,
+  getPastPaperViewForUser,
+  resolveOriginalFileDownloadForUser,
+  restoreHistoricalPaperTemplateByAdmin,
+  scanHistoricalPastPapersForCourse,
+  updatePastPaperTemplateByAdmin,
+} from './pastPaper.service.ts';
+import { listPastPapersPaginatedForUser } from './pastPaperList.service.ts';
+import {
+  applyLegacyReviewStatusMigrationForAdmin,
+  confirmNormalSkipByAdmin,
+  createAndInsertMissingPaperQuestionByAdmin,
+  getPastPaperReviewWorkbenchForAdmin,
+  insertOrReplacePaperSlotQuestionByAdmin,
+  patchPaperSlotByAdmin,
+  previewLegacyReviewStatusMigrationForAdmin,
+  resolvePastPaperFeedbackByAdmin,
+  rollbackLegacyReviewStatusMigrationForAdmin,
+  searchPublicQuestionsForPaper,
+  submitPastPaperFeedbackForUser,
+  updatePaperEditionAndMetaByAdmin,
+  updatePastPaperReviewStatusByAdmin,
+} from './pastPaperReview.service.ts';
+import {
+  applyAiReviewFindingsByAdmin,
+  estimatePastPaperAiReviewForAdmin,
+  extractMissingQuestionFromRegionByAdmin,
+  getPastPaperAiReviewJobByAdmin,
+  pausePastPaperAiReviewJobByAdmin,
+  startOrResumePastPaperAiReviewByAdmin,
+} from './pastPaperAiReview.service.ts';
 import {
   createMockExamForUser,
   createWeaknessExamForUser,
@@ -51,7 +83,301 @@ router.post('/course/:courseId/preflight', (req, res, next) => {
 router.get('/course/:courseId/templates', (req, res, next) => {
   try {
     const user = requireAuthUser(req);
-    res.json(listCourseExamTemplatesForUser(user, req.params.courseId));
+    const includeItems = req.query.lite !== '1';
+    const kindParam = String(req.query.kind || 'all');
+    const kind = kindParam === 'mock_only' || kindParam === 'past_only' ? kindParam : 'all';
+    res.json(listCourseExamTemplatesForUser(user, req.params.courseId, { includeQuestionItems: includeItems, kind }));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/course/:courseId/past-papers', (req, res, next) => {
+  try {
+    const user = requireAuthUser(req);
+    const q = req.query || {};
+    res.json(
+      listPastPapersPaginatedForUser(user, req.params.courseId, {
+        page: q.page ? Number(q.page) : 1,
+        pageSize: q.pageSize ? Number(q.pageSize) : 16,
+        sourceCategory: typeof q.sourceCategory === 'string' ? q.sourceCategory : undefined,
+        year: typeof q.year === 'string' ? q.year : undefined,
+        semester: typeof q.semester === 'string' ? q.semester : undefined,
+        variant: typeof q.variant === 'string' ? q.variant : undefined,
+        status: typeof q.status === 'string' ? q.status : undefined,
+        reviewStatus: typeof q.reviewStatus === 'string' ? q.reviewStatus : undefined,
+        edition: typeof q.edition === 'string' ? q.edition : undefined,
+        keyword: typeof q.keyword === 'string' ? q.keyword : undefined,
+      })
+    );
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/course/:courseId/past-papers/legacy-review-migration', requireAdmin, (req, res, next) => {
+  try {
+    const admin = requireAuthUser(req);
+    res.json(previewLegacyReviewStatusMigrationForAdmin(admin, req.params.courseId));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/course/:courseId/past-papers/legacy-review-migration/apply', requireAdmin, (req, res, next) => {
+  try {
+    const admin = requireAuthUser(req);
+    res.json(applyLegacyReviewStatusMigrationForAdmin(admin, req.params.courseId));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/course/:courseId/past-papers/legacy-review-migration/rollback', requireAdmin, (req, res, next) => {
+  try {
+    const admin = requireAuthUser(req);
+    const batchId = String((req.body as Record<string, unknown>)?.batchId || '').trim();
+    if (!batchId) {
+      res.status(400).json({ error: '缺少回滚批次号 batchId' });
+      return;
+    }
+    res.json(rollbackLegacyReviewStatusMigrationForAdmin(admin, req.params.courseId, batchId));
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ===== SUPER-ADMIN PAST PAPER REVIEW WORKBENCH & MISSING QUESTION LOOP =====
+
+router.get('/templates/:templateId/review', requireAdmin, (req, res, next) => {
+  try {
+    const admin = requireAuthUser(req);
+    res.json(getPastPaperReviewWorkbenchForAdmin(admin, req.params.templateId));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/templates/:templateId/review/search-bank', requireAdmin, (req, res, next) => {
+  try {
+    const admin = requireAuthUser(req);
+    res.json({
+      items: searchPublicQuestionsForPaper(admin, req.params.templateId, {
+        query: typeof req.query.q === 'string' ? req.query.q : '',
+        type: typeof req.query.type === 'string' ? req.query.type : 'all',
+        limit: req.query.limit ? Number(req.query.limit) : 20,
+      }),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/templates/:templateId/review/slots/link', requireAdmin, (req, res, next) => {
+  try {
+    const admin = requireAuthUser(req);
+    res.json(insertOrReplacePaperSlotQuestionByAdmin(admin, req.params.templateId, (req.body || {}) as any));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/templates/:templateId/review/slots/create', requireAdmin, (req, res, next) => {
+  try {
+    const admin = requireAuthUser(req);
+    res.status(201).json(createAndInsertMissingPaperQuestionByAdmin(admin, req.params.templateId, (req.body || {}) as any));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.patch('/templates/:templateId/review/slots', requireAdmin, (req, res, next) => {
+  try {
+    const admin = requireAuthUser(req);
+    res.json(patchPaperSlotByAdmin(admin, req.params.templateId, (req.body || {}) as any));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/templates/:templateId/review/skips', requireAdmin, (req, res, next) => {
+  try {
+    const admin = requireAuthUser(req);
+    res.json(confirmNormalSkipByAdmin(admin, req.params.templateId, (req.body || {}) as any));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.patch('/templates/:templateId/review/edition', requireAdmin, (req, res, next) => {
+  try {
+    const admin = requireAuthUser(req);
+    res.json(updatePaperEditionAndMetaByAdmin(admin, req.params.templateId, (req.body || {}) as any));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.patch('/templates/:templateId/review/status', requireAdmin, (req, res, next) => {
+  try {
+    const admin = requireAuthUser(req);
+    res.json(updatePastPaperReviewStatusByAdmin(admin, req.params.templateId, (req.body || {}) as any));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/templates/:templateId/review/extract-region', requireAdmin, async (req, res, next) => {
+  try {
+    const admin = requireAuthUser(req);
+    res.json(await extractMissingQuestionFromRegionByAdmin(admin, req.params.templateId, (req.body || {}) as any));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/templates/:templateId/ai-review/estimate', requireAdmin, (req, res, next) => {
+  try {
+    const admin = requireAuthUser(req);
+    res.json(estimatePastPaperAiReviewForAdmin(admin, req.params.templateId));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/templates/:templateId/ai-review/start', requireAdmin, async (req, res, next) => {
+  try {
+    const admin = requireAuthUser(req);
+    const body = (req.body || {}) as { resumeJobId?: string };
+    res.json(await startOrResumePastPaperAiReviewByAdmin(admin, req.params.templateId, { resumeJobId: body.resumeJobId }));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/ai-review/:jobId/pause', requireAdmin, (req, res, next) => {
+  try {
+    const admin = requireAuthUser(req);
+    res.json(pausePastPaperAiReviewJobByAdmin(admin, req.params.jobId));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/ai-review/:jobId', requireAdmin, (req, res, next) => {
+  try {
+    const admin = requireAuthUser(req);
+    res.json(getPastPaperAiReviewJobByAdmin(admin, req.params.jobId));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/ai-review/:jobId/apply', requireAdmin, (req, res, next) => {
+  try {
+    const admin = requireAuthUser(req);
+    const body = (req.body || {}) as { findingIds?: string[]; minConfidence?: number };
+    res.json(applyAiReviewFindingsByAdmin(admin, req.params.jobId, body));
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ===== STUDENT FEEDBACK ON PAST PAPERS =====
+
+router.post('/templates/:templateId/feedback', (req, res, next) => {
+  try {
+    const user = requireAuthUser(req);
+    res.status(201).json(submitPastPaperFeedbackForUser(user, req.params.templateId, (req.body || {}) as any));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.patch('/feedback/:feedbackId', requireAdmin, (req, res, next) => {
+  try {
+    const admin = requireAuthUser(req);
+    res.json(resolvePastPaperFeedbackByAdmin(admin, req.params.feedbackId, (req.body || {}) as any));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/course/:courseId/past-papers/candidates', requireAdmin, (req, res, next) => {
+  try {
+    res.json({ candidates: scanHistoricalPastPapersForCourse(req.params.courseId) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/course/:courseId/past-papers/restore', requireAdmin, (req, res, next) => {
+  try {
+    const admin = requireAuthUser(req);
+    const body = (req.body || {}) as Record<string, unknown>;
+    const created = restoreHistoricalPaperTemplateByAdmin(admin, {
+      courseId: req.params.courseId,
+      title: String(body.title || ''),
+      paperSourceCategory:
+        body.paperSourceCategory === 'past_exam' ||
+        body.paperSourceCategory === 'textbook_paper' ||
+        body.paperSourceCategory === 'teacher_paper' ||
+        body.paperSourceCategory === 'practice_set'
+          ? body.paperSourceCategory
+          : undefined,
+      examYear: String(body.examYear || ''),
+      semester: String(body.semester || ''),
+      schoolName: String(body.schoolName || ''),
+      paperVariant: body.paperVariant === 'A' || body.paperVariant === 'B' ? body.paperVariant : '',
+      sourceMaterialId: body.sourceMaterialId ? String(body.sourceMaterialId) : null,
+      importJobId: body.importJobId ? String(body.importJobId) : null,
+      originalTotalScore: typeof body.originalTotalScore === 'number' ? body.originalTotalScore : null,
+      originalDurationMinutes: typeof body.originalDurationMinutes === 'number' ? body.originalDurationMinutes : null,
+      expectedQuestionCount: typeof body.expectedQuestionCount === 'number' ? body.expectedQuestionCount : null,
+      originalFileContainsAnswers: Boolean(body.originalFileContainsAnswers),
+      completenessStatus: typeof body.completenessStatus === 'string' ? (body.completenessStatus as any) : undefined,
+      items: Array.isArray(body.items) ? (body.items as any) : [],
+    });
+    res.status(201).json(created);
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/past-papers/from-import-job/:jobId', requireAdmin, (req, res, next) => {
+  try {
+    const admin = requireAuthUser(req);
+    res.status(201).json(buildTemplateFromPublishedImportJobByAdmin(admin, req.params.jobId));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/templates/:templateId/paper-view', (req, res, next) => {
+  try {
+    const user = requireAuthUser(req);
+    res.json(getPastPaperViewForUser(user, req.params.templateId));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/templates/:templateId/original-file', (req, res, next) => {
+  try {
+    const user = requireAuthUser(req);
+    const resolved = resolveOriginalFileDownloadForUser(user, req.params.templateId);
+    res.setHeader('Content-Type', resolved.mimeType);
+    res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(resolved.fileName)}`);
+    res.sendFile(resolved.filePath);
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.put('/templates/:templateId/past-paper', requireAdmin, (req, res, next) => {
+  try {
+    const admin = requireAuthUser(req);
+    res.json(updatePastPaperTemplateByAdmin(admin, req.params.templateId, (req.body || {}) as Record<string, unknown>));
   } catch (err) {
     next(err);
   }
@@ -60,8 +386,13 @@ router.get('/course/:courseId/templates', (req, res, next) => {
 router.post('/templates/:templateId/start', (req, res, next) => {
   try {
     const user = requireAuthUser(req);
-    const { timingMode } = (req.body || {}) as { timingMode?: 'timed' | 'untimed' };
-    res.status(201).json(startExamFromTemplateForUser(user, req.params.templateId, { timingMode }));
+    const { timingMode, allowPartial } = (req.body || {}) as {
+      timingMode?: 'timed' | 'untimed';
+      allowPartial?: boolean;
+    };
+    res
+      .status(201)
+      .json(startExamFromTemplateForUser(user, req.params.templateId, { timingMode, allowPartial: Boolean(allowPartial) }));
   } catch (err) {
     next(err);
   }

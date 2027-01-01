@@ -11,6 +11,7 @@ import { BACKUPS_DIR, db, MEDIA_DIR, nowIso, runInTransaction, uid } from '../db
 import { assertCourseAccess } from './coursePermissions.ts';
 import { assertQuestionManageable, assertQuestionVisible, HttpError } from './permissions.ts';
 import { logSecurityAudit } from './securityAudit.ts';
+import { invalidatePastPaperAuditCacheByQuestion } from './pastPaperCacheInvalidator.ts';
 
 export const ALLOWED_IMAGE_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 export const MAX_MEDIA_BYTES = 10 * 1024 * 1024; // 10 MB
@@ -397,6 +398,7 @@ export function saveQuestionMediaBuffer(params: {
   });
 
   const row = db.prepare('SELECT * FROM question_media WHERE id = ?').get(id) as Record<string, unknown>;
+  invalidatePastPaperAuditCacheByQuestion(qRow.id, qRow.course_id);
   return serializeQuestionMediaRow(row);
 }
 
@@ -720,6 +722,7 @@ export function deleteQuestionMedia(user: AuthUser, mediaId: string): { ok: true
       // ignore
     }
   }
+  invalidatePastPaperAuditCacheByQuestion(questionId, row.course_id ? String(row.course_id) : undefined);
   return { ok: true, questionId };
 }
 

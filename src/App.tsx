@@ -24,6 +24,7 @@ import {
   GripVertical,
 } from 'lucide-react';
 import {
+  api,
   resetAuthSessionEpoch,
   setAdminMismatchListener,
   setAuthExpiredListener,
@@ -36,7 +37,16 @@ import {
   getUserStorageItem,
   setUserStorageItem,
 } from './shared/storage/userStorage';
-import type { AISettings, AuthUser, ControlledUiAction, Course } from './shared/types';
+import { clearAllPastPaperListCache } from './features/exam/hooks/usePastPaperListCache';
+import type {
+  AISettings,
+  AuthUser,
+  ControlledUiAction,
+  Course,
+  ExamTemplateItemSummary,
+  PastPaperListCardItem,
+  FixedPaperDrillSession,
+} from './shared/types';
 import { COURSE_DOT_COLORS, NAV_GROUPS, NAV_ITEMS, type NavTab } from './app/navigation';
 import { useTheme } from './app/hooks/useTheme';
 import { useStudyHeartbeat } from './app/hooks/useStudyHeartbeat';
@@ -118,8 +128,111 @@ export default function App() {
   const [specialtyId, setSpecialtyId] = useState<string | null>(null);
   const [memorizeMode, setMemorizeMode] = useState<string | undefined>(undefined);
   const [openExamId, setOpenExamId] = useState<string | null>(null);
+  const [mockSubTab, setMockSubTab] = useState<'past_papers' | 'smart_generate' | 'history' | null>(null);
+  const [mockViewerTemplateId, setMockViewerTemplateId] = useState<string | null>(null);
+  const [fixedPaperSession, setFixedPaperSession] = useState<FixedPaperDrillSession | null>(null);
   const [importMaterialId, setImportMaterialId] = useState<string | null>(null);
   const [kpmapSubTab, setKpmapSubTab] = useState<'constellation' | 'matrix' | 'links' | 'scope' | 'health' | null>(null);
+
+  // Restore/persist fixed past-paper drill/skim session per user & course so browser refresh never loses paper mode!
+  const fixedPaperStorageKey =
+    currentUser && activeCourseId ? `ec_fixed_paper_${currentUser.id}_${activeCourseId}` : null;
+
+  useEffect(() => {
+    if (!fixedPaperStorageKey) {
+      setFixedPaperSession(null);
+      return;
+    }
+    try {
+      const raw = sessionStorage.getItem(fixedPaperStorageKey);
+      if (raw) {
+        const parsed = JSON.parse(raw) as FixedPaperDrillSession;
+        if (parsed?.templateId && Array.isArray(parsed.questionItems) && parsed.questionItems.length > 0) {
+          setFixedPaperSession(parsed);
+          return;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    setFixedPaperSession(null);
+  }, [fixedPaperStorageKey]);
+
+  const launchFixedPaperDrill = (tpl: PastPaperListCardItem | ExamTemplateItemSummary, mode: 'normal' | 'skim') => {
+    const session: FixedPaperDrillSession = {
+      templateId: tpl.id,
+      title: tpl.title,
+      examYear: tpl.examYear,
+      paperVariant: tpl.paperVariant,
+      initialMode: mode,
+      questionItems: 'questionItems' in tpl && Array.isArray(tpl.questionItems) ? tpl.questionItems : [],
+    };
+    if (currentUser && tpl.courseId) {
+      try {
+        sessionStorage.setItem(`ec_fixed_paper_${currentUser.id}_${tpl.courseId}`, JSON.stringify(session));
+      } catch {
+        // ignore
+      }
+    }
+    setActiveCourseId(tpl.courseId);
+    setFixedPaperSession(session);
+    // Do NOT mutate normal-drill deep-link props (chapter/kp/questionId), so exiting the past paper
+    // restores normal drill's exact filters & position, and DrillView restores this paper's own saved slot!
+    setDrillChapterId(null);
+    setDrillKpId(null);
+    setDrillQuestionId(null);
+    setActiveTab('drill');
+  };
+
+  const clearFixedPaperSession = (destination: 'past_papers' | 'normal_drill' = 'past_papers') => {
+    if (fixedPaperStorageKey) {
+      try {
+        sessionStorage.removeItem(fixedPaperStorageKey);
+      } catch {
+        // ignore
+      }
+    }
+    setFixedPaperSession(null);
+    if (destination === 'normal_drill') {
+      setActiveTab('drill');
+    } else {
+      setMockSubTab('past_papers');
+      setActiveTab('mock');
+    }
+  };
+
+  const handleOpenPublishedPaperAction = async (
+    action: 'view' | 'exam' | 'drill' | 'skim',
+    courseId: string,
+    templateId: string
+  ) => {
+    setActiveCourseId(courseId);
+    if (action === 'view') {
+      setMockSubTab('past_papers');
+      setMockViewerTemplateId(templateId);
+      setActiveTab('mock');
+      return;
+    }
+    try {
+      const templates = await api.get<ExamTemplateItemSummary[]>(`/api/exams/course/${courseId}/templates`);
+      const tpl = templates.find((t) => t.id === templateId);
+      if (!tpl) {
+        setMockSubTab('past_papers');
+        setActiveTab('mock');
+        return;
+      }
+      if (action === 'exam') {
+        const started = await api.post<{ id: string }>(`/api/exams/templates/${templateId}/start`, { timingMode: 'timed' });
+        setOpenExamId(started.id);
+        setActiveTab('mock');
+      } else {
+        launchFixedPaperDrill(tpl, action === 'skim' ? 'skim' : 'normal');
+      }
+    } catch {
+      setMockSubTab('past_papers');
+      setActiveTab('mock');
+    }
+  };
 
   const isAdmin = currentUser?.role === 'admin';
   const navHydratedRef = useRef(false);
@@ -139,6 +252,9 @@ export default function App() {
     });
     setAiSettings(null);
     setOpenExamId(null);
+    setMockSubTab(null);
+    setMockViewerTemplateId(null);
+    setFixedPaperSession(null);
     setImportMaterialId(null);
     setDrillChapterId(null);
     setDrillKpId(null);
@@ -333,6 +449,7 @@ export default function App() {
 
   const handleBeforeLogin = () => {
     resetAuthSessionEpoch();
+    clearAllPastPaperListCache();
     clearPersonalUiState(true);
     clearLegacyUnscopedKeys();
   };
@@ -355,6 +472,7 @@ export default function App() {
       return;
     }
     resetAuthSessionEpoch();
+    clearAllPastPaperListCache();
     clearPersonalUiState(true);
     clearLegacyUnscopedKeys();
     broadcastAuthUser(null);
@@ -1117,6 +1235,9 @@ export default function App() {
                 onQuestionsPublished={() => {
                   void loadCourses(activeCourseId || undefined);
                 }}
+                onOpenPublishedPaperAction={(action, cid, tplId) => {
+                  void handleOpenPublishedPaperAction(action, cid, tplId);
+                }}
               />
             )}
 
@@ -1221,6 +1342,8 @@ export default function App() {
                 initialKpId={drillKpId}
                 initialQuestionId={drillQuestionId}
                 initialRightTab={drillRightTab}
+                fixedPaperSession={fixedPaperSession}
+                onExitFixedPaper={clearFixedPaperSession}
                 hasExternalTiku={hasExternalTiku}
                 onRefreshCourse={() => loadCourses(activeCourse.id)}
                 onOpenChapter={(chapterId) => {
@@ -1237,9 +1360,20 @@ export default function App() {
                 userId={currentUser.id}
                 isAdmin={isAdmin}
                 initialExamId={openExamId}
+                initialSubTab={mockSubTab}
+                initialOpenViewerTemplateId={mockViewerTemplateId}
                 hasExternalTiku={hasExternalTiku}
                 onRefreshCourse={() => loadCourses(activeCourse.id)}
                 onGoMaterials={() => setActiveTab('materials')}
+                onStartPastPaperDrill={launchFixedPaperDrill}
+                onOpenImportWithMaterial={(materialId) => {
+                  setImportMaterialId(materialId || null);
+                  setActiveTab('question_import');
+                }}
+                onClearInitialIntent={() => {
+                  setMockSubTab(null);
+                  setMockViewerTemplateId(null);
+                }}
               />
             )}
 

@@ -767,13 +767,17 @@ export function listExamTemplateRows(courseId: string, userId: string): Array<Re
   return db
     .prepare(`
       SELECT t.*,
+             c.school AS course_school,
              COALESCE(u.display_name, u.username, '平台用户') AS creator_name,
              (SELECT COUNT(*) FROM exams e WHERE e.template_id = t.id AND e.user_id = ?) AS my_attempt_count,
              (SELECT MAX(e.earned_score) FROM exams e WHERE e.template_id = t.id AND e.user_id = ? AND e.status IN ('graded', 'partially_graded')) AS my_best_score
       FROM exam_templates t
+      LEFT JOIN courses c ON t.course_id = c.id
       LEFT JOIN users u ON t.creator_user_id = u.id
       WHERE t.course_id = ? AND t.verified_status != 'disabled'
-      ORDER BY CASE t.verified_status WHEN 'human_verified' THEN 1 WHEN 'ai_reviewed' THEN 2 WHEN 'unverified' THEN 3 ELSE 4 END,
+      ORDER BY CASE t.paper_kind WHEN 'past_exam' THEN 0 ELSE 1 END,
+               t.exam_year DESC,
+               CASE t.verified_status WHEN 'human_verified' THEN 1 WHEN 'ai_reviewed' THEN 2 WHEN 'unverified' THEN 3 ELSE 4 END,
                t.usage_count DESC, t.created_at DESC
     `)
     .all(userId, userId, courseId) as Array<Record<string, unknown>>;
@@ -800,13 +804,23 @@ export function insertExamTemplateRow(params: {
   originExamId: string | null;
   now: string;
 }) {
+  const paperKind =
+    params.sourceMode === 'past_exam'
+      ? 'past_exam'
+      : params.sourceMode === 'ai_fresh'
+        ? 'ai_fresh'
+        : params.sourceMode === 'bank_only'
+          ? 'bank_only'
+          : params.sourceMode === 'hybrid'
+            ? 'hybrid'
+            : 'user_shared';
   db.prepare(`
     INSERT INTO exam_templates (
       id, course_id, title, description, question_items_json, blueprint_json,
       duration_minutes, total_score, difficulty_label, scope_coverage_json,
-      source_mode, verified_status, creator_user_id, origin_exam_id, usage_count, created_at, updated_at
+      source_mode, paper_kind, verified_status, creator_user_id, origin_exam_id, usage_count, created_at, updated_at
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
   `).run(
     params.id,
     params.courseId,
@@ -819,6 +833,7 @@ export function insertExamTemplateRow(params: {
     params.difficultyLabel,
     params.scopeCoverageJson,
     params.sourceMode,
+    paperKind,
     params.verifiedStatus,
     params.creatorUserId,
     params.originExamId,
@@ -831,12 +846,34 @@ export function incrementExamTemplateUsage(templateId: string) {
   db.prepare('UPDATE exam_templates SET usage_count = COALESCE(usage_count, 0) + 1 WHERE id = ?').run(templateId);
 }
 
-export function updateExamTemplateStatusRow(templateId: string, verifiedStatus: string, now: string) {
-  db.prepare('UPDATE exam_templates SET verified_status = ?, updated_at = ? WHERE id = ?').run(
-    verifiedStatus,
-    now,
-    templateId
-  );
+export function updateExamTemplateStatusRow(
+  templateId: string,
+  verifiedStatus: string,
+  now: string,
+  reviewMeta?: { reviewStatus: string; reviewedBy: string }
+) {
+  if (reviewMeta) {
+    db.prepare(
+      `UPDATE exam_templates
+       SET verified_status = ?, review_status = ?, reviewed_by = ?, reviewed_at = ?,
+           legacy_review_unconfirmed = 0, updated_at = ?
+       WHERE id = ?`
+    ).run(verifiedStatus, reviewMeta.reviewStatus, reviewMeta.reviewedBy, now, now, templateId);
+  } else {
+    db.prepare('UPDATE exam_templates SET verified_status = ?, updated_at = ? WHERE id = ?').run(
+      verifiedStatus,
+      now,
+      templateId
+    );
+  }
+}
+
+export function findQuestionAvailabilityForTemplate(questionId: string) {
+  return db
+    .prepare('SELECT id, course_id, owner_user_id, visibility, quality_status FROM questions WHERE id = ?')
+    .get(questionId) as
+    | { id: string; course_id: string; owner_user_id: string | null; visibility: string | null; quality_status: string | null }
+    | undefined;
 }
 
 // Removed unauthorized auto-promotion helper: private questions MUST NEVER be silently cloned

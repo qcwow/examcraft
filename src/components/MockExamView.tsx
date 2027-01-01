@@ -22,12 +22,20 @@ import {
   Library,
   ShieldCheck,
   Coins,
+  FileText,
+  FileSearch,
+  History,
+  Lock,
 } from 'lucide-react';
 import {
   examApi,
   examDraftStorage,
   ExamAutoSaveCoordinator,
+  getTemplatePaperKindMeta,
+  invalidatePastPaperListCache,
   mergeExamSnapshotsThreeWay,
+  OriginalPaperViewerModal,
+  PastPapersTabView,
   submitExamSafely,
   type AutoSaveStatus,
   type ConflictResolutionChoice,
@@ -43,6 +51,7 @@ import {
   type ExamDetail,
   type ExamListItem,
   type ExamTemplateItemSummary,
+  type PastPaperListCardItem,
   type QuestionSharePolicy,
 } from '../types';
 import { RichContent } from './RichContent';
@@ -62,9 +71,14 @@ interface MockExamViewProps {
   userId?: string;
   isAdmin?: boolean;
   initialExamId?: string | null;
+  initialSubTab?: 'past_papers' | 'smart_generate' | 'history' | null;
+  initialOpenViewerTemplateId?: string | null;
   hasExternalTiku?: boolean;
   onRefreshCourse: () => void;
   onGoMaterials: () => void;
+  onStartPastPaperDrill?: (tpl: PastPaperListCardItem | ExamTemplateItemSummary, mode: 'normal' | 'skim') => void;
+  onOpenImportWithMaterial?: (materialId?: string | null) => void;
+  onClearInitialIntent?: () => void;
 }
 
 export const MockExamView: React.FC<MockExamViewProps> = ({
@@ -72,12 +86,20 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
   userId,
   isAdmin = false,
   initialExamId,
+  initialSubTab,
+  initialOpenViewerTemplateId,
   hasExternalTiku,
   onRefreshCourse,
   onGoMaterials,
+  onStartPastPaperDrill,
+  onOpenImportWithMaterial,
+  onClearInitialIntent,
 }) => {
+  const [subTab, setSubTab] = useState<'past_papers' | 'smart_generate' | 'history'>(initialSubTab || 'past_papers');
+  const [activePaperViewerId, setActivePaperViewerId] = useState<string | null>(initialOpenViewerTemplateId || null);
   const [exams, setExams] = useState<ExamListItem[]>([]);
   const [templates, setTemplates] = useState<ExamTemplateItemSummary[]>([]);
+  const [pastPaperTotalCount, setPastPaperTotalCount] = useState<number | null>(null);
   const [activeExam, setActiveExam] = useState<ExamDetail | null>(null);
 
   // Generator options
@@ -148,7 +170,8 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
   };
 
   const loadTemplates = () => {
-    examApi.listTemplates(course.id).then(setTemplates).catch(() => setTemplates([]));
+    // Only fetch lightweight mock-only templates here; PastPapersTabView manages its own paginated SWR cache!
+    examApi.listTemplates(course.id, { lite: true, kind: 'mock_only' }).then(setTemplates).catch(() => setTemplates([]));
   };
 
   const activeExamSessionKey = userId ? `ec_mock_active_${userId}_${course.id}` : null;
@@ -533,13 +556,41 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
     }
   };
 
-  const handleStartFromTemplate = async (tpl: ExamTemplateItemSummary) => {
+  useEffect(() => {
+    if (initialSubTab) {
+      setSubTab(initialSubTab);
+      onClearInitialIntent?.();
+    }
+  }, [initialSubTab]);
+
+  useEffect(() => {
+    if (initialOpenViewerTemplateId) {
+      setSubTab('past_papers');
+      setActivePaperViewerId(initialOpenViewerTemplateId);
+      onClearInitialIntent?.();
+    }
+  }, [initialOpenViewerTemplateId]);
+
+  const handleStartFromTemplate = async (
+    tpl: PastPaperListCardItem | ExamTemplateItemSummary,
+    overrideTimingMode?: 'timed' | 'untimed',
+    options?: { allowPartial?: boolean }
+  ) => {
     setStartingTemplateId(tpl.id);
     setError('');
     setTemplateNotice('');
     try {
-      const res = await examApi.startFromTemplate(tpl.id, { timingMode });
-      setTemplateNotice(`已从课程试卷库创建独立考试实例《${res.title}》（复用 ${res.reusedQuestionCount} 题 · 0 出题 Token）`);
+      const useTiming = overrideTimingMode || timingMode;
+      const res = await examApi.startFromTemplate(tpl.id, {
+        timingMode: useTiming,
+        allowPartial: Boolean(options?.allowPartial),
+      });
+      setTemplateNotice(
+        `已从${tpl.isPastExam ? '历年真题原卷' : '课程试卷库'}创建独立考试实例《${res.title}》（严格保留原题顺序共 ${res.reusedQuestionCount} 题 · 0 出题 Token${
+          res.isPartialPaper ? ' · 部分原卷得分不代表完整原卷成绩' : ''
+        }）`
+      );
+      invalidatePastPaperListCache(course.id);
       loadExams();
       loadTemplates();
       await openExam(res.id);
@@ -550,10 +601,11 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
     }
   };
 
-  const handleToggleTemplateVerify = async (tpl: ExamTemplateItemSummary) => {
+  const handleToggleTemplateVerify = async (tpl: PastPaperListCardItem | ExamTemplateItemSummary) => {
     const next = tpl.verifiedStatus === 'human_verified' ? 'unverified' : 'human_verified';
     try {
       await examApi.updateTemplateStatus(tpl.id, next);
+      invalidatePastPaperListCache(course.id);
       loadTemplates();
     } catch (err) {
       setError((err as Error).message);
@@ -670,11 +722,14 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
 
       if (result.outcome === 'submitted') {
         coordinatorRef.current = null;
+        invalidatePastPaperListCache(course.id);
         await openExam(activeExam.id);
         loadExams();
+        loadTemplates();
         onRefreshCourse();
       } else if (result.outcome === 'already_submitted_on_server') {
         coordinatorRef.current = null;
+        invalidatePastPaperListCache(course.id);
         await openExam(activeExam.id);
         setSaveNotice(
           result.serverDetail.status === 'submitted'
@@ -682,6 +737,7 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
             : '检测到试卷已在服务端完成交卷，已同步最新阅卷结果（未重复提交）。'
         );
         loadExams();
+        loadTemplates();
         onRefreshCourse();
       } else if (result.outcome === 'draft_conflict') {
         setError('检测到另一设备已更新本试卷草稿，已阻止旧版本覆盖。正在为你同步并合并最新草稿，请核对后再交卷。');
@@ -700,6 +756,7 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
     await examApi.deleteExam(id);
     examDraftStorage.clear(userId, id);
     loadExams();
+    loadTemplates();
     onRefreshCourse();
   };
 
@@ -896,6 +953,8 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
               onClick={() => {
                 rememberActiveExam(null);
                 setActiveExam(null);
+                loadExams();
+                loadTemplates();
               }}
               className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100"
               title="返回模拟卷列表"
@@ -903,7 +962,19 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
               <ArrowLeft className="h-4 w-4" />
             </button>
             <div>
-              <h2 className="text-sm font-bold text-slate-900">{activeExam.title}</h2>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <h2 className="text-sm font-bold text-slate-900">{activeExam.title}</h2>
+                {activeExam.isPastExam && (
+                  <span className="rounded-md bg-indigo-100 border border-indigo-200 px-2 py-0.5 text-[10px] font-bold text-indigo-800">
+                    历年真题原卷
+                  </span>
+                )}
+                {activeExam.examYear && (
+                  <span className="rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600">
+                    {activeExam.examYear}{activeExam.paperVariant ? ` ${activeExam.paperVariant}卷` : ''}
+                  </span>
+                )}
+              </div>
               <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
                 <span>
                   共 {activeExam.items.length} 题 · 总分 {activeExam.totalScore} 分 · 已答 {answeredCount}/{activeExam.items.length}
@@ -919,6 +990,30 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {activeExam.templateId && activeExam.hasOriginalFile && (
+              <button
+                type="button"
+                data-testid="active-exam-view-original-btn"
+                onClick={() => setActivePaperViewerId(activeExam.templateId || null)}
+                className={`inline-flex items-center gap-1 rounded-xl border px-3 py-1.5 text-xs font-semibold ${
+                  activeExam.originalFileBlockedDuringExam
+                    ? 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                    : 'border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100'
+                }`}
+                title={
+                  activeExam.originalFileBlockedDuringExam
+                    ? '原卷含答案，正式考试期间已锁定原文件，交卷后开放查看'
+                    : '查看原始试卷文件'
+                }
+              >
+                {activeExam.originalFileBlockedDuringExam ? (
+                  <Lock className="h-3.5 w-3.5" />
+                ) : (
+                  <FileSearch className="h-3.5 w-3.5" />
+                )}
+                {activeExam.originalFileBlockedDuringExam ? '原卷含答案(已锁)' : '查看原卷'}
+              </button>
+            )}
             {isSubmitted ? (
               <>
                 <span className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-50 border border-indigo-200 px-3 py-1.5 text-xs font-bold text-indigo-700">
@@ -1036,6 +1131,27 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
 
         {error && (
           <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700">{error}</div>
+        )}
+
+        {activeExam?.isPartialPaper && (
+          <div
+            data-testid="partial-paper-exam-disclaimer"
+            className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-900 flex items-start gap-2"
+          >
+            <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+            <div>
+              <strong>部分还原原卷说明：</strong>
+              当前试卷缺少 {activeExam.missingQuestionCount || 0} 道原卷题目
+              {activeExam.missingQuestionNumbers && activeExam.missingQuestionNumbers.length > 0
+                ? `（${activeExam.missingQuestionNumbers.slice(0, 8).join('、')}${
+                    activeExam.missingQuestionNumbers.length > 8 ? ' 等' : ''
+                  }）`
+                : ''}
+              。本次考试满分为当前可作答题目合计 <strong>{activeExam.totalScore}</strong> 分
+              {activeExam.originalTotalScore ? `（原卷完整满分 ${activeExam.originalTotalScore} 分）` : ''}
+              ，得分不代表完整原卷成绩，绝未用 AI 自动补题。
+            </div>
+          </div>
         )}
 
         {/* Multi-Tab / Multi-Device Same-Question Conflict Resolution Panel */}
@@ -1226,27 +1342,44 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
             {activeExam.items.map((item, idx) => {
               const q = item.question;
               const ans = localAnswers[item.id] || '';
+              const prevSection = idx > 0 ? activeExam.items[idx - 1].sectionTitle || '' : '';
+              const showSectionBanner = Boolean(item.sectionTitle && item.sectionTitle !== prevSection);
+              const isOutOfScope = Boolean(item.outOfScope || q.scopeStatus === 'out_of_scope');
               return (
-                <div
-                  key={item.id}
-                  id={`exam-q-${idx}`}
-                  data-qid={item.questionId}
-                  className="rounded-2xl border border-slate-200 bg-white p-6 space-y-4 scroll-mt-24"
-                >
-                  <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
-                    <div className="flex items-center gap-2">
-                      <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-slate-900 text-xs font-bold text-white">
-                        {idx + 1}
-                      </span>
-                      <span
-                        className={`rounded-md border px-2 py-0.5 text-xs font-semibold ${
-                          QUESTION_TYPE_META[q.type]?.color || 'bg-slate-100 text-slate-700'
-                        }`}
-                      >
-                        {QUESTION_TYPE_META[q.type]?.label || q.type}
-                      </span>
-                      <span className="text-xs font-semibold text-slate-500">（{item.maxScore} 分）</span>
+                <React.Fragment key={item.id}>
+                  {showSectionBanner && (
+                    <div className="rounded-xl bg-slate-900 px-4 py-2 text-xs font-bold text-white flex items-center justify-between">
+                      <span>{item.sectionTitle}</span>
+                      {activeExam.isPastExam && <span className="text-[10px] font-normal text-slate-300">原卷大题分组</span>}
                     </div>
+                  )}
+                  <div
+                    id={`exam-q-${idx}`}
+                    data-qid={item.questionId}
+                    className="rounded-2xl border border-slate-200 bg-white p-6 space-y-4 scroll-mt-24"
+                  >
+                    <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="flex h-7 min-w-7 px-1.5 items-center justify-center rounded-lg bg-slate-900 text-xs font-bold text-white">
+                          {activeExam.isPastExam && item.rawNumber ? item.rawNumber : idx + 1}
+                        </span>
+                        {activeExam.isPastExam && item.rawNumber && item.rawNumber !== String(idx + 1) && (
+                          <span className="text-[10px] text-slate-400">（卷内第 {idx + 1} 题）</span>
+                        )}
+                        <span
+                          className={`rounded-md border px-2 py-0.5 text-xs font-semibold ${
+                            QUESTION_TYPE_META[q.type]?.color || 'bg-slate-100 text-slate-700'
+                          }`}
+                        >
+                          {QUESTION_TYPE_META[q.type]?.label || q.type}
+                        </span>
+                        <span className="text-xs font-semibold text-slate-500">（{item.maxScore} 分）</span>
+                        {isOutOfScope && (
+                          <span className="rounded-md bg-amber-100 border border-amber-200 px-2 py-0.5 text-[10px] font-bold text-amber-800">
+                            超纲题（原卷保留）
+                          </span>
+                        )}
+                      </div>
 
                     <div className="flex items-center gap-2">
                       {isGraded ? (
@@ -1583,7 +1716,8 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
                       </div>
                     </div>
                   )}
-                </div>
+                  </div>
+                </React.Fragment>
               );
             })}
           </div>
@@ -1639,35 +1773,126 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
         </div>
 
         {publishGuardModal}
+        {activePaperViewerId && (
+          <OriginalPaperViewerModal
+            templateId={activePaperViewerId}
+            onClose={() => setActivePaperViewerId(null)}
+          />
+        )}
       </div>
     );
   }
 
-  // === VIEW 2: Mock Exam Generator & History List ===
+  // === VIEW 2: Past Papers / Smart Generator / Exam History Tabs ===
   const totalScore = course.examBlueprint.sections.reduce((s, x) => s + x.count * x.scorePerQuestion, 0);
   const totalCount = course.examBlueprint.sections.reduce((s, x) => s + x.count, 0);
+  const pastPaperCount = pastPaperTotalCount ?? templates.filter((t) => t.isPastExam).length;
+  const mockTemplates = templates.filter((t) => !t.isPastExam);
 
   return (
-    <div className="space-y-6">
-      {/* Generator Card */}
-      <div className="rounded-2xl border border-slate-200 bg-white p-6 space-y-5">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div>
-            <div className="flex items-center gap-2">
-              <ClipboardList className="h-5 w-5 text-violet-600" />
-              <h1 className="text-xl font-bold text-slate-900">全真期末模拟试卷中心</h1>
-            </div>
-            <p className="text-xs text-slate-500 mt-1">
-              严格遵循你在「资料中心」设定的题型与分值蓝图，结合课本、重点与往年真题风格生成整套模拟卷。
-            </p>
-          </div>
+    <div className="space-y-5">
+      {/* Top Tab Bar: 历年真题 | 智能组卷 | 考试记录 */}
+      <div className="rounded-2xl border border-slate-200 bg-white px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          <ClipboardList className="h-5 w-5 text-violet-600" />
+          <h1 className="text-lg font-extrabold text-slate-900">整套模拟考试与历年真题</h1>
+        </div>
+        <div role="tablist" className="inline-flex rounded-xl border border-slate-200 bg-slate-100 p-1 gap-1">
           <button
-            onClick={onGoMaterials}
-            className="text-xs font-semibold text-indigo-600 hover:underline shrink-0"
+            type="button"
+            role="tab"
+            aria-selected={subTab === 'past_papers'}
+            data-testid="mock-tab-past-papers"
+            onClick={() => setSubTab('past_papers')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-bold transition ${
+              subTab === 'past_papers'
+                ? 'bg-white text-indigo-700 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
           >
-            调整试卷题型蓝图 →
+            <FileText className="h-3.5 w-3.5" />
+            历年真题
+            <span className="rounded-full bg-indigo-100 px-1.5 py-0.2 text-[10px] font-extrabold text-indigo-700">
+              {pastPaperCount}
+            </span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subTab === 'smart_generate'}
+            data-testid="mock-tab-smart-generate"
+            onClick={() => setSubTab('smart_generate')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-bold transition ${
+              subTab === 'smart_generate'
+                ? 'bg-white text-violet-700 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            智能组卷
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subTab === 'history'}
+            data-testid="mock-tab-history"
+            onClick={() => setSubTab('history')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-bold transition ${
+              subTab === 'history'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <History className="h-3.5 w-3.5" />
+            考试记录
+            <span className="rounded-full bg-slate-200 px-1.5 py-0.2 text-[10px] font-bold text-slate-700">
+              {exams.length}
+            </span>
           </button>
         </div>
+      </div>
+
+      {subTab === 'past_papers' && (
+        <PastPapersTabView
+          course={course}
+          userId={userId || ''}
+          templates={templates}
+          isAdmin={isAdmin}
+          startingTemplateId={startingTemplateId}
+          onStartExam={(tpl, prefTiming, opts) => void handleStartFromTemplate(tpl, prefTiming, opts)}
+          onStartDrill={(tpl, mode) => onStartPastPaperDrill?.(tpl, mode)}
+          onToggleVerify={(tpl) => void handleToggleTemplateVerify(tpl)}
+          onRefreshTemplates={() => {
+            invalidatePastPaperListCache(course.id);
+            loadTemplates();
+            loadExams();
+          }}
+          onOpenImportWithMaterial={onOpenImportWithMaterial}
+          onTotalCountChange={setPastPaperTotalCount}
+        />
+      )}
+
+      {subTab === 'smart_generate' && (
+        <div className="space-y-6">
+          {/* Generator Card */}
+          <div className="rounded-2xl border border-slate-200 bg-white p-6 space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2">
+                  <Sparkles className="h-5 w-5 text-violet-600" />
+                  <h2 className="text-lg font-bold text-slate-900">智能蓝图模拟组卷</h2>
+                </div>
+                <p className="text-xs text-slate-500 mt-1">
+                  严格遵循你在「资料中心」设定的题型与分值蓝图，支持智能混合、共享题库和 AI 全新原创三种模式。
+                </p>
+              </div>
+              <button
+                onClick={onGoMaterials}
+                className="text-xs font-semibold text-indigo-600 hover:underline shrink-0"
+              >
+                调整试卷题型蓝图 →
+              </button>
+            </div>
 
         {/* Blueprint Preview Pills */}
         <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-4">
@@ -1811,26 +2036,25 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
         <div className="border-b border-slate-100 px-6 py-4 flex flex-wrap items-center justify-between gap-2 bg-slate-50/60">
           <div className="flex items-center gap-2">
             <Library className="h-4 w-4 text-indigo-600" />
-            <h2 className="text-base font-bold text-slate-900">课程模拟试卷库 ({templates.length})</h2>
+            <h2 className="text-base font-bold text-slate-900">课程共享模拟试卷库 ({mockTemplates.length})</h2>
             <span className="rounded-full bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
               同课程共享 · 独立作答 · 0 出题 Token
             </span>
           </div>
           <span className="text-xs text-slate-500">
-            所有作答、照片、计时与成绩完全个人隔离，正式开考前绝不泄露答案
+            历年真题原卷已独立归类至「历年真题」标签页；所有作答与成绩完全个人隔离
           </span>
         </div>
 
-        {templates.length === 0 ? (
+        {mockTemplates.length === 0 ? (
           <div className="p-8 text-center text-xs text-slate-400">
-            本课程试卷库暂无共享试卷模板。你可以先生成一套模拟卷，点击下方历史记录中的「发布到试卷库」分享给同课程同学复用。
+            本课程模拟试卷库暂无共享模拟卷模板。你可以先生成一套模拟卷，在「考试记录」中点击「发布到试卷库」分享给同课程同学复用。
           </div>
         ) : (
           <div className="divide-y divide-slate-100">
-            {templates.map((tpl) => {
+            {mockTemplates.map((tpl) => {
               const diffLabel = tpl.difficultyLabel === 'easy' ? '基础' : tpl.difficultyLabel === 'hard' ? '拔高' : '中等';
-              const srcLabel =
-                tpl.sourceMode === 'bank_only' ? '题库组卷' : tpl.sourceMode === 'ai_fresh' ? 'AI 原创' : '智能混合';
+              const kindMeta = getTemplatePaperKindMeta(tpl);
               const isVerified = tpl.verifiedStatus === 'human_verified' || tpl.verifiedStatus === 'ai_reviewed';
               return (
                 <div
@@ -1850,8 +2074,8 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
                           待核验
                         </span>
                       )}
-                      <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
-                        {srcLabel} · {diffLabel}
+                      <span className={`rounded-md border px-2 py-0.5 text-[10px] font-semibold ${kindMeta.badgeClass}`}>
+                        {kindMeta.label} · {diffLabel}
                       </span>
                       {tpl.myAttemptCount > 0 && (
                         <span className="rounded-md bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
@@ -1898,8 +2122,11 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
           </div>
         )}
       </div>
+        </div>
+      )}
 
-      {/* History List */}
+      {/* History List Tab */}
+      {subTab === 'history' && (
       <div className="rounded-2xl border border-slate-200 bg-white overflow-hidden">
         <div className="border-b border-slate-100 px-6 py-4 flex items-center justify-between">
           <h2 className="text-base font-bold text-slate-900">我的历史模拟试卷 ({exams.length})</h2>
@@ -1995,7 +2222,16 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
           </div>
         )}
       </div>
+      )}
       {publishGuardModal}
+      {activePaperViewerId && (
+        <OriginalPaperViewerModal
+          templateId={activePaperViewerId}
+          onClose={() => setActivePaperViewerId(null)}
+          onStartExam={(tpl, prefTiming, opts) => void handleStartFromTemplate(tpl, prefTiming, opts)}
+          onStartDrill={(tpl, mode) => onStartPastPaperDrill?.(tpl, mode)}
+        />
+      )}
     </div>
   );
 };

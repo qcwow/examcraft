@@ -36,15 +36,23 @@ import {
   applySavedQuestionOrder,
   computeSkimStats,
   drillApi,
+  filterPastPaperSlots,
+  getSlotKey,
+  hasActivePaperFilter,
   isSkimWeakRecord,
+  loadPastPaperProgress,
   QuestionAnswerReviewPanel,
   recoveredToGradeResult,
+  savePastPaperProgress,
   SkimNavigatorPanel,
   SkimQuestionPanel,
   SkimSummaryModal,
   useDrillPersistence,
   useSkimMode,
+  type PastPaperMode,
+  type PastPaperScopeFilter,
 } from '../features/drill';
+import { examApi } from '../features/exam';
 import {
   buildDrillQuestionContext,
   useAiPageContext,
@@ -60,11 +68,17 @@ import {
   type DrillHistoryResponse,
   type DrillRoundSummary,
   type DrillScopeFilter,
+  type FixedPaperDrillSession,
   type GradeResult,
+  type PastPaperIntegrityCheck,
+  type PastPaperMissingSlotSummary,
+  type PastPaperSlot,
   type Question,
   type QuestionDifficulty,
+  type QuestionScoreSource,
   type QuestionSharePolicy,
   type QuestionType,
+  type SkimFilterMode,
 } from '../types';
 import { RichContent } from './RichContent';
 import { MissingImageNotice, QuestionMedia } from '../shared/components/QuestionMedia';
@@ -89,6 +103,8 @@ interface DrillViewProps {
   initialKpId?: string | null;
   initialQuestionId?: string | null;
   initialRightTab?: 'nav' | 'notes' | null;
+  fixedPaperSession?: FixedPaperDrillSession | null;
+  onExitFixedPaper?: (destination?: 'past_papers' | 'normal_drill') => void;
   hasExternalTiku?: boolean;
   onRefreshCourse: () => void;
   onOpenChapter?: (chapterId: string) => void;
@@ -136,6 +152,8 @@ export const DrillView: React.FC<DrillViewProps> = ({
   initialKpId,
   initialQuestionId,
   initialRightTab,
+  fixedPaperSession,
+  onExitFixedPaper,
   hasExternalTiku,
   onRefreshCourse,
   onOpenChapter,
@@ -153,6 +171,18 @@ export const DrillView: React.FC<DrillViewProps> = ({
 
   // Server-backed question pool & stable ordering
   const [questions, setQuestions] = useState<Question[]>([]);
+  // Exact past-paper slots, missing manifest, integrity audit & strictly isolated per-paper state
+  const [paperSlots, setPaperSlots] = useState<PastPaperSlot[]>([]);
+  const [paperMissingItems, setPaperMissingItems] = useState<PastPaperMissingSlotSummary[]>([]);
+  const [paperIntegrity, setPaperIntegrity] = useState<PastPaperIntegrityCheck | null>(null);
+  const [paperDrillMode, setPaperDrillMode] = useState<PastPaperMode>(fixedPaperSession?.initialMode || 'normal');
+  const [paperScopeFilter, setPaperScopeFilter] = useState<PastPaperScopeFilter>('all');
+  const [paperSkimFilter, setPaperSkimFilter] = useState<SkimFilterMode>('all');
+  const [paperTypeFilter, setPaperTypeFilter] = useState<string>('all');
+  const [paperSearch, setPaperSearch] = useState<string>('');
+  const [paperCurrentSlotKey, setPaperCurrentSlotKey] = useState<string | null>(null);
+  const [paperNavPage, setPaperNavPage] = useState<number>(0);
+  const paperHydratedKeyRef = useRef<string | null>(null);
   const [savedOrderIds, setSavedOrderIds] = useState<string[]>([]);
   const [currentQuestionId, setCurrentQuestionId] = useState<string | null>(null);
   const [lastSubmittedQuestionId, setLastSubmittedQuestionId] = useState<string | null>(null);
@@ -426,7 +456,20 @@ export const DrillView: React.FC<DrillViewProps> = ({
   });
 
   // 3. Load matching questions ONLY after hydration has restored server filters!
+  // In past-paper mode, load EXACTLY the template's questions via `/paper-view` (NEVER fetch the entire course bank or silently skip missing questions!)
   const loadQuestions = useCallback(async () => {
+    if (fixedPaperSession) {
+      const view = await examApi.getPastPaperView(fixedPaperSession.templateId);
+      setPaperSlots(view.slots || []);
+      setPaperMissingItems(view.missingItems || []);
+      setPaperIntegrity(view.integrityCheck || null);
+      setQuestions((view.questions || []).map((x) => x.question));
+      setQuestionsLoaded(true);
+      return;
+    }
+    setPaperSlots([]);
+    setPaperMissingItems([]);
+    setPaperIntegrity(null);
     const qs = new URLSearchParams();
     if (filterType !== 'all') qs.set('type', filterType);
     if (filterChapter !== 'all') qs.set('chapterId', filterChapter);
@@ -437,7 +480,7 @@ export const DrillView: React.FC<DrillViewProps> = ({
     const list = await drillApi.listQuestions(course.id, qs);
     setQuestions(list);
     setQuestionsLoaded(true);
-  }, [course.id, filterType, filterChapter, filterKpId, filterDifficulty, includeOutOfScope, includeUnverified]);
+  }, [course.id, fixedPaperSession?.templateId, filterType, filterChapter, filterKpId, filterDifficulty, includeOutOfScope, includeUnverified]);
 
   useEffect(() => {
     if (!hydrated) return;
@@ -449,19 +492,144 @@ export const DrillView: React.FC<DrillViewProps> = ({
   const skim = useSkimMode({
     userId,
     courseId: course.id,
-    currentQuestionId,
+    currentQuestionId: fixedPaperSession ? null : currentQuestionId,
     onSyncError: (msg) => setBanner({ type: 'err', text: msg }),
   });
-  const isSkimMode = skim.drillMode === 'skim';
+  // Past-paper mode uses its own isolated `paperDrillMode` so normal drill's mode preference is NEVER polluted!
+  const isSkimMode = fixedPaperSession ? paperDrillMode === 'skim' : skim.drillMode === 'skim';
 
-  // Restore saved skim question position on initial page load if user's last mode was 'skim'
+  // Restore saved skim question position on initial page load if user's last mode was 'skim' (normal drill ONLY)
   const restoredSkimPosRef = useRef(false);
   useEffect(() => {
     restoredSkimPosRef.current = false;
   }, [userId, course.id]);
 
+  // Initialize isolated per-paper mode when entering or switching past paper template
+  const appliedPaperKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!fixedPaperSession) {
+      appliedPaperKeyRef.current = null;
+      paperHydratedKeyRef.current = null;
+      return;
+    }
+    const key = `${fixedPaperSession.templateId}:${fixedPaperSession.initialMode}`;
+    if (appliedPaperKeyRef.current !== key) {
+      appliedPaperKeyRef.current = key;
+      setPaperDrillMode(fixedPaperSession.initialMode);
+    }
+  }, [fixedPaperSession?.templateId, fixedPaperSession?.initialMode]);
+
+  // Load independent saved progress for (userId, course.id, templateId, paperDrillMode)
+  useEffect(() => {
+    if (!fixedPaperSession) return;
+    const progKey = `${userId}:${course.id}:${fixedPaperSession.templateId}:${paperDrillMode}`;
+    const saved = loadPastPaperProgress(userId, course.id, fixedPaperSession.templateId, paperDrillMode);
+    paperHydratedKeyRef.current = progKey;
+    setPaperCurrentSlotKey(saved.currentSlotKey);
+    setPaperNavPage(saved.navPage);
+    setPaperScopeFilter(saved.scopeFilter);
+    setPaperSkimFilter(saved.skimFilter);
+    setPaperTypeFilter(saved.typeFilter);
+    setPaperSearch(saved.searchKeyword);
+  }, [userId, course.id, fixedPaperSession?.templateId, paperDrillMode]);
+
+  // Persist isolated per-paper progress whenever slot/page/filter changes inside this paper
+  useEffect(() => {
+    if (!fixedPaperSession) return;
+    const progKey = `${userId}:${course.id}:${fixedPaperSession.templateId}:${paperDrillMode}`;
+    if (paperHydratedKeyRef.current !== progKey) return;
+    savePastPaperProgress(userId, course.id, fixedPaperSession.templateId, paperDrillMode, {
+      currentSlotKey: paperCurrentSlotKey,
+      navPage: paperNavPage,
+      scopeFilter: paperScopeFilter,
+      skimFilter: paperSkimFilter,
+      typeFilter: paperTypeFilter,
+      searchKeyword: paperSearch,
+    });
+  }, [
+    userId,
+    course.id,
+    fixedPaperSession?.templateId,
+    paperDrillMode,
+    paperCurrentSlotKey,
+    paperNavPage,
+    paperScopeFilter,
+    paperSkimFilter,
+    paperTypeFilter,
+    paperSearch,
+  ]);
+
+  const fixedPaperMetaByQid = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        rawNumber?: string;
+        sectionTitle?: string;
+        maxScore?: number;
+        scoreSource?: QuestionScoreSource;
+        outOfScope?: boolean;
+      }
+    >();
+    if (fixedPaperSession) {
+      for (const slot of paperSlots) {
+        if (slot.status === 'ok') {
+          map.set(slot.question.id, {
+            rawNumber: slot.rawNumber,
+            sectionTitle: slot.sectionTitle,
+            maxScore: slot.maxScore,
+            scoreSource: slot.scoreSource,
+            outOfScope: slot.outOfScope,
+          });
+        }
+      }
+    }
+    return map;
+  }, [fixedPaperSession, paperSlots]);
+
+  const filteredPaperSlots = useMemo(() => {
+    if (!fixedPaperSession) return [];
+    return filterPastPaperSlots(paperSlots, {
+      mode: paperDrillMode,
+      scopeFilter: paperScopeFilter,
+      skimFilter: paperSkimFilter,
+      typeFilter: paperTypeFilter,
+      searchKeyword: paperSearch,
+      results,
+      skimRecords: skim.records,
+    });
+  }, [
+    fixedPaperSession,
+    paperSlots,
+    paperDrillMode,
+    paperScopeFilter,
+    paperSkimFilter,
+    paperTypeFilter,
+    paperSearch,
+    results,
+    skim.records,
+  ]);
+
+  const isPaperFiltered = useMemo(
+    () =>
+      Boolean(
+        fixedPaperSession &&
+          hasActivePaperFilter(paperDrillMode, {
+            scopeFilter: paperScopeFilter,
+            skimFilter: paperSkimFilter,
+            typeFilter: paperTypeFilter,
+            searchKeyword: paperSearch,
+          })
+      ),
+    [fixedPaperSession, paperDrillMode, paperScopeFilter, paperSkimFilter, paperTypeFilter, paperSearch]
+  );
+
   // 4. Compute base filtered + stably ordered question list (shared by Normal & Skim)
   const baseFilteredQuestions = useMemo(() => {
+    if (fixedPaperSession) {
+      return paperSlots
+        .filter((s): s is Extract<PastPaperSlot, { status: 'ok' }> => s.status === 'ok')
+        .map((s) => s.question);
+    }
     const kw = searchKeyword.trim().toLowerCase();
     const matched = questions.filter((q) => {
       if (filterSource !== 'all' && q.source !== filterSource) return false;
@@ -473,9 +641,14 @@ export const DrillView: React.FC<DrillViewProps> = ({
       );
     });
     return applySavedQuestionOrder(matched, savedOrderIds);
-  }, [questions, filterSource, searchKeyword, savedOrderIds]);
+  }, [fixedPaperSession, paperSlots, questions, filterSource, searchKeyword, savedOrderIds]);
 
   const filteredQuestions = useMemo(() => {
+    if (fixedPaperSession) {
+      return filteredPaperSlots
+        .filter((s): s is Extract<PastPaperSlot, { status: 'ok' }> => s.status === 'ok')
+        .map((s) => s.question);
+    }
     if (isSkimMode) {
       return baseFilteredQuestions.filter((q) => {
         const rec = skim.records[q.id];
@@ -496,7 +669,7 @@ export const DrillView: React.FC<DrillViewProps> = ({
       }
       return true;
     });
-  }, [baseFilteredQuestions, isSkimMode, skim.records, skim.skimFilter, formalSubsetIds, scopeFilter, results]);
+  }, [fixedPaperSession, filteredPaperSlots, baseFilteredQuestions, isSkimMode, skim.records, skim.skimFilter, formalSubsetIds, scopeFilter, results]);
 
   const skimStats = useMemo(
     () => computeSkimStats(filteredQuestions, skim.records),
@@ -509,30 +682,60 @@ export const DrillView: React.FC<DrillViewProps> = ({
   );
 
   useEffect(() => {
+    if (fixedPaperSession) return;
     if (!isSkimMode || !skim.skimHydrated || !questionsLoaded || restoredSkimPosRef.current) return;
     restoredSkimPosRef.current = true;
     if (skim.savedSkimQuestionId && filteredQuestions.some((q) => q.id === skim.savedSkimQuestionId)) {
       setCurrentQuestionId(skim.savedSkimQuestionId);
     }
-  }, [isSkimMode, skim.skimHydrated, skim.savedSkimQuestionId, questionsLoaded, filteredQuestions]);
+  }, [fixedPaperSession, isSkimMode, skim.skimHydrated, skim.savedSkimQuestionId, questionsLoaded, filteredQuestions]);
 
-  // Resolve activeIdx purely from stable currentQuestionId!
+  // Resolve activeIdx purely from stable currentSlotKey (past paper) OR currentQuestionId (normal drill)!
   const activeIdx = useMemo(() => {
+    if (fixedPaperSession) {
+      if (filteredPaperSlots.length === 0) return 0;
+      if (paperCurrentSlotKey) {
+        const idx = filteredPaperSlots.findIndex((s) => getSlotKey(s) === paperCurrentSlotKey);
+        if (idx >= 0) return idx;
+      }
+      return 0;
+    }
     if (filteredQuestions.length === 0) return 0;
     if (currentQuestionId) {
       const idx = filteredQuestions.findIndex((q) => q.id === currentQuestionId);
       if (idx >= 0) return idx;
     }
     return 0;
-  }, [filteredQuestions, currentQuestionId]);
+  }, [fixedPaperSession, filteredPaperSlots, paperCurrentSlotKey, filteredQuestions, currentQuestionId]);
 
-  const currentQ = filteredQuestions[activeIdx] || null;
+  const activePaperSlot: PastPaperSlot | null = fixedPaperSession ? filteredPaperSlots[activeIdx] || null : null;
+  const currentQ: Question | null = fixedPaperSession
+    ? activePaperSlot?.status === 'ok'
+      ? activePaperSlot.question
+      : null
+    : filteredQuestions[activeIdx] || null;
   const currentAns = currentQ ? answers[currentQ.id] || '' : '';
   const currentRes = currentQ ? results[currentQ.id] || null : null;
+  const totalDisplayCount = fixedPaperSession ? filteredPaperSlots.length : filteredQuestions.length;
+  const effectiveNavPage = fixedPaperSession ? paperNavPage : navPage;
 
-  // Keep currentQuestionId aligned once questions load (NEVER clear during loading!)
+  // Keep currentQuestionId / paperCurrentSlotKey aligned once questions load (NEVER clear during loading!)
   useEffect(() => {
     if (!hydrated || !questionsLoaded) return;
+    if (fixedPaperSession) {
+      if (filteredPaperSlots.length === 0) return;
+      const matchedIdx = paperCurrentSlotKey
+        ? filteredPaperSlots.findIndex((s) => getSlotKey(s) === paperCurrentSlotKey)
+        : -1;
+      if (matchedIdx < 0) {
+        setPaperCurrentSlotKey(getSlotKey(filteredPaperSlots[0]));
+        setPaperNavPage(0);
+      } else {
+        const targetPage = Math.floor(matchedIdx / 50);
+        setPaperNavPage((p) => (p === targetPage ? p : targetPage));
+      }
+      return;
+    }
     if (filteredQuestions.length === 0) return;
     if (!currentQuestionId || !filteredQuestions.some((q) => q.id === currentQuestionId)) {
       setCurrentQuestionId(filteredQuestions[0].id);
@@ -544,7 +747,7 @@ export const DrillView: React.FC<DrillViewProps> = ({
         setNavPage((p) => (p === targetPage ? p : targetPage));
       }
     }
-  }, [hydrated, questionsLoaded, filteredQuestions, currentQuestionId]);
+  }, [hydrated, questionsLoaded, fixedPaperSession, filteredPaperSlots, paperCurrentSlotKey, filteredQuestions, currentQuestionId]);
 
   // Scoped answer-sheet statistics (100% matches current filteredQuestions!)
   const scopedStats = useMemo(() => {
@@ -599,9 +802,9 @@ export const DrillView: React.FC<DrillViewProps> = ({
     ]
   );
 
-  // Sync filter/position changes cleanly (only AFTER initial hydration & question load)
+  // Sync filter/position changes cleanly for NORMAL drill ONLY (NEVER overwrite normal drill state while practicing a past paper!)
   useEffect(() => {
-    if (!hydrated || !questionsLoaded) return;
+    if (!hydrated || !questionsLoaded || fixedPaperSession) return;
     const orderedIds = filteredQuestions.map((q) => q.id);
     if (firstPostHydrateRef.current) {
       firstPostHydrateRef.current = false;
@@ -624,6 +827,7 @@ export const DrillView: React.FC<DrillViewProps> = ({
   }, [
     hydrated,
     questionsLoaded,
+    fixedPaperSession,
     currentFilters,
     filteredQuestions,
     savedOrderIds,
@@ -717,6 +921,22 @@ export const DrillView: React.FC<DrillViewProps> = ({
 
   const goToIndex = useCallback(
     (nextIdx: number) => {
+      if (fixedPaperSession) {
+        if (filteredPaperSlots.length === 0) return;
+        const clamped = Math.max(0, Math.min(filteredPaperSlots.length - 1, nextIdx));
+        const targetSlot = filteredPaperSlots[clamped];
+        if (!targetSlot) return;
+        const nextNav = Math.floor(clamped / 50);
+        if (isSkimMode && currentQ && (targetSlot.status !== 'ok' || currentQ.id !== targetSlot.question.id)) {
+          // Record view telemetry for this question without overwriting normal course skim position
+          skim.markViewedOnLeave(currentQ.id, null);
+        } else if (!isSkimMode && coordinatorRef.current && coordinatorRef.current.getDirtyDraftIds().length > 0) {
+          void flushNow();
+        }
+        setPaperCurrentSlotKey(getSlotKey(targetSlot));
+        setPaperNavPage(nextNav);
+        return;
+      }
       if (filteredQuestions.length === 0) return;
       const clamped = Math.max(0, Math.min(filteredQuestions.length - 1, nextIdx));
       const target = filteredQuestions[clamped];
@@ -735,11 +955,24 @@ export const DrillView: React.FC<DrillViewProps> = ({
       setCurrentQuestionId(target.id);
       setNavPage(nextNav);
     },
-    [filteredQuestions, isSkimMode, currentQ, skim, coordinatorRef, flushNow]
+    [fixedPaperSession, filteredPaperSlots, filteredQuestions, isSkimMode, currentQ, skim, coordinatorRef, flushNow]
   );
 
   const handleSkimHasIdeaNext = useCallback(() => {
     if (!currentQ) return;
+    if (fixedPaperSession) {
+      const isLast = activeIdx >= filteredPaperSlots.length - 1;
+      const nextSlot = !isLast ? filteredPaperSlots[activeIdx + 1] : null;
+      // Record skim telemetry for this question without polluting normal course skim position
+      skim.markHasIdea(currentQ.id, null);
+      if (nextSlot) {
+        setPaperCurrentSlotKey(getSlotKey(nextSlot));
+        setPaperNavPage(Math.floor((activeIdx + 1) / 50));
+      } else {
+        setSkimSummaryOpen(true);
+      }
+      return;
+    }
     const isLast = activeIdx >= filteredQuestions.length - 1;
     const nextQ = !isLast ? filteredQuestions[activeIdx + 1] : null;
     skim.markHasIdea(currentQ.id, nextQ ? nextQ.id : currentQ.id);
@@ -749,7 +982,7 @@ export const DrillView: React.FC<DrillViewProps> = ({
     } else {
       setSkimSummaryOpen(true);
     }
-  }, [currentQ, activeIdx, filteredQuestions, skim]);
+  }, [currentQ, fixedPaperSession, activeIdx, filteredPaperSlots, filteredQuestions, skim]);
 
   const handleStartFormalFromSkimWeak = useCallback(
     (targetIds: string[]) => {
@@ -894,19 +1127,25 @@ export const DrillView: React.FC<DrillViewProps> = ({
         delete copy[q.id];
         return copy;
       });
-      setLastSubmittedQuestionId(q.id);
-      setCurrentQuestionId(q.id);
-
-      // Immediately sync active filter + questionIds + currentQuestionId via coordinator!
-      const nextQuestionOrder = filteredQuestions.map((x) => x.id);
-      markQuestionSubmitted(q.id, {
-        currentQuestionId: q.id,
-        questionIds: nextQuestionOrder,
-      });
+      if (fixedPaperSession) {
+        // Only clear submitted draft cleanly; NEVER overwrite normal drill's question order or current position!
+        markQuestionSubmitted(q.id, {});
+      } else {
+        setLastSubmittedQuestionId(q.id);
+        setCurrentQuestionId(q.id);
+        const nextQuestionOrder = filteredQuestions.map((x) => x.id);
+        markQuestionSubmitted(q.id, {
+          currentQuestionId: q.id,
+          questionIds: nextQuestionOrder,
+        });
+      }
 
       if (autoNextOnCorrect && res.isCorrect && ['single_choice', 'true_false'].includes(q.type)) {
-        const curIdx = filteredQuestions.findIndex((x) => x.id === q.id);
-        if (curIdx >= 0 && curIdx < filteredQuestions.length - 1) {
+        const curIdx = fixedPaperSession
+          ? filteredPaperSlots.findIndex((s) => s.status === 'ok' && s.question.id === q.id)
+          : filteredQuestions.findIndex((x) => x.id === q.id);
+        const maxLen = fixedPaperSession ? filteredPaperSlots.length : filteredQuestions.length;
+        if (curIdx >= 0 && curIdx < maxLen - 1) {
           setTimeout(() => {
             goToIndex(curIdx + 1);
           }, 450);
@@ -1164,6 +1403,83 @@ export const DrillView: React.FC<DrillViewProps> = ({
       ) : (
         /* Collapsible Full Practice Workbench Header & Config Panel */
         <div data-ai-target="drill-filter-bar" className="rounded-2xl border border-slate-200 bg-white shadow-xs overflow-hidden">
+          {fixedPaperSession && (
+            <div
+              data-testid="fixed-paper-drill-banner"
+              className="flex flex-wrap items-center justify-between gap-2 border-b border-indigo-200 bg-indigo-50 px-4 py-2.5 text-xs text-indigo-950"
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="rounded-md bg-indigo-600 px-2 py-0.5 text-[10px] font-bold text-white">
+                  {isSkimMode ? '原卷看刷模式' : '原卷逐题练习'}
+                </span>
+                <span className="font-bold">《{fixedPaperSession.title}》</span>
+                <span data-testid="fixed-paper-count-summary" className="text-indigo-700 font-semibold">
+                  {isPaperFiltered
+                    ? `当前原卷内筛选 ${filteredPaperSlots.length} / 原卷共 ${paperSlots.length} 题`
+                    : `完整原卷共 ${paperSlots.length} 题（独立进度 · 不继承普通刷题筛选）`}
+                </span>
+                {isPaperFiltered && (
+                  <button
+                    type="button"
+                    data-testid="reset-paper-filter-btn"
+                    onClick={() => {
+                      setPaperScopeFilter('all');
+                      setPaperSkimFilter('all');
+                      setPaperTypeFilter('all');
+                      setPaperSearch('');
+                    }}
+                    className="rounded-md bg-white border border-indigo-300 px-2 py-0.5 text-[10px] font-bold text-indigo-700 hover:bg-indigo-100"
+                  >
+                    恢复完整原卷
+                  </button>
+                )}
+              </div>
+              {onExitFixedPaper && (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="exit-fixed-paper-to-normal-btn"
+                    onClick={() => onExitFixedPaper('normal_drill')}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-700 hover:bg-slate-50"
+                  >
+                    恢复普通刷题
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="exit-fixed-paper-btn"
+                    onClick={() => onExitFixedPaper('past_papers')}
+                    className="inline-flex items-center gap-1 rounded-lg border border-indigo-300 bg-white px-2.5 py-1 text-[11px] font-bold text-indigo-700 hover:bg-indigo-100"
+                  >
+                    <X className="h-3 w-3" /> 返回历年真题
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+          {fixedPaperSession && (paperMissingItems.length > 0 || (paperIntegrity?.missingGapNumbers.length || 0) > 0) && (
+            <div
+              data-testid="past-paper-missing-banner"
+              className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900"
+            >
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+                <div className="space-y-0.5">
+                  {paperMissingItems.length > 0 && (
+                    <div className="font-bold">
+                      原卷清单缺题 {paperMissingItems.length} 道：{paperMissingItems.map((m) => `第${m.rawNumber}题`).join('、')}
+                      （已保留原题号占位，不会静默跳题、重排题号或以 AI 补题）
+                    </div>
+                  )}
+                  {(paperIntegrity?.missingGapNumbers.length || 0) > 0 && (
+                    <div>
+                      题号不连续缺口：{paperIntegrity?.missingGapNumbers.slice(0, 10).join('、')}
+                      {(paperIntegrity?.missingGapNumbers.length || 0) > 10 ? ` 等共 ${paperIntegrity?.missingGapNumbers.length} 处` : ''}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
           {/* Row 0: Compact Summary + Mode Switcher + Sync Status + Search + Controls */}
           <div className="flex flex-wrap items-center justify-between gap-2.5 px-4 py-3 border-b border-slate-100">
             <div className="flex flex-wrap items-center gap-2">
@@ -1181,7 +1497,10 @@ export const DrillView: React.FC<DrillViewProps> = ({
                   role="tab"
                   aria-selected={!isSkimMode}
                   data-testid="drill-mode-normal"
-                  onClick={() => skim.setDrillMode('normal')}
+                  onClick={() => {
+                    if (fixedPaperSession) setPaperDrillMode('normal');
+                    else skim.setDrillMode('normal');
+                  }}
                   className={`rounded-lg px-3 py-1 text-xs font-bold transition ${
                     !isSkimMode
                       ? 'bg-white text-indigo-700 shadow-xs'
@@ -1196,8 +1515,12 @@ export const DrillView: React.FC<DrillViewProps> = ({
                   aria-selected={isSkimMode}
                   data-testid="drill-mode-skim"
                   onClick={() => {
-                    skim.setDrillMode('skim');
-                    if (currentQ) skim.saveCurrentSkimPosition(currentQ.id);
+                    if (fixedPaperSession) {
+                      setPaperDrillMode('skim');
+                    } else {
+                      skim.setDrillMode('skim');
+                      if (currentQ) skim.saveCurrentSkimPosition(currentQ.id);
+                    }
                   }}
                   className={`inline-flex items-center gap-1 rounded-lg px-3 py-1 text-xs font-bold transition ${
                     isSkimMode
@@ -1210,7 +1533,9 @@ export const DrillView: React.FC<DrillViewProps> = ({
               </div>
 
               <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-bold text-slate-700">
-                第 {isSkimMode ? skim.roundNo : roundNo} 轮 · {activeTypeLabel} · {filteredQuestions.length} 题
+                {fixedPaperSession
+                  ? `原卷 · ${totalDisplayCount} / ${paperSlots.length} 题`
+                  : `第 ${isSkimMode ? skim.roundNo : roundNo} 轮 · ${activeTypeLabel} · ${filteredQuestions.length} 题`}
               </span>
               {!isSkimMode && formalSubsetIds && (
                 <button
@@ -1261,9 +1586,9 @@ export const DrillView: React.FC<DrillViewProps> = ({
                 <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
                 <input
                   type="text"
-                  value={searchKeyword}
-                  onChange={(e) => setSearchKeyword(e.target.value)}
-                  placeholder="搜题干或知识点关键词..."
+                  value={fixedPaperSession ? paperSearch : searchKeyword}
+                  onChange={(e) => (fixedPaperSession ? setPaperSearch(e.target.value) : setSearchKeyword(e.target.value))}
+                  placeholder={fixedPaperSession ? '在当前原卷内搜题号或关键词...' : '搜题干或知识点关键词...'}
                   className="w-48 sm:w-56 rounded-xl border border-slate-200 bg-slate-50 pl-8 pr-3 py-1.5 text-xs focus:border-indigo-400 focus:bg-white focus:outline-none"
                 />
               </div>
@@ -1318,9 +1643,11 @@ export const DrillView: React.FC<DrillViewProps> = ({
                       key={val}
                       type="button"
                       data-testid={`skim-filter-${val}`}
-                      onClick={() => skim.setSkimFilter(val)}
+                      onClick={() => (fixedPaperSession ? setPaperSkimFilter(val) : skim.setSkimFilter(val))}
                       className={`rounded-md px-2 py-0.5 text-[11px] font-semibold transition ${
-                        skim.skimFilter === val ? 'bg-emerald-600 text-white' : 'text-slate-600 hover:text-slate-900'
+                        (fixedPaperSession ? paperSkimFilter : skim.skimFilter) === val
+                          ? 'bg-emerald-600 text-white'
+                          : 'text-slate-600 hover:text-slate-900'
                       }`}
                     >
                       {lbl}
@@ -1392,9 +1719,12 @@ export const DrillView: React.FC<DrillViewProps> = ({
                     <button
                       key={val}
                       type="button"
-                      onClick={() => setScopeFilter(val)}
+                      data-testid={`drill-scope-${val}`}
+                      onClick={() => (fixedPaperSession ? setPaperScopeFilter(val) : setScopeFilter(val))}
                       className={`rounded-md px-2 py-0.5 text-[11px] font-semibold transition ${
-                        scopeFilter === val ? 'bg-slate-900 text-white' : 'text-slate-600 hover:text-slate-900'
+                        (fixedPaperSession ? paperScopeFilter : scopeFilter) === val
+                          ? 'bg-slate-900 text-white'
+                          : 'text-slate-600 hover:text-slate-900'
                       }`}
                     >
                       {lbl}
@@ -1428,8 +1758,8 @@ export const DrillView: React.FC<DrillViewProps> = ({
             </div>
           )}
 
-          {/* Expandable Full Filter, Preferences & AI Generator Controls */}
-          {configOpen && (
+          {/* Expandable Full Filter, Preferences & AI Generator Controls (normal drill only; past paper uses isolated paper filters!) */}
+          {configOpen && !fixedPaperSession && (
             <div className="p-4 space-y-3.5 bg-slate-50/40">
               {/* Row 1: Type Filter Pills + Source + Difficulty + Chapter + Practice Preferences */}
               <div className="space-y-2.5">
@@ -1648,20 +1978,35 @@ export const DrillView: React.FC<DrillViewProps> = ({
           <Loader2 className="h-5 w-5 animate-spin mx-auto mb-2 text-indigo-500" />
           正在恢复你的个人刷题进度与历史作答记录...
         </div>
-      ) : filteredQuestions.length === 0 ? (
+      ) : totalDisplayCount === 0 ? (
         <div className="rounded-2xl border border-slate-200 bg-white p-14 text-center space-y-2">
           <Target className="h-10 w-10 text-slate-300 mx-auto" />
           <div className="text-base font-bold text-slate-700">当前筛选条件下暂无题目</div>
           <p className="text-xs text-slate-400">
-            {isSkimMode && skim.skimFilter !== 'all'
-              ? '当前看刷筛选分类下暂无题目，可切换回「全部题目」继续快速阅题。'
-              : scopeFilter === 'wrong'
-                ? '本轮当前筛选下暂无错题，可以切换回「全部题目」或「只练未做题」。'
-                : scopeFilter === 'unanswered'
-                  ? '恭喜！当前筛选范围内已无未做题目。'
-                  : '点击上方「AI 出一组题」立刻生成专项练习，或清空搜索词/切换其他题型查看已有题库。'}
+            {fixedPaperSession && isPaperFiltered
+              ? '当前原卷内部筛选下暂无匹配题目，点击下方按钮即可恢复显示完整原卷。'
+              : isSkimMode && skim.skimFilter !== 'all'
+                ? '当前看刷筛选分类下暂无题目，可切换回「全部题目」继续快速阅题。'
+                : scopeFilter === 'wrong'
+                  ? '本轮当前筛选下暂无错题，可以切换回「全部题目」或「只练未做题」。'
+                  : scopeFilter === 'unanswered'
+                    ? '恭喜！当前筛选范围内已无未做题目。'
+                    : '点击上方「AI 出一组题」立刻生成专项练习，或清空搜索词/切换其他题型查看已有题库。'}
           </p>
-          {isSkimMode && skim.skimFilter !== 'all' ? (
+          {fixedPaperSession && isPaperFiltered ? (
+            <button
+              type="button"
+              onClick={() => {
+                setPaperScopeFilter('all');
+                setPaperSkimFilter('all');
+                setPaperTypeFilter('all');
+                setPaperSearch('');
+              }}
+              className="mt-2 rounded-xl bg-indigo-600 px-4 py-1.5 text-xs font-bold text-white hover:bg-indigo-700"
+            >
+              恢复显示完整原卷
+            </button>
+          ) : isSkimMode && skim.skimFilter !== 'all' ? (
             <button
               type="button"
               onClick={() => skim.setSkimFilter('all')}
@@ -1681,17 +2026,74 @@ export const DrillView: React.FC<DrillViewProps> = ({
         </div>
       ) : (
         <div className={immersiveMode ? 'mx-auto max-w-[1440px] flex flex-col lg:flex-row gap-4 items-start' : 'flex flex-col lg:flex-row gap-4 items-start'}>
-          {/* Active Question Card */}
+          {/* Active Question Card (OR Explicit Missing-Question Placeholder Card for Past Papers!) */}
           <div
             data-qid={currentQ?.id || undefined}
             className="flex-1 min-w-0 w-full rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 space-y-5 shadow-xs"
           >
-            {currentQ && (
+            {fixedPaperSession && activePaperSlot?.status === 'missing' ? (
+              <div data-testid="past-paper-missing-slot-card" className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-100 pb-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span data-testid="drill-position" className="text-sm font-bold text-slate-400">
+                      第 {activeIdx + 1} / {totalDisplayCount} 题
+                    </span>
+                    {activePaperSlot.sectionTitle && (
+                      <span className="rounded-md bg-slate-800 px-2 py-0.5 text-[11px] font-bold text-white">
+                        {activePaperSlot.sectionTitle}
+                      </span>
+                    )}
+                    <span className="rounded-md bg-amber-100 border border-amber-300 px-2 py-0.5 text-xs font-bold text-amber-900">
+                      原题号 {activePaperSlot.rawNumber} · 原卷缺题占位
+                    </span>
+                    {activePaperSlot.maxScore > 0 && (
+                      <span className="rounded-md bg-slate-100 px-2 py-0.5 text-xs text-slate-600">
+                        {activePaperSlot.maxScore}分（
+                        {activePaperSlot.scoreSource === 'original_paper'
+                          ? '原卷标注'
+                          : activePaperSlot.scoreSource === 'manual_confirmed'
+                            ? '人工确认'
+                            : '题型估算'}
+                        ）
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div className="rounded-2xl border border-dashed border-amber-300 bg-amber-50/70 p-6 space-y-2.5">
+                  <div className="flex items-center gap-2 text-sm font-extrabold text-amber-950">
+                    <AlertTriangle className="h-5 w-5 text-amber-600 shrink-0" />
+                    原卷第 {activePaperSlot.rawNumber} 题缺失（保留原题号，不静默跳题、不自动 AI 补题）
+                  </div>
+                  <p className="text-xs text-amber-900/90 leading-relaxed">{activePaperSlot.missingReason}</p>
+                  <p className="text-[11px] text-amber-800">
+                    原始题目引用 ID：<code className="font-mono">{activePaperSlot.questionId}</code> · 你可以继续浏览其他真题，或在「历年真题」中联系管理员对照原卷补齐该题。
+                  </p>
+                </div>
+                <div className="flex items-center justify-between pt-2 border-t border-slate-100">
+                  <button
+                    type="button"
+                    disabled={activeIdx <= 0}
+                    onClick={() => goToIndex(activeIdx - 1)}
+                    className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                  >
+                    ← 上一题
+                  </button>
+                  <button
+                    type="button"
+                    disabled={activeIdx >= totalDisplayCount - 1}
+                    onClick={() => goToIndex(activeIdx + 1)}
+                    className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-40"
+                  >
+                    下一题 →
+                  </button>
+                </div>
+              </div>
+            ) : currentQ && (
               <>
                 <div className="flex items-center justify-between border-b border-slate-100 pb-3">
                   <div className="flex flex-wrap items-center gap-2">
                     <span data-testid="drill-position" className="text-sm font-bold text-slate-400">
-                      第 {activeIdx + 1} / {filteredQuestions.length} 题
+                      第 {activeIdx + 1} / {totalDisplayCount} 题
                     </span>
                     <span
                       className={`rounded-md border px-2 py-0.5 text-xs font-semibold ${
@@ -1700,6 +2102,34 @@ export const DrillView: React.FC<DrillViewProps> = ({
                     >
                       {QUESTION_TYPE_META[currentQ.type]?.label || currentQ.type}
                     </span>
+                    {fixedPaperSession && fixedPaperMetaByQid.get(currentQ.id) && (
+                      <>
+                        {fixedPaperMetaByQid.get(currentQ.id)?.sectionTitle && (
+                          <span className="rounded-md bg-slate-800 px-2 py-0.5 text-[11px] font-bold text-white">
+                            {fixedPaperMetaByQid.get(currentQ.id)?.sectionTitle}
+                          </span>
+                        )}
+                        <span className="rounded-md bg-indigo-100 border border-indigo-200 px-2 py-0.5 text-[11px] font-bold text-indigo-800">
+                          原题号 {fixedPaperMetaByQid.get(currentQ.id)?.rawNumber || activeIdx + 1}
+                          {fixedPaperMetaByQid.get(currentQ.id)?.scoreSource === 'none'
+                            ? ' · 暂无分值'
+                            : fixedPaperMetaByQid.get(currentQ.id)?.maxScore
+                              ? ` · ${fixedPaperMetaByQid.get(currentQ.id)?.maxScore}分${
+                                  fixedPaperMetaByQid.get(currentQ.id)?.scoreSource === 'estimated_by_type'
+                                    ? '（估算）'
+                                    : fixedPaperMetaByQid.get(currentQ.id)?.scoreSource === 'manual_confirmed'
+                                      ? '（已核验）'
+                                      : ''
+                                }`
+                              : ''}
+                        </span>
+                        {(fixedPaperMetaByQid.get(currentQ.id)?.outOfScope || currentQ.scopeStatus === 'out_of_scope') && (
+                          <span className="rounded-md bg-amber-100 border border-amber-200 px-2 py-0.5 text-[10px] font-bold text-amber-800">
+                            超纲题（原卷保留）
+                          </span>
+                        )}
+                      </>
+                    )}
                     <span className="rounded-md bg-slate-100 px-2 py-0.5 text-xs text-slate-600">
                       难度：{currentQ.difficulty === 'easy' ? '基础' : currentQ.difficulty === 'hard' ? '拔高' : '中等'}
                     </span>
@@ -1827,7 +2257,7 @@ export const DrillView: React.FC<DrillViewProps> = ({
                       <MissingImageNotice
                         reason={currentQ.missingImageReason}
                         onSkip={() => {
-                          if (activeIdx + 1 < filteredQuestions.length) {
+                          if (activeIdx + 1 < totalDisplayCount) {
                             setCurrentQuestionId(filteredQuestions[activeIdx + 1].id);
                           }
                         }}
@@ -1840,7 +2270,7 @@ export const DrillView: React.FC<DrillViewProps> = ({
                   <SkimQuestionPanel
                     question={currentQ}
                     activeIdx={activeIdx}
-                    totalCount={filteredQuestions.length}
+                    totalCount={totalDisplayCount}
                     record={skim.records[currentQ.id]}
                     stage={skim.currentStage}
                     hintBundle={skim.currentHintBundle}
@@ -2056,7 +2486,7 @@ export const DrillView: React.FC<DrillViewProps> = ({
                     </button>
                     <button
                       onClick={() => goToIndex(activeIdx + 1)}
-                      disabled={activeIdx >= filteredQuestions.length - 1}
+                      disabled={activeIdx >= totalDisplayCount - 1}
                       className="inline-flex items-center gap-1 rounded-xl border border-slate-200 px-3 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-40"
                     >
                       下一题 <ChevronRight className="h-4 w-4" />
@@ -2208,9 +2638,124 @@ export const DrillView: React.FC<DrillViewProps> = ({
                 </button>
               </div>
 
-              {/* Tab 1: 题目导航 (Normal 6-Color Answer Sheet OR Skim 6-State Progress Sheet) */}
+              {/* Tab 1: 题目导航 (Past-Paper Slot Sheet OR Normal 6-Color Answer Sheet OR Skim 6-State Progress Sheet) */}
               {rightTab === 'nav' &&
-                (isSkimMode ? (
+                (fixedPaperSession ? (
+                  <div className="p-4 space-y-3">
+                    <div className="flex items-center justify-between text-xs font-bold text-slate-700">
+                      <span>原卷题号卡 ({filteredPaperSlots.length} 题)</span>
+                      {filteredPaperSlots.length > 50 && (
+                        <div className="flex items-center gap-1 font-normal">
+                          <button
+                            onClick={() => setPaperNavPage((p) => Math.max(0, p - 1))}
+                            disabled={effectiveNavPage === 0}
+                            className="rounded border border-slate-200 px-1.5 py-0.5 text-[11px] disabled:opacity-40"
+                          >
+                            ‹
+                          </button>
+                          <span className="text-[11px] text-slate-500">
+                            {effectiveNavPage + 1}/{Math.ceil(filteredPaperSlots.length / 50)}
+                          </span>
+                          <button
+                            onClick={() =>
+                              setPaperNavPage((p) => Math.min(Math.ceil(filteredPaperSlots.length / 50) - 1, p + 1))
+                            }
+                            disabled={(effectiveNavPage + 1) * 50 >= filteredPaperSlots.length}
+                            className="rounded border border-slate-200 px-1.5 py-0.5 text-[11px] disabled:opacity-40"
+                          >
+                            ›
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10px] text-slate-500">
+                      <span className="inline-flex items-center gap-1">
+                        <span className="h-2.5 w-2.5 rounded-xs bg-emerald-500" /> {isSkimMode ? '已浏览/有思路' : '正确'}
+                      </span>
+                      <span className="inline-flex items-center gap-1">
+                        <span className="h-2.5 w-2.5 rounded-xs bg-rose-500" /> {isSkimMode ? '看过答案' : '错误'}
+                      </span>
+                      <span className="inline-flex items-center gap-1">
+                        <span className="h-2.5 w-2.5 rounded-xs border border-dashed border-amber-500 bg-amber-50" /> 缺题占位
+                      </span>
+                      <span className="inline-flex items-center gap-1">
+                        <span className="h-2.5 w-2.5 rounded-xs ring-2 ring-blue-600 bg-white" /> 当前
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-5 gap-2 max-h-[48vh] overflow-y-auto pr-0.5">
+                      {filteredPaperSlots.slice(effectiveNavPage * 50, effectiveNavPage * 50 + 50).map((slot, localIdx) => {
+                        const idx = effectiveNavPage * 50 + localIdx;
+                        const active = idx === activeIdx;
+                        if (slot.status === 'missing') {
+                          return (
+                            <button
+                              key={getSlotKey(slot)}
+                              data-testid={`drill-nav-slot-missing-${slot.rawNumber}`}
+                              data-status="原卷缺题占位"
+                              title={`原题号 ${slot.rawNumber} · 缺题占位`}
+                              onClick={() => goToIndex(idx)}
+                              className={`h-9 rounded-lg border border-dashed border-amber-400 bg-amber-50 text-[11px] font-bold text-amber-800 hover:bg-amber-100 transition ${
+                                active ? 'ring-2 ring-blue-600 ring-offset-1' : ''
+                              }`}
+                            >
+                              {slot.rawNumber}缺
+                            </button>
+                          );
+                        }
+                        const q = slot.question;
+                        let cls = 'bg-slate-100 text-slate-600 hover:bg-slate-200';
+                        let statusLabel = '未作答';
+                        if (isSkimMode) {
+                          const rec = skim.records[q.id];
+                          if (rec?.answerRevealed) {
+                            cls = 'bg-rose-500 text-white';
+                            statusLabel = '看过答案';
+                          } else if (rec && rec.maxHintLevel > 0) {
+                            cls = 'bg-amber-400 text-white';
+                            statusLabel = '看过提示';
+                          } else if (rec?.hasIdea || rec?.viewed) {
+                            cls = 'bg-emerald-500 text-white';
+                            statusLabel = '已浏览';
+                          }
+                        } else {
+                          const res = results[q.id];
+                          if (res) {
+                            if (res.gradingStatus === 'pending_grade') {
+                              cls = 'bg-orange-400 text-white';
+                              statusLabel = 'AI待批改';
+                            } else if (res.isCorrect) {
+                              cls = 'bg-emerald-500 text-white';
+                              statusLabel = '回答正确';
+                            } else {
+                              cls = 'bg-rose-500 text-white';
+                              statusLabel = '回答错误';
+                            }
+                          } else if (answers[q.id]?.trim() || photos[q.id]) {
+                            cls = 'bg-amber-200 text-amber-900 border border-amber-400';
+                            statusLabel = '已填写未提交';
+                          }
+                        }
+                        return (
+                          <button
+                            key={q.id}
+                            data-testid={`drill-nav-q-${idx + 1}`}
+                            data-raw-number={slot.rawNumber}
+                            data-status={statusLabel}
+                            title={`原题号 ${slot.rawNumber} · ${statusLabel}`}
+                            onClick={() => goToIndex(idx)}
+                            className={`h-9 rounded-lg text-xs font-bold transition ${cls} ${
+                              active ? 'ring-2 ring-blue-600 ring-offset-1' : ''
+                            }`}
+                          >
+                            {slot.rawNumber}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : isSkimMode ? (
                   <SkimNavigatorPanel
                     questions={filteredQuestions}
                     records={skim.records}
