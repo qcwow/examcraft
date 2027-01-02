@@ -157,6 +157,7 @@ export function resolveSessionUser(req: Request): ResolvedSession | null {
              s.reauthenticated_at, s.revoked_at,
              u.id, u.username, u.display_name, u.role, u.is_active,
              COALESCE(u.school, '') AS school, COALESCE(u.major, '') AS major,
+             u.avatar_url, u.avatar_updated_at, u.comment_muted_until,
              COALESCE(u.totp_enabled, 0) AS totp_enabled
       FROM user_sessions s
       JOIN users u ON s.user_id = u.id
@@ -180,6 +181,9 @@ export function resolveSessionUser(req: Request): ResolvedSession | null {
         is_active: number;
         school: string;
         major: string;
+        avatar_url: string | null;
+        avatar_updated_at: string | null;
+        comment_muted_until: string | null;
         totp_enabled: number;
       }
     | undefined;
@@ -279,6 +283,9 @@ export function resolveSessionUser(req: Request): ResolvedSession | null {
       role: row.role,
       school: row.school || '',
       major: row.major || '',
+      avatarUrl: row.avatar_url || null,
+      avatarUpdatedAt: row.avatar_updated_at || null,
+      commentMutedUntil: row.comment_muted_until || null,
       totpEnabled: Boolean(row.totp_enabled),
     },
   };

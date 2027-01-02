@@ -44,4 +44,9 @@ export const authApi = {
       ...(reauthPassword ? { reauthPassword } : {}),
       ...(reauthTotpCode ? { reauthTotpCode } : {}),
     }),
+  updateProfile: (payload: { displayName?: string; school?: string; major?: string }) =>
+    api.patch<{ ok: boolean; user: AuthUser }>('/api/auth/profile', payload),
+  uploadAvatar: (imageDataUrl: string) =>
+    api.post<{ ok: boolean; user: AuthUser }>('/api/auth/profile/avatar', { imageDataUrl }),
+  resetAvatar: () => api.delete<{ ok: boolean; user: AuthUser }>('/api/auth/profile/avatar'),
 };

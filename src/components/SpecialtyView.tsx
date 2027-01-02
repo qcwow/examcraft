@@ -13,10 +13,13 @@ import {
   GitBranch,
   FileText,
   ShieldAlert,
+  MessageCircle,
   MessageSquareText,
   Flag,
   X,
 } from 'lucide-react';
+import { createPortal } from 'react-dom';
+import { DiscussionPanel } from '../features/comments';
 import { api } from '../lib/api';
 import { drillApi } from '../features/drill/api';
 import {
@@ -85,6 +88,7 @@ export const SpecialtyView: React.FC<SpecialtyViewProps> = ({ userId = 'anon', c
   const [userImageData, setUserImageData] = useState('');
   const [subAnswers, setSubAnswers] = useState<Record<string, string>>({});
   const [feedbackOpen, setFeedbackOpen] = useState(false);
+  const [discussionOpen, setDiscussionOpen] = useState(false);
   const [feedbackReason, setFeedbackReason] = useState<QuestionFeedbackIssueType>('missing_image');
   const [feedbackDetail, setFeedbackDetail] = useState('');
   const [submittingFeedback, setSubmittingFeedback] = useState(false);
@@ -738,6 +742,15 @@ export const SpecialtyView: React.FC<SpecialtyViewProps> = ({ userId = 'anon', c
                               </button>
                               <button
                                 type="button"
+                                data-testid="specialty-discussion-btn"
+                                onClick={() => setDiscussionOpen(true)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-50 whitespace-nowrap shrink-0"
+                                title="查看和参与本题公开讨论"
+                              >
+                                <MessageCircle className="h-3.5 w-3.5 shrink-0" /> 讨论
+                              </button>
+                              <button
+                                type="button"
                                 data-testid="specialty-ask-teacher-btn"
                                 onClick={() =>
                                   openTeacher({
@@ -764,6 +777,43 @@ export const SpecialtyView: React.FC<SpecialtyViewProps> = ({ userId = 'anon', c
                               {feedbackToast}
                             </div>
                           )}
+
+                          {discussionOpen &&
+                            currentQ &&
+                            typeof document !== 'undefined' &&
+                            createPortal(
+                              <div
+                                className="fixed inset-0 z-[1300] flex justify-end bg-slate-950/40 backdrop-blur-[2px]"
+                                onClick={() => setDiscussionOpen(false)}
+                              >
+                                <div
+                                  className="flex h-full w-full max-w-md flex-col border-l border-slate-200 bg-white shadow-2xl"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <div className="flex items-center justify-between border-b border-slate-100 px-4 py-3">
+                                    <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
+                                      <MessageCircle className="h-4 w-4 text-indigo-600" /> 本题公开讨论
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() => setDiscussionOpen(false)}
+                                      className="rounded-lg p-1 text-slate-400 hover:bg-slate-100"
+                                    >
+                                      <X className="h-4 w-4" />
+                                    </button>
+                                  </div>
+                                  <div className="min-h-0 flex-1">
+                                    <DiscussionPanel
+                                      targetType="question"
+                                      targetId={currentQ.id}
+                                      userId={userId}
+                                      compact
+                                    />
+                                  </div>
+                                </div>
+                              </div>,
+                              document.body
+                            )}
 
                           <RichContent content={currentQ.stem} />
                           <StructuredTableRenderer

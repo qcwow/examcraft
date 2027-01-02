@@ -2724,6 +2724,148 @@ const MIGRATIONS: MigrationDef[] = [
       `);
     },
   },
+  {
+    version: '20270102_034_profiles_comments_and_notifications',
+    description:
+      'Add user avatar and comment mute fields plus public comments, comment_attachments, comment_likes, comment_reports, notifications, and discussion_subscriptions tables',
+    up: (db) => {
+      // 1. User profile avatar & comment moderation columns (stable users.id remains the sole identity key)
+      ensureColumn(db, 'users', 'avatar_url', 'TEXT DEFAULT NULL');
+      ensureColumn(db, 'users', 'avatar_updated_at', 'TEXT DEFAULT NULL');
+      ensureColumn(db, 'users', 'comment_muted_until', 'TEXT DEFAULT NULL');
+      ensureColumn(db, 'users', 'comment_mute_reason', "TEXT NOT NULL DEFAULT ''");
+
+      // 2. Public comments (question & shared paper discussions, 2-level thread metadata)
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS comments (
+          id TEXT PRIMARY KEY,
+          target_type TEXT NOT NULL CHECK(target_type IN ('question', 'paper')),
+          target_id TEXT NOT NULL,
+          course_id TEXT DEFAULT NULL,
+          author_user_id TEXT NOT NULL,
+          root_comment_id TEXT DEFAULT NULL,
+          parent_comment_id TEXT DEFAULT NULL,
+          reply_to_user_id TEXT DEFAULT NULL,
+          content TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'deleted', 'hidden')),
+          like_count INTEGER NOT NULL DEFAULT 0,
+          reply_count INTEGER NOT NULL DEFAULT 0,
+          is_pinned INTEGER NOT NULL DEFAULT 0,
+          idempotency_key TEXT DEFAULT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          deleted_at TEXT DEFAULT NULL,
+          FOREIGN KEY (author_user_id) REFERENCES users(id) ON DELETE CASCADE,
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE SET NULL
+        );
+
+        -- Disk-backed comment images (NEVER store large base64 blobs inside comments rows!)
+        CREATE TABLE IF NOT EXISTS comment_attachments (
+          id TEXT PRIMARY KEY,
+          comment_id TEXT DEFAULT NULL,
+          uploader_user_id TEXT NOT NULL,
+          target_type TEXT NOT NULL CHECK(target_type IN ('question', 'paper')),
+          target_id TEXT NOT NULL,
+          file_path TEXT NOT NULL,
+          thumb_path TEXT NOT NULL,
+          mime_type TEXT NOT NULL,
+          width INTEGER DEFAULT NULL,
+          height INTEGER DEFAULT NULL,
+          size_bytes INTEGER NOT NULL DEFAULT 0,
+          status TEXT NOT NULL DEFAULT 'temp' CHECK(status IN ('temp', 'attached', 'deleted')),
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (comment_id) REFERENCES comments(id) ON DELETE CASCADE,
+          FOREIGN KEY (uploader_user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+
+        -- Strict 1-like-per-user-per-comment uniqueness
+        CREATE TABLE IF NOT EXISTS comment_likes (
+          comment_id TEXT NOT NULL,
+          user_id TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          PRIMARY KEY (comment_id, user_id),
+          FOREIGN KEY (comment_id) REFERENCES comments(id) ON DELETE CASCADE,
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+
+        -- User reports & admin moderation queue
+        CREATE TABLE IF NOT EXISTS comment_reports (
+          id TEXT PRIMARY KEY,
+          comment_id TEXT NOT NULL,
+          reporter_user_id TEXT NOT NULL,
+          reason TEXT NOT NULL CHECK(reason IN ('spam', 'harassment', 'irrelevant', 'inappropriate_image', 'privacy_leak', 'other')),
+          detail TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'resolved_hidden', 'resolved_dismissed')),
+          handled_by_user_id TEXT DEFAULT NULL,
+          handle_note TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL,
+          handled_at TEXT DEFAULT NULL,
+          FOREIGN KEY (comment_id) REFERENCES comments(id) ON DELETE CASCADE,
+          FOREIGN KEY (reporter_user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+
+        -- Persistent per-user interaction notifications
+        CREATE TABLE IF NOT EXISTS notifications (
+          id TEXT PRIMARY KEY,
+          recipient_user_id TEXT NOT NULL,
+          actor_user_id TEXT DEFAULT NULL,
+          notification_type TEXT NOT NULL CHECK(notification_type IN ('comment_reply', 'reply_to_reply', 'comment_like', 'reply_like', 'report_handled', 'followed_new_comment')),
+          target_type TEXT NOT NULL CHECK(target_type IN ('question', 'paper')),
+          target_id TEXT NOT NULL,
+          course_id TEXT DEFAULT NULL,
+          comment_id TEXT DEFAULT NULL,
+          related_comment_id TEXT DEFAULT NULL,
+          snippet TEXT NOT NULL DEFAULT '',
+          dedupe_key TEXT DEFAULT NULL,
+          read_at TEXT DEFAULT NULL,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (recipient_user_id) REFERENCES users(id) ON DELETE CASCADE,
+          FOREIGN KEY (actor_user_id) REFERENCES users(id) ON DELETE SET NULL
+        );
+
+        -- Optional discussion subscriptions (follow question/paper threads)
+        CREATE TABLE IF NOT EXISTS discussion_subscriptions (
+          user_id TEXT NOT NULL,
+          target_type TEXT NOT NULL CHECK(target_type IN ('question', 'paper')),
+          target_id TEXT NOT NULL,
+          course_id TEXT DEFAULT NULL,
+          created_at TEXT NOT NULL,
+          PRIMARY KEY (user_id, target_type, target_id),
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_comments_target_time
+          ON comments(target_type, target_id, root_comment_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_comments_root_time
+          ON comments(root_comment_id, created_at ASC);
+        CREATE INDEX IF NOT EXISTS idx_comments_author_time
+          ON comments(author_user_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_comments_course_time
+          ON comments(course_id, created_at DESC);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_comments_author_idem
+          ON comments(author_user_id, idempotency_key)
+          WHERE idempotency_key IS NOT NULL;
+
+        CREATE INDEX IF NOT EXISTS idx_comment_attachments_comment
+          ON comment_attachments(comment_id, status);
+        CREATE INDEX IF NOT EXISTS idx_comment_attachments_temp_cleanup
+          ON comment_attachments(status, created_at);
+
+        CREATE INDEX IF NOT EXISTS idx_comment_reports_status_time
+          ON comment_reports(status, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_comment_reports_comment
+          ON comment_reports(comment_id);
+
+        CREATE INDEX IF NOT EXISTS idx_notifications_recipient_unread
+          ON notifications(recipient_user_id, read_at, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_notifications_dedupe
+          ON notifications(recipient_user_id, dedupe_key);
+
+        CREATE INDEX IF NOT EXISTS idx_discussion_subs_target
+          ON discussion_subscriptions(target_type, target_id);
+      `);
+    },
+  },
 ];
 
 export function runMigrations(db: DatabaseSync, dbPath: string, options?: { skipBackup?: boolean }): MigrationResult {

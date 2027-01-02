@@ -21,6 +21,7 @@ import {
 import { adminApi } from '../api';
 import { RichContent } from '../../../components/RichContent';
 import type { QuestionFeedbackItem } from '../../../shared/types';
+import { AdminCommentModerationPanel, commentsApi } from '../../comments';
 
 const REASON_LABELS: Record<string, string> = {
   wrong_answer: '标准答案有误',
@@ -47,10 +48,11 @@ export const AdminHubView: React.FC<AdminHubViewProps> = ({
   onOpenAiUsage,
   onRefreshShelf,
 }) => {
-  const [tab, setTab] = useState<'courses' | 'publish_queue' | 'question_queue' | 'feedback_queue' | 'accounts'>('courses');
+  const [tab, setTab] = useState<'courses' | 'publish_queue' | 'question_queue' | 'feedback_queue' | 'comments_mod' | 'accounts'>('courses');
   const [data, setData] = useState<AdminOverviewData | null>(null);
   const [feedbacks, setFeedbacks] = useState<QuestionFeedbackItem[]>([]);
   const [openFeedbackCount, setOpenFeedbackCount] = useState(0);
+  const [openCommentReportCount, setOpenCommentReportCount] = useState(0);
   const [correctionDrafts, setCorrectionDrafts] = useState<Record<string, { answer: string; explanation: string; note: string }>>({});
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -66,13 +68,15 @@ export const AdminHubView: React.FC<AdminHubViewProps> = ({
   const load = async () => {
     setLoading(true);
     try {
-      const [res, fbList] = await Promise.all([
+      const [res, fbList, reportRes] = await Promise.all([
         adminApi.getCoursesOverview(),
         adminApi.listQuestionFeedbacks({ status: 'open' }).catch(() => [] as QuestionFeedbackItem[]),
+        commentsApi.adminListReports('open').catch(() => ({ items: [] })),
       ]);
       setData(res);
       setFeedbacks(fbList);
       setOpenFeedbackCount(fbList.length);
+      setOpenCommentReportCount(reportRes.items.length);
     } catch (err) {
       setBanner({ type: 'err', text: (err as Error).message });
     } finally {
@@ -247,6 +251,7 @@ export const AdminHubView: React.FC<AdminHubViewProps> = ({
           { id: 'publish_queue' as const, label: '课程发布审核', count: data?.pendingPublishCourses.length ?? 0 },
           { id: 'question_queue' as const, label: '共享题目审核', count: data?.pendingShareQuestions.length ?? 0 },
           { id: 'feedback_queue' as const, label: '题目报错纠错', count: openFeedbackCount },
+          { id: 'comments_mod' as const, label: '评论审核管理', count: openCommentReportCount },
           { id: 'accounts' as const, label: '各账号 AI 消耗', count: data?.userAiSummary.length ?? 0 },
         ].map((t) => (
           <button
@@ -273,6 +278,8 @@ export const AdminHubView: React.FC<AdminHubViewProps> = ({
         </div>
       ) : (
         <>
+          {tab === 'comments_mod' && <AdminCommentModerationPanel />}
+
           {tab === 'courses' && (
             <div className="space-y-4">
               {/* Schools & Categories summary */}

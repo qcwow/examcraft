@@ -26,6 +26,7 @@ import {
   Pin,
   Plus,
   Send,
+  Share2,
   Trash2,
   X,
 } from 'lucide-react';
@@ -45,7 +46,8 @@ import { usePersonalNoteEditor } from '../../notes/hooks/usePersonalNoteEditor';
 import { ScratchpadTransferModal } from '../../notes/components/ScratchpadTransferModal';
 import { handwritingApi } from '../api';
 import { countNonBlankPages, isPageNonBlank } from '../engine/geometry';
-import { exportAnswerDocToHdImages } from '../engine/canvasRenderer';
+import { exportAnswerDocToHdImages, renderPageToContext } from '../engine/canvasRenderer';
+import { ShareHandwritingToCommentModal } from '../../comments';
 import {
   computeArcToolbarLayout,
   hitTestArcItems,
@@ -103,6 +105,7 @@ export interface HandwritingWorkbenchModalProps {
     meta: { pageCount: number; hasScratchpadOnlyWarning: boolean; targetExamItemId?: string | null; targetQuestionId?: string }
   ) => void;
   onSubmitDirectly?: (images: string[]) => Promise<void> | void;
+  onCommentShared?: () => void;
   onClose: () => void;
 }
 
@@ -128,6 +131,7 @@ export const HandwritingWorkbenchModal: React.FC<HandwritingWorkbenchModalProps>
   onNextQuestion,
   onApplyFormalImages,
   onSubmitDirectly,
+  onCommentShared,
   onClose,
 }) => {
   const isFormalExam = studyContext?.studyMode === 'formal_exam';
@@ -147,6 +151,10 @@ export const HandwritingWorkbenchModal: React.FC<HandwritingWorkbenchModalProps>
       texts: HandwritingTextElement[];
     } | null;
   }>({ open: false, mode: 'current_page', selection: null });
+  const [shareCommentModal, setShareCommentModal] = useState<{
+    open: boolean;
+    imageDataUrl: string | null;
+  }>({ open: false, imageDataUrl: null });
   const [tool, setTool] = useState<HandwritingTool>(() => loadHandwritingPrefs(userId).lastBrushTool || 'pen');
   const [prevNonCurrentTool, setPrevNonCurrentTool] = useState<HandwritingTool>('eraser_stroke');
   const [shapeKind, setShapeKind] = useState<HandwritingShapeKind>('arrow');
@@ -1495,6 +1503,35 @@ export const HandwritingWorkbenchModal: React.FC<HandwritingWorkbenchModalProps>
                   <NotebookPen className="h-3.5 w-3.5 text-[#5546F5] dark:text-indigo-400" /> 保存到笔记
                 </button>
               )}
+              {!isFormalExam && (
+                <button
+                  type="button"
+                  data-testid="hw-share-to-comment-btn"
+                  title="导出当前手写页并公开分享到本题评论区"
+                  onClick={() => {
+                    canvasStageRef.current?.commitInProgressStroke();
+                    if (!isPageNonBlank(effectiveActivePage)) {
+                      setToast('当前页面为空白，先写点内容再分享吧');
+                      return;
+                    }
+                    const exportW = 1200;
+                    const exportH = Math.round(exportW * 1.35);
+                    const offscreen = document.createElement('canvas');
+                    offscreen.width = exportW;
+                    offscreen.height = exportH;
+                    const ctx = offscreen.getContext('2d');
+                    if (!ctx) return;
+                    renderPageToContext(ctx, effectiveActivePage, exportW, exportH, {
+                      darkPaper: false,
+                      exportMode: true,
+                    });
+                    setShareCommentModal({ open: true, imageDataUrl: offscreen.toDataURL('image/png') });
+                  }}
+                  className="inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[11px] font-semibold text-[#64748B] hover:bg-[#F3F4F6] hover:text-[#1F2937] dark:text-slate-300 dark:hover:bg-slate-800 whitespace-nowrap transition"
+                >
+                  <Share2 className="h-3.5 w-3.5 text-indigo-500" /> 分享评论
+                </button>
+              )}
             </div>
 
             <div data-testid="hw-page-pager" className="flex items-center gap-1">
@@ -1716,6 +1753,20 @@ export const HandwritingWorkbenchModal: React.FC<HandwritingWorkbenchModalProps>
             setToast(`已保存到「${savedNote.title.slice(0, 14)}」(+${added || 1}页)`);
           }}
           onClose={() => setTransferModal((prev) => ({ ...prev, open: false, selection: null }))}
+        />
+      )}
+
+      {/* Explicit Confirmation Modal: Share Exported Handwriting PNG to Public Question Comments (Disabled in Formal Exams) */}
+      {!isFormalExam && (
+        <ShareHandwritingToCommentModal
+          open={shareCommentModal.open}
+          questionId={question.id}
+          imageDataUrl={shareCommentModal.imageDataUrl}
+          onClose={() => setShareCommentModal({ open: false, imageDataUrl: null })}
+          onShared={() => {
+            setToast('手写推导图已发布到本题评论区');
+            onCommentShared?.();
+          }}
         />
       )}
 

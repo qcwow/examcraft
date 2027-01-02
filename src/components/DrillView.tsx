@@ -9,6 +9,7 @@ import {
   RefreshCw,
   Trash2,
   Eye,
+  MessageCircle,
   MessageSquareText,
   ChevronDown,
   ChevronUp,
@@ -114,6 +115,7 @@ const LazyDrillNoteStudioModal = lazy(() =>
   }))
 );
 import { QuestionNotePanel } from '../features/notes';
+import { commentsApi, DiscussionPanel } from '../features/comments';
 import { MaterialAnalysisInput, parseMaterialAnswers } from './MaterialAnalysisSection';
 import {
   hasMeaningfulBookmarkNote,
@@ -130,7 +132,8 @@ interface DrillViewProps {
   initialChapterId?: string | null;
   initialKpId?: string | null;
   initialQuestionId?: string | null;
-  initialRightTab?: 'nav' | 'notes' | null;
+  initialRightTab?: 'nav' | 'notes' | 'comments' | null;
+  initialFocusCommentId?: string | null;
   fixedPaperSession?: FixedPaperDrillSession | null;
   onExitFixedPaper?: (destination?: 'past_papers' | 'normal_drill') => void;
   hasExternalTiku?: boolean;
@@ -180,6 +183,7 @@ export const DrillView: React.FC<DrillViewProps> = ({
   initialKpId,
   initialQuestionId,
   initialRightTab,
+  initialFocusCommentId,
   fixedPaperSession,
   onExitFixedPaper,
   hasExternalTiku,
@@ -250,7 +254,9 @@ export const DrillView: React.FC<DrillViewProps> = ({
     if (saved !== null) return saved === '1';
     return layout.isDesktop;
   });
-  const [rightTab, setRightTab] = useState<'nav' | 'notes'>('nav');
+  const [rightTab, setRightTab] = useState<'nav' | 'notes' | 'comments'>('nav');
+  const [commentCounts, setCommentCounts] = useState<Record<string, number>>({});
+  const [commentRefreshTick, setCommentRefreshTick] = useState(0);
   const [rightPanelWidth, setRightPanelWidth] = useState<number>(() => {
     const saved = Number(localStorage.getItem('ec_drill_right_w') || 312);
     return Number.isFinite(saved) ? Math.max(280, Math.min(380, saved)) : 312;
@@ -429,7 +435,7 @@ export const DrillView: React.FC<DrillViewProps> = ({
     };
   }, []);
 
-  const openRightTab = (tab: 'nav' | 'notes') => {
+  const openRightTab = (tab: 'nav' | 'notes' | 'comments') => {
     setRightPanelOpen(true);
     setRightTab(tab);
   };
@@ -439,6 +445,23 @@ export const DrillView: React.FC<DrillViewProps> = ({
     drillApi.listChapters(course.id).then(setChapters).catch(() => {});
     void loadCourseBookmarks(userId, course.id, 'question', true);
   }, [userId, course.id]);
+
+  // Lightweight batch comment count lookup for current question window (avoids N+1 requests)
+  useEffect(() => {
+    if (questions.length === 0) return;
+    const ids = questions.slice(0, 120).map((q) => q.id);
+    if (ids.length === 0) return;
+    let cancelled = false;
+    commentsApi
+      .getCounts({ targetType: 'question', targetIds: ids })
+      .then((res) => {
+        if (!cancelled) setCommentCounts((prev) => ({ ...prev, ...res.counts }));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [questions]);
 
   // Honor deep-link navigation to a specific question & notes tab (e.g. from Global AI "查看笔记" or "我的笔记")
   useEffect(() => {
@@ -3102,13 +3125,14 @@ export const DrillView: React.FC<DrillViewProps> = ({
                   </div>
                 )}
 
-                {/* 2-Tab Header: 答题卡 | 笔记 + Pin & Close */}
-                <div className="flex items-center justify-between border-b border-slate-100 bg-slate-50/80 px-2.5 py-2 gap-1 shrink-0">
-                  <div className="flex items-center gap-1 flex-1 min-w-0">
+                {/* 3-Tab Header: 答题卡 | 笔记 | 评论 + Pin & Close */}
+                <div className="flex items-center justify-between border-b border-slate-100 bg-slate-50/80 px-2 py-2 gap-1 shrink-0">
+                  <div className="flex items-center gap-0.5 flex-1 min-w-0">
                     <button
                       type="button"
+                      data-testid="drill-right-tab-nav"
                       onClick={() => setRightTab('nav')}
-                      className={`flex-1 inline-flex items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-xs font-bold transition whitespace-nowrap ${
+                      className={`flex-1 inline-flex items-center justify-center gap-1 rounded-lg px-1.5 py-1.5 text-xs font-bold transition whitespace-nowrap ${
                         rightTab === 'nav' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500 hover:text-slate-800'
                       }`}
                     >
@@ -3118,7 +3142,7 @@ export const DrillView: React.FC<DrillViewProps> = ({
                       type="button"
                       data-testid="drill-right-tab-notes"
                       onClick={() => setRightTab('notes')}
-                      className={`flex-1 inline-flex items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-xs font-bold transition whitespace-nowrap ${
+                      className={`flex-1 inline-flex items-center justify-center gap-1 rounded-lg px-1.5 py-1.5 text-xs font-bold transition whitespace-nowrap ${
                         rightTab === 'notes' ? 'bg-white text-indigo-700 shadow-xs' : 'text-slate-500 hover:text-slate-800'
                       }`}
                     >
@@ -3128,6 +3152,24 @@ export const DrillView: React.FC<DrillViewProps> = ({
                           data-testid="drill-right-tab-note-dot"
                           className="h-1.5 w-1.5 rounded-full bg-indigo-500 shrink-0"
                         />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="drill-right-tab-comments"
+                      onClick={() => setRightTab('comments')}
+                      className={`flex-1 inline-flex items-center justify-center gap-1 rounded-lg px-1.5 py-1.5 text-xs font-bold transition whitespace-nowrap ${
+                        rightTab === 'comments' ? 'bg-white text-indigo-700 shadow-xs' : 'text-slate-500 hover:text-slate-800'
+                      }`}
+                    >
+                      <MessageCircle className="h-3.5 w-3.5 shrink-0" /> 评论
+                      {currentQ && (commentCounts[currentQ.id] || 0) > 0 && (
+                        <span
+                          data-testid="drill-right-tab-comment-count"
+                          className="rounded-full bg-indigo-100 px-1.5 py-0.2 text-[10px] font-bold text-indigo-700 tabular-nums"
+                        >
+                          {commentCounts[currentQ.id]}
+                        </span>
                       )}
                     </button>
                   </div>
@@ -3157,7 +3199,13 @@ export const DrillView: React.FC<DrillViewProps> = ({
                   </button>
                 </div>
 
-                <div className={`flex-1 overflow-y-auto ${!isRightOverlayDrawer ? 'pb-16' : 'pb-6'}`}>
+                <div
+                  className={
+                    rightTab === 'comments'
+                      ? 'min-h-0 flex-1 flex flex-col overflow-hidden'
+                      : `flex-1 overflow-y-auto ${!isRightOverlayDrawer ? 'pb-16' : 'pb-6'}`
+                  }
+                >
 
               {/* Tab 1: 题目导航 (Past-Paper Slot Sheet OR Normal 6-Color Answer Sheet OR Skim 6-State Progress Sheet) */}
               {rightTab === 'nav' &&
@@ -3451,6 +3499,23 @@ export const DrillView: React.FC<DrillViewProps> = ({
                       appendBlankPage: Boolean(opts.appendBlankPage),
                     });
                   }}
+                />
+              )}
+
+              {/* Tab 3: Shared Public Question Discussion (LeetCode + Douyin compact panel) */}
+              {rightTab === 'comments' && currentQ && (
+                <DiscussionPanel
+                  key={`drill-comments-${currentQ.id}`}
+                  targetType="question"
+                  targetId={currentQ.id}
+                  userId={userId}
+                  compact
+                  focusCommentId={initialFocusCommentId}
+                  refreshTick={commentRefreshTick}
+                  extraBottomClearance={!isRightOverlayDrawer}
+                  onCountChange={(count) =>
+                    setCommentCounts((prev) => (prev[currentQ.id] === count ? prev : { ...prev, [currentQ.id]: count }))
+                  }
                 />
               )}
                 </div>
@@ -3855,6 +3920,7 @@ export const DrillView: React.FC<DrillViewProps> = ({
                   imageDataOverride: encoded,
                 });
               }}
+              onCommentShared={() => setCommentRefreshTick((t) => t + 1)}
               onClose={() => setDrillWorkbench((prev) => ({ ...prev, open: false, annotateMedia: null }))}
             />
           </Suspense>

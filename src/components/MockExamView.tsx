@@ -16,6 +16,7 @@ import {
   Play,
   Save,
   Eye,
+  MessageCircle,
   MessageSquareText,
   AlertTriangle,
   Share2,
@@ -90,6 +91,7 @@ import {
   useRegisterAiPageContext,
   useRegisterQuestionContextResolver,
 } from '../features/ai-agent';
+import { commentsApi, DiscussionPanel } from '../features/comments';
 
 interface MockExamViewProps {
   course: Course;
@@ -98,6 +100,7 @@ interface MockExamViewProps {
   initialExamId?: string | null;
   initialSubTab?: 'past_papers' | 'smart_generate' | 'history' | null;
   initialOpenViewerTemplateId?: string | null;
+  initialFocusCommentId?: string | null;
   hasExternalTiku?: boolean;
   onRefreshCourse: () => void;
   onGoMaterials: () => void;
@@ -113,6 +116,7 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
   initialExamId,
   initialSubTab,
   initialOpenViewerTemplateId,
+  initialFocusCommentId,
   hasExternalTiku,
   onRefreshCourse,
   onGoMaterials,
@@ -176,6 +180,10 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
   } | null>(null);
   const [focusedExamItemIdx, setFocusedExamItemIdx] = useState<number | null>(null);
   const [examSheetDrawerOpen, setExamSheetDrawerOpen] = useState(false);
+  const [paperDiscussionOpen, setPaperDiscussionOpen] = useState(false);
+  const [examPaperCommentCount, setExamPaperCommentCount] = useState(0);
+  const [examQuestionCommentCounts, setExamQuestionCommentCounts] = useState<Record<string, number>>({});
+  const [openQuestionComments, setOpenQuestionComments] = useState<Record<string, boolean>>({});
   const [retryingSummary, setRetryingSummary] = useState(false);
   const [explainingItems, setExplainingItems] = useState<Record<string, boolean>>({});
   const [onDemandExplanations, setOnDemandExplanations] = useState<Record<string, string>>({});
@@ -195,6 +203,36 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
     setOverlayDrawerActive('mock_sheet_drawer', examSheetDrawerOpen);
     return () => setOverlayDrawerActive('mock_sheet_drawer', false);
   }, [examSheetDrawerOpen]);
+
+  // Post-submit ONLY: fetch shared question & paper comment counts (strictly skipped while exam is in_progress!)
+  useEffect(() => {
+    if (!activeExam || activeExam.status === 'in_progress') {
+      setPaperDiscussionOpen(false);
+      setOpenQuestionComments({});
+      setExamPaperCommentCount(0);
+      setExamQuestionCommentCounts({});
+      return;
+    }
+    if (initialFocusCommentId) {
+      setPaperDiscussionOpen(true);
+    }
+    let cancelled = false;
+    const qIds = activeExam.items.map((it) => it.questionId);
+    Promise.all([
+      commentsApi.getCounts({ targetType: 'paper', examId: activeExam.id }),
+      qIds.length > 0 ? commentsApi.getCounts({ targetType: 'question', targetIds: qIds }) : Promise.resolve({ counts: {} }),
+    ])
+      .then(([paperRes, qRes]) => {
+        if (cancelled) return;
+        const paperVal = Object.values(paperRes.counts)[0] || 0;
+        setExamPaperCommentCount(paperVal);
+        setExamQuestionCommentCounts(qRes.counts);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeExam?.id, activeExam?.status, initialFocusCommentId]);
 
   // Race-safe auto-save coordinator & latest snapshot refs
   const coordinatorRef = useRef<ExamAutoSaveCoordinator | null>(null);
@@ -1160,6 +1198,24 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
                 </span>
                 <button
                   type="button"
+                  data-testid="mock-paper-discussion-btn"
+                  onClick={() => setPaperDiscussionOpen((v) => !v)}
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition ${
+                    paperDiscussionOpen
+                      ? 'border-indigo-500 bg-indigo-600 text-white'
+                      : 'border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100'
+                  }`}
+                >
+                  <MessageCircle className="h-3.5 w-3.5" />
+                  全卷讨论
+                  {examPaperCommentCount > 0 && (
+                    <span className="rounded-full bg-white/25 px-1.5 text-[10px] font-bold tabular-nums">
+                      {examPaperCommentCount}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
                   onClick={() => void openExam(activeExam.id)}
                   className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
                 >
@@ -1223,6 +1279,24 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
               <>
                 <button
                   type="button"
+                  data-testid="mock-paper-discussion-btn"
+                  onClick={() => setPaperDiscussionOpen((v) => !v)}
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition ${
+                    paperDiscussionOpen
+                      ? 'border-indigo-500 bg-indigo-600 text-white'
+                      : 'border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100'
+                  }`}
+                >
+                  <MessageCircle className="h-3.5 w-3.5" />
+                  全卷讨论
+                  {examPaperCommentCount > 0 && (
+                    <span className="rounded-full bg-white/25 px-1.5 text-[10px] font-bold tabular-nums">
+                      {examPaperCommentCount}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
                   onClick={() => void handlePublishTemplate(activeExam.id, activeExam.title)}
                   disabled={publishingExamId === activeExam.id}
                   data-testid="publish-active-exam-template-btn"
@@ -1269,6 +1343,42 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
 
         {error && (
           <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700">{error}</div>
+        )}
+
+        {/* Shared Paper-Level Discussion (Strictly unlocked ONLY after submit!) */}
+        {isReadOnly && paperDiscussionOpen && (
+          <div
+            data-testid="mock-paper-discussion-panel"
+            className="no-print overflow-hidden rounded-2xl border border-indigo-200/80 bg-white shadow-sm"
+          >
+            <div className="flex items-center justify-between border-b border-indigo-100 bg-indigo-50/70 px-4 py-2.5">
+              <div className="flex items-center gap-2 text-xs font-bold text-indigo-900">
+                <MessageCircle className="h-4 w-4 text-indigo-600" />
+                <span>全卷讨论 · 《{activeExam.title}》</span>
+                <span className="rounded-full bg-white px-2 py-0.5 text-[10px] font-semibold text-indigo-600">
+                  同套试卷用户共享
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPaperDiscussionOpen(false)}
+                className="rounded-lg p-1 text-indigo-500 hover:bg-indigo-100"
+                title="收起全卷讨论"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="h-[380px]">
+              <DiscussionPanel
+                key={`paper-discussion-${activeExam.id}`}
+                targetType="paper"
+                examId={activeExam.id}
+                userId={userId}
+                focusCommentId={initialFocusCommentId}
+                onCountChange={setExamPaperCommentCount}
+              />
+            </div>
+          </div>
         )}
 
         {activeExam?.isPartialPaper && (
@@ -1805,6 +1915,49 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
                       onBusy={setProcessingPhoto}
                       onChange={data => updatePhoto(item.id, data)} />
                   )}
+                  {/* Post-Submit Question Comment Unlock (while AI grading is still running) */}
+                  {isSubmitted && (
+                    <div className="no-print space-y-2 border-t border-slate-100 pt-2">
+                      <button
+                        type="button"
+                        data-testid={`mock-question-comment-btn-${item.questionId}`}
+                        onClick={() =>
+                          setOpenQuestionComments((prev) => ({ ...prev, [item.questionId]: !prev[item.questionId] }))
+                        }
+                        className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition ${
+                          openQuestionComments[item.questionId]
+                            ? 'border-indigo-500 bg-indigo-600 text-white'
+                            : 'border-slate-200 bg-white text-slate-700 hover:border-indigo-300 hover:text-indigo-700'
+                        }`}
+                      >
+                        <MessageCircle className="h-3.5 w-3.5" />
+                        本题评论
+                        {(examQuestionCommentCounts[item.questionId] || 0) > 0 && (
+                          <span className="rounded-full bg-indigo-100 px-1.5 text-[10px] font-bold text-indigo-700 tabular-nums">
+                            {examQuestionCommentCounts[item.questionId]}
+                          </span>
+                        )}
+                      </button>
+                      {openQuestionComments[item.questionId] && (
+                        <div className="h-[340px] overflow-hidden rounded-xl border border-slate-200 bg-white">
+                          <DiscussionPanel
+                            key={`mock-q-sub-${item.questionId}`}
+                            targetType="question"
+                            targetId={item.questionId}
+                            userId={userId}
+                            compact
+                            title={`第 ${item.rawNumber || idx + 1} 题公共评论`}
+                            onCountChange={(cnt) =>
+                              setExamQuestionCommentCounts((prev) =>
+                                prev[item.questionId] === cnt ? prev : { ...prev, [item.questionId]: cnt }
+                              )
+                            }
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   {/* Graded Feedback & Standard Answer */}
                   {isGraded && (
                     <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-4 space-y-3 text-sm">
@@ -1969,7 +2122,33 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
                             }}
                           />
                         </div>
-                        <div className="flex items-center gap-2 shrink-0">
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            data-testid={`mock-question-comment-btn-${item.questionId}`}
+                            onClick={() =>
+                              setOpenQuestionComments((prev) => ({ ...prev, [item.questionId]: !prev[item.questionId] }))
+                            }
+                            className={`no-print inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-bold whitespace-nowrap shrink-0 transition ${
+                              openQuestionComments[item.questionId]
+                                ? 'border-indigo-500 bg-indigo-600 text-white'
+                                : 'border-indigo-200 bg-white text-indigo-700 hover:bg-indigo-50'
+                            }`}
+                          >
+                            <MessageCircle className="h-3.5 w-3.5 shrink-0" />
+                            本题评论
+                            {(examQuestionCommentCounts[item.questionId] || 0) > 0 && (
+                              <span
+                                className={`rounded-full px-1.5 text-[10px] font-bold tabular-nums ${
+                                  openQuestionComments[item.questionId]
+                                    ? 'bg-white/25 text-white'
+                                    : 'bg-indigo-100 text-indigo-700'
+                                }`}
+                              >
+                                {examQuestionCommentCounts[item.questionId]}
+                              </span>
+                            )}
+                          </button>
                           <button
                             type="button"
                             data-testid="mock-grade-appeal-btn"
@@ -2006,6 +2185,27 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
                           </button>
                         </div>
                       </div>
+
+                      {openQuestionComments[item.questionId] && (
+                        <div
+                          data-testid={`mock-question-comment-panel-${item.questionId}`}
+                          className="no-print mt-2 h-[360px] overflow-hidden rounded-xl border border-indigo-200/70 bg-white"
+                        >
+                          <DiscussionPanel
+                            key={`mock-q-graded-${item.questionId}`}
+                            targetType="question"
+                            targetId={item.questionId}
+                            userId={userId}
+                            compact
+                            title={`第 ${item.rawNumber || idx + 1} 题公共评论（与专项刷题互通）`}
+                            onCountChange={(cnt) =>
+                              setExamQuestionCommentCounts((prev) =>
+                                prev[item.questionId] === cnt ? prev : { ...prev, [item.questionId]: cnt }
+                              )
+                            }
+                          />
+                        </div>
+                      )}
                     </div>
                   )}
                   </div>

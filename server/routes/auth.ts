@@ -1,7 +1,12 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { Request, Response } from 'express';
 import { Router } from 'express';
-import { db, uid, nowIso, withDbRetry } from '../db.ts';
+import multer from 'multer';
+import { db, MEDIA_DIR, uid, nowIso, withDbRetry } from '../db.ts';
+import { COMMENT_LIMITS } from '../../shared/contracts/index.ts';
+import { decodeImageDataUrl, validateAndSanitizeImageBuffer } from '../services/imageSanitizer.ts';
 import { hashPassword, verifyPassword } from '../services/password.ts';
 import {
   extractSessionToken as extractToken,
@@ -43,6 +48,47 @@ import {
 export { resolveSessionUser, getReqUserId, authMiddleware, requireAdmin, type AuthUser };
 
 const router = Router();
+
+const AVATARS_DIR = path.join(MEDIA_DIR, 'avatars');
+fs.mkdirSync(AVATARS_DIR, { recursive: true });
+
+const avatarUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: COMMENT_LIMITS.maxAvatarBytes },
+});
+
+const RESERVED_ADMIN_NICKNAME_RE =
+  /^(超级管理员|系统管理员|官方管理员|管理员|系统官方|官方客服|admin|administrator|superadmin|system|root|official)$/i;
+
+function validateNickname(raw: string, role: 'admin' | 'student'): string {
+  const cleaned = String(raw || '').trim();
+  if (!cleaned) {
+    throw new Error('昵称不能为空');
+  }
+  if (/[\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e]/.test(cleaned)) {
+    throw new Error('昵称包含非法控制字符');
+  }
+  const len = Array.from(cleaned).length;
+  if (len < 2 || len > 24) {
+    throw new Error('昵称长度需在 2 至 24 个字符之间');
+  }
+  if (role !== 'admin' && (RESERVED_ADMIN_NICKNAME_RE.test(cleaned) || /官方管理员|超级管理员|系统管理员/.test(cleaned))) {
+    throw new Error('普通用户昵称不可使用官方管理员标识');
+  }
+  return cleaned;
+}
+
+function removeAvatarFileSafe(avatarUrl: string | null | undefined): void {
+  if (!avatarUrl || !avatarUrl.startsWith('/api/auth/avatars/')) return;
+  const fileName = path.basename(avatarUrl.split('?')[0]);
+  if (!/^[a-zA-Z0-9_-]+\.(jpg|png|webp)$/.test(fileName)) return;
+  const fullPath = path.join(AVATARS_DIR, fileName);
+  try {
+    if (fs.existsSync(fullPath)) fs.unlinkSync(fullPath);
+  } catch {
+    // non-fatal cleanup
+  }
+}
 
 // Temporary in-memory pending TOTP setup secrets (userId -> { secret, expiresAt })
 const pendingTotpSetups = new Map<string, { secret: string; expiresAt: number }>();
@@ -149,6 +195,7 @@ router.post('/login', (req, res) => {
     .prepare(`
       SELECT id, username, display_name, password_hash, role, is_active,
              COALESCE(school, '') AS school, COALESCE(major, '') AS major,
+             avatar_url, avatar_updated_at, comment_muted_until,
              COALESCE(totp_enabled, 0) AS totp_enabled,
              COALESCE(totp_secret_enc, '') AS totp_secret_enc,
              COALESCE(totp_recovery_hashes_json, '[]') AS totp_recovery_hashes_json
@@ -323,6 +370,9 @@ router.post('/login', (req, res) => {
       role: row.role,
       school: row.school || '',
       major: row.major || '',
+      avatarUrl: (row as any).avatar_url || null,
+      avatarUpdatedAt: (row as any).avatar_updated_at || null,
+      commentMutedUntil: (row as any).comment_muted_until || null,
       totpEnabled: Boolean(row.totp_enabled),
     },
   };
@@ -644,6 +694,7 @@ router.get('/users', authMiddleware, requireAdmin, (_req, res) => {
     .prepare(`
       SELECT u.id, u.username, u.display_name, u.role, u.is_active, u.created_at, u.last_login_at,
              COALESCE(u.school, '') AS school, COALESCE(u.major, '') AS major,
+             u.avatar_url, u.avatar_updated_at, u.comment_muted_until,
              COALESCE(u.totp_enabled, 0) AS totp_enabled,
              (SELECT COUNT(*) FROM question_attempts qa WHERE qa.user_id = u.id AND qa.grading_status != 'pending_grade') AS attempt_count,
              (SELECT COUNT(*) FROM exams e WHERE e.user_id = u.id AND e.mode = 'mock_exam') AS mock_exam_count,
@@ -663,6 +714,9 @@ router.get('/users', authMiddleware, requireAdmin, (_req, res) => {
       role: String(r.role) as 'admin' | 'student',
       school: String(r.school || ''),
       major: String(r.major || ''),
+      avatarUrl: r.avatar_url ? String(r.avatar_url) : null,
+      avatarUpdatedAt: r.avatar_updated_at ? String(r.avatar_updated_at) : null,
+      commentMutedUntil: r.comment_muted_until ? String(r.comment_muted_until) : null,
       isActive: Boolean(r.is_active),
       totpEnabled: Boolean(r.totp_enabled),
       createdAt: String(r.created_at),
@@ -683,8 +737,24 @@ router.patch('/profile', authMiddleware, (req, res) => {
   const userId = user.id;
   const rawBody = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
 
-  // Strictly block privilege-escalation attempts via profile update
-  const forbiddenKeys = ['role', 'isActive', 'is_active', 'isAdmin', 'is_admin', 'totpEnabled', 'totp_enabled', 'passwordHash', 'password_hash'];
+  // Strictly block privilege-escalation and immutable identity tampering via profile update
+  const forbiddenKeys = [
+    'id',
+    'userId',
+    'user_id',
+    'username',
+    'role',
+    'isActive',
+    'is_active',
+    'isAdmin',
+    'is_admin',
+    'totpEnabled',
+    'totp_enabled',
+    'passwordHash',
+    'password_hash',
+    'commentMutedUntil',
+    'comment_muted_until',
+  ];
   const attemptedForbidden = forbiddenKeys.filter((k) => k in rawBody);
   if (attemptedForbidden.length > 0) {
     logSecurityAudit({
@@ -697,7 +767,7 @@ router.patch('/profile', authMiddleware, (req, res) => {
       status: 'denied',
       detail: { reason: 'profile_privilege_tamper', attemptedFields: attemptedForbidden },
     });
-    res.status(403).json({ error: '禁止通过个人资料接口修改系统角色或权限属性', code: 'ROLE_TAMPER_BLOCKED' });
+    res.status(403).json({ error: '禁止通过个人资料接口修改登录账号、用户ID、角色或权限属性', code: 'ROLE_TAMPER_BLOCKED' });
     return;
   }
 
@@ -707,17 +777,41 @@ router.patch('/profile', authMiddleware, (req, res) => {
     major?: string;
   };
   const existing = db
-    .prepare('SELECT id, username, display_name, role, school, major, COALESCE(totp_enabled, 0) AS totp_enabled FROM users WHERE id = ?')
+    .prepare(
+      `SELECT id, username, display_name, role, school, major, avatar_url, avatar_updated_at, comment_muted_until,
+              COALESCE(totp_enabled, 0) AS totp_enabled
+       FROM users WHERE id = ?`
+    )
     .get(userId) as
-    | { id: string; username: string; display_name: string; role: 'admin' | 'student'; school: string; major: string; totp_enabled: number }
+    | {
+        id: string;
+        username: string;
+        display_name: string;
+        role: 'admin' | 'student';
+        school: string;
+        major: string;
+        avatar_url: string | null;
+        avatar_updated_at: string | null;
+        comment_muted_until: string | null;
+        totp_enabled: number;
+      }
     | undefined;
   if (!existing) {
     res.status(404).json({ error: '账号不存在' });
     return;
   }
-  const nextName = displayName !== undefined && displayName.trim() ? displayName.trim() : existing.display_name;
-  const nextSchool = school !== undefined ? school.trim() : String(existing.school || '');
-  const nextMajor = major !== undefined ? major.trim() : String(existing.major || '');
+
+  let nextName = existing.display_name;
+  if (displayName !== undefined) {
+    try {
+      nextName = validateNickname(String(displayName), existing.role);
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message, code: 'INVALID_NICKNAME' });
+      return;
+    }
+  }
+  const nextSchool = school !== undefined ? String(school).trim().slice(0, 60) : String(existing.school || '');
+  const nextMajor = major !== undefined ? String(major).trim().slice(0, 60) : String(existing.major || '');
 
   withDbRetry(() => {
     db.prepare('UPDATE users SET display_name = ?, school = ?, major = ?, updated_at = ? WHERE id = ?').run(
@@ -729,6 +823,19 @@ router.patch('/profile', authMiddleware, (req, res) => {
     );
   });
 
+  if (nextName !== existing.display_name) {
+    logSecurityAudit({
+      eventType: 'auth.profile.updated',
+      actorUserId: user.id,
+      actorUsername: user.username,
+      targetUserId: user.id,
+      ipAddress: getClientIp(req),
+      userAgent: getClientUserAgent(req),
+      status: 'success',
+      detail: { previousDisplayName: existing.display_name, newDisplayName: nextName },
+    });
+  }
+
   res.json({
     ok: true,
     user: {
@@ -738,9 +845,156 @@ router.patch('/profile', authMiddleware, (req, res) => {
       role: existing.role,
       school: nextSchool,
       major: nextMajor,
+      avatarUrl: existing.avatar_url || null,
+      avatarUpdatedAt: existing.avatar_updated_at || null,
+      commentMutedUntil: existing.comment_muted_until || null,
       totpEnabled: Boolean(existing.totp_enabled),
     },
   });
+});
+
+// Upload / replace user avatar (validates magic bytes, strips EXIF, stores on disk, cleans up old avatar)
+router.post('/profile/avatar', authMiddleware, avatarUpload.single('file'), (req, res, next) => {
+  try {
+    const user = req.user!;
+    let rawBuf: Buffer;
+    if (req.file?.buffer) {
+      rawBuf = req.file.buffer;
+    } else if (typeof (req.body as { imageDataUrl?: unknown })?.imageDataUrl === 'string') {
+      rawBuf = decodeImageDataUrl((req.body as { imageDataUrl: string }).imageDataUrl);
+    } else {
+      res.status(400).json({ error: '请选择要上传的头像图片' });
+      return;
+    }
+
+    const sanitized = validateAndSanitizeImageBuffer(rawBuf, COMMENT_LIMITS.maxAvatarBytes);
+    const prevRow = db
+      .prepare('SELECT id, username, display_name, role, school, major, avatar_url, comment_muted_until, COALESCE(totp_enabled, 0) AS totp_enabled FROM users WHERE id = ?')
+      .get(user.id) as
+      | {
+          id: string;
+          username: string;
+          display_name: string;
+          role: 'admin' | 'student';
+          school: string;
+          major: string;
+          avatar_url: string | null;
+          comment_muted_until: string | null;
+          totp_enabled: number;
+        }
+      | undefined;
+    if (!prevRow) {
+      res.status(404).json({ error: '账号不存在' });
+      return;
+    }
+
+    const fileName = `av_${user.id.replace(/[^a-zA-Z0-9]/g, '').slice(0, 12)}_${crypto.randomBytes(6).toString('hex')}.${sanitized.ext}`;
+    fs.mkdirSync(AVATARS_DIR, { recursive: true });
+    fs.writeFileSync(path.join(AVATARS_DIR, fileName), sanitized.buffer);
+
+    const now = nowIso();
+    const avatarUrl = `/api/auth/avatars/${fileName}`;
+    withDbRetry(() => {
+      db.prepare('UPDATE users SET avatar_url = ?, avatar_updated_at = ?, updated_at = ? WHERE id = ?').run(
+        avatarUrl,
+        now,
+        now,
+        user.id
+      );
+    });
+
+    // Clean up orphaned previous avatar file safely
+    if (prevRow.avatar_url && prevRow.avatar_url !== avatarUrl) {
+      removeAvatarFileSafe(prevRow.avatar_url);
+    }
+
+    res.json({
+      ok: true,
+      user: {
+        id: prevRow.id,
+        username: prevRow.username,
+        displayName: prevRow.display_name,
+        role: prevRow.role,
+        school: prevRow.school || '',
+        major: prevRow.major || '',
+        avatarUrl,
+        avatarUpdatedAt: now,
+        commentMutedUntil: prevRow.comment_muted_until || null,
+        totpEnabled: Boolean(prevRow.totp_enabled),
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Restore default avatar (clears avatar_url & deletes old stored file)
+router.delete('/profile/avatar', authMiddleware, (req, res) => {
+  const user = req.user!;
+  const prevRow = db
+    .prepare('SELECT id, username, display_name, role, school, major, avatar_url, comment_muted_until, COALESCE(totp_enabled, 0) AS totp_enabled FROM users WHERE id = ?')
+    .get(user.id) as
+    | {
+        id: string;
+        username: string;
+        display_name: string;
+        role: 'admin' | 'student';
+        school: string;
+        major: string;
+        avatar_url: string | null;
+        comment_muted_until: string | null;
+        totp_enabled: number;
+      }
+    | undefined;
+  if (!prevRow) {
+    res.status(404).json({ error: '账号不存在' });
+    return;
+  }
+
+  const now = nowIso();
+  withDbRetry(() => {
+    db.prepare('UPDATE users SET avatar_url = NULL, avatar_updated_at = ?, updated_at = ? WHERE id = ?').run(
+      now,
+      now,
+      user.id
+    );
+  });
+  removeAvatarFileSafe(prevRow.avatar_url);
+
+  res.json({
+    ok: true,
+    user: {
+      id: prevRow.id,
+      username: prevRow.username,
+      displayName: prevRow.display_name,
+      role: prevRow.role,
+      school: prevRow.school || '',
+      major: prevRow.major || '',
+      avatarUrl: null,
+      avatarUpdatedAt: now,
+      commentMutedUntil: prevRow.comment_muted_until || null,
+      totpEnabled: Boolean(prevRow.totp_enabled),
+    },
+  });
+});
+
+// Serve uploaded user avatars (authenticated users only; immutable unique filename -> safe browser caching)
+router.get('/avatars/:fileName', authMiddleware, (req, res) => {
+  const fileName = path.basename(String(req.params.fileName || ''));
+  if (!/^[a-zA-Z0-9_-]+\.(jpg|png|webp)$/.test(fileName)) {
+    res.status(400).json({ error: '无效的头像文件名' });
+    return;
+  }
+  const fullPath = path.join(AVATARS_DIR, fileName);
+  if (!fs.existsSync(fullPath)) {
+    res.status(404).json({ error: '头像资源不存在' });
+    return;
+  }
+  const ext = path.extname(fileName).toLowerCase();
+  const mime = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
+  res.setHeader('Content-Type', mime);
+  res.setHeader('Cache-Control', 'private, max-age=86400');
+  res.sendFile(fullPath);
 });
 
 router.post('/users', authMiddleware, requireAdmin, (req, res) => {

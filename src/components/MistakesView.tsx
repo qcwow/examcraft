@@ -9,9 +9,12 @@ import {
   Calendar,
   BookMarked,
   Clock,
+  MessageCircle,
   MessageSquareText,
   NotebookPen,
 } from 'lucide-react';
+import { createPortal } from 'react-dom';
+import { DiscussionPanel } from '../features/comments';
 import { drillApi } from '../features/drill';
 import { examApi } from '../features/exam';
 import { mistakesApi } from '../features/mistakes';
@@ -70,6 +73,7 @@ export const MistakesView: React.FC<MistakesViewProps> = ({
   const [editingReason, setEditingReason] = useState<Record<string, string>>({});
   const [editingRef, setEditingRef] = useState<Record<string, string>>({});
   const [noteMistake, setNoteMistake] = useState<EnhancedMistakeRecord | null>(null);
+  const [commentMistakeQId, setCommentMistakeQId] = useState<string | null>(null);
   const [msg, setMsg] = useState('');
   const { openTeacher } = useAiPageContext();
 
@@ -478,20 +482,31 @@ export const MistakesView: React.FC<MistakesViewProps> = ({
                       onQuestionUpdated={() => loadMistakes()}
                     />
                   </div>
-                  <button
-                    type="button"
-                    data-testid="mistake-ask-teacher-btn"
-                    onClick={() =>
-                      openTeacher({
-                        targetQuestionId: m.question.id,
-                        pageContextOverride: buildContextForMistakeId(m.question.id) || undefined,
-                      })
-                    }
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-indigo-700"
-                    title="唤起右下角全局 AI 私人老师精讲本题"
-                  >
-                    <MessageSquareText className="h-3.5 w-3.5" /> 问私人老师
-                  </button>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      data-testid={`mistake-discussion-btn-${m.question.id}`}
+                      onClick={() => setCommentMistakeQId(m.question.id)}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-white px-3 py-2 text-xs font-bold text-indigo-700 hover:bg-indigo-50"
+                      title="查看和参与本题公开评论"
+                    >
+                      <MessageCircle className="h-3.5 w-3.5" /> 讨论
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="mistake-ask-teacher-btn"
+                      onClick={() =>
+                        openTeacher({
+                          targetQuestionId: m.question.id,
+                          pageContextOverride: buildContextForMistakeId(m.question.id) || undefined,
+                        })
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-indigo-700"
+                      title="唤起右下角全局 AI 私人老师精讲本题"
+                    >
+                      <MessageSquareText className="h-3.5 w-3.5" /> 问私人老师
+                    </button>
+                  </div>
                 </div>
               </div>
             );
@@ -500,6 +515,37 @@ export const MistakesView: React.FC<MistakesViewProps> = ({
       )}
 
       {/* Variant Modal */}
+      {commentMistakeQId &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[1300] flex justify-end bg-slate-950/40 backdrop-blur-[2px]"
+            onClick={() => setCommentMistakeQId(null)}
+          >
+            <div
+              className="flex h-full w-full max-w-md flex-col border-l border-slate-200 bg-white shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between border-b border-slate-100 px-4 py-3">
+                <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
+                  <MessageCircle className="h-4 w-4 text-indigo-600" /> 本题公开讨论
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setCommentMistakeQId(null)}
+                  className="rounded-lg p-1 text-slate-400 hover:bg-slate-100"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <div className="min-h-0 flex-1">
+                <DiscussionPanel targetType="question" targetId={commentMistakeQId} userId={userId} compact />
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
+
       {variantModalQ && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
           <div className="w-full max-w-2xl max-h-[85vh] flex flex-col rounded-2xl bg-white shadow-2xl border border-slate-200 overflow-hidden">

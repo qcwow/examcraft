@@ -1,5 +1,6 @@
 import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import {
+  Bell,
   Settings,
   Plus,
   Sparkles,
@@ -13,7 +14,6 @@ import {
   Menu,
   X,
   Users,
-  KeyRound,
   Shield,
   Coins,
   PanelLeftClose,
@@ -50,7 +50,16 @@ import type {
 import { COURSE_DOT_COLORS, NAV_GROUPS, NAV_ITEMS, type NavTab } from './app/navigation';
 import { useTheme } from './app/hooks/useTheme';
 import { useStudyHeartbeat } from './app/hooks/useStudyHeartbeat';
-import { authApi, AccountSecurityModal, ChangePasswordModal, LoginView } from './features/auth';
+import {
+  authApi,
+  AccountSecurityModal,
+  ChangePasswordModal,
+  LoginView,
+  ProfileSettingsModal,
+  UserAvatar,
+} from './features/auth';
+import { NotificationDrawer, notificationsApi } from './features/comments';
+import type { NotificationItem } from '../shared/contracts';
 import { courseApi, CourseModal, ShelfCourseSettingsModal } from './features/course';
 import { adminApi, AdminUsersModal, SettingsModal } from './features/admin';
 import { CommandCenterView, studyPlanApi } from './features/study-plan';
@@ -124,6 +133,9 @@ export default function App() {
   const [usersModalOpen, setUsersModalOpen] = useState(false);
   const [changePwdOpen, setChangePwdOpen] = useState(false);
   const [securityModalOpen, setSecurityModalOpen] = useState(false);
+  const [profileModalOpen, setProfileModalOpen] = useState(false);
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [unreadNotificationCount, setUnreadNotificationCount] = useState(0);
   const [logoutError, setLogoutError] = useState<string | null>(null);
   const [newDeviceNotice, setNewDeviceNotice] = useState(false);
   const [loadingDemo, setLoadingDemo] = useState(false);
@@ -132,13 +144,15 @@ export default function App() {
   const [drillChapterId, setDrillChapterId] = useState<string | null>(null);
   const [drillKpId, setDrillKpId] = useState<string | null>(null);
   const [drillQuestionId, setDrillQuestionId] = useState<string | null>(null);
-  const [drillRightTab, setDrillRightTab] = useState<'nav' | 'notes' | null>(null);
+  const [drillRightTab, setDrillRightTab] = useState<'nav' | 'notes' | 'comments' | null>(null);
+  const [drillFocusCommentId, setDrillFocusCommentId] = useState<string | null>(null);
   const [textbookChapterId, setTextbookChapterId] = useState<string | null>(null);
   const [specialtyId, setSpecialtyId] = useState<string | null>(null);
   const [memorizeMode, setMemorizeMode] = useState<string | undefined>(undefined);
   const [openExamId, setOpenExamId] = useState<string | null>(null);
   const [mockSubTab, setMockSubTab] = useState<'past_papers' | 'smart_generate' | 'history' | null>(null);
   const [mockViewerTemplateId, setMockViewerTemplateId] = useState<string | null>(null);
+  const [mockFocusCommentId, setMockFocusCommentId] = useState<string | null>(null);
   const [fixedPaperSession, setFixedPaperSession] = useState<FixedPaperDrillSession | null>(null);
   const [importMaterialId, setImportMaterialId] = useState<string | null>(null);
   const [kpmapSubTab, setKpmapSubTab] = useState<'constellation' | 'matrix' | 'links' | 'scope' | 'health' | null>(null);
@@ -159,6 +173,39 @@ export default function App() {
     setOverlayDrawerActive('left_nav', mobileMenuOpen);
     return () => setOverlayDrawerActive('left_nav', false);
   }, [mobileMenuOpen]);
+
+  // Lightweight visible-tab unread notification count sync
+  useEffect(() => {
+    if (!authenticated || !currentUser?.id) {
+      setUnreadNotificationCount(0);
+      return;
+    }
+    let disposed = false;
+    const refreshUnread = async () => {
+      if (disposed || document.visibilityState === 'hidden') return;
+      try {
+        const res = await notificationsApi.getUnreadCount();
+        if (!disposed) setUnreadNotificationCount(res.unreadCount);
+      } catch {
+        // non-blocking
+      }
+    };
+    void refreshUnread();
+    const timer = window.setInterval(() => {
+      void refreshUnread();
+    }, 60_000);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') void refreshUnread();
+    };
+    window.addEventListener('focus', refreshUnread);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+      window.removeEventListener('focus', refreshUnread);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [authenticated, currentUser?.id]);
 
   const handleSetDesktopSidebarCollapsed = (next: boolean) => {
     setSidebarCollapsed(next);
@@ -529,6 +576,30 @@ export default function App() {
     setCurrentUser(null);
   };
 
+  const handleNavigateFromNotification = (item: NotificationItem) => {
+    const fallbackCourseId = item.courseId || activeCourseId || courses[0]?.id || '';
+    if (item.targetType === 'question') {
+      if (fallbackCourseId) {
+        handleJump(fallbackCourseId, 'drill', {
+          questionId: item.targetId,
+          rightTab: 'comments',
+          focusCommentId: item.commentId || undefined,
+        });
+      }
+      return;
+    }
+    if (item.targetType === 'paper') {
+      if (fallbackCourseId) {
+        const examMatch = item.targetId.startsWith('exam:') ? item.targetId.slice('exam:'.length) : undefined;
+        setMockSubTab(examMatch ? null : 'history');
+        handleJump(fallbackCourseId, 'mock', {
+          examId: examMatch,
+          focusCommentId: item.commentId || undefined,
+        });
+      }
+    }
+  };
+
   const activeCourse = courses.find((c) => c.id === activeCourseId) || null;
 
   const handleJump = (courseId: string, tab: string, params?: Record<string, unknown>) => {
@@ -541,10 +612,17 @@ export default function App() {
     } else if (tab !== 'drill') {
       setDrillQuestionId(null);
     }
-    if (params?.rightTab === 'nav' || params?.rightTab === 'notes') {
+    if (params?.rightTab === 'nav' || params?.rightTab === 'notes' || params?.rightTab === 'comments') {
       setDrillRightTab(params.rightTab);
     } else if (tab !== 'drill') {
       setDrillRightTab(null);
+    }
+    if (params?.focusCommentId && typeof params.focusCommentId === 'string') {
+      if (tab === 'mock') setMockFocusCommentId(params.focusCommentId);
+      else setDrillFocusCommentId(params.focusCommentId);
+    } else {
+      if (tab !== 'drill') setDrillFocusCommentId(null);
+      if (tab !== 'mock') setMockFocusCommentId(null);
     }
 
     if (params?.chapterId && typeof params.chapterId === 'string') {
@@ -724,6 +802,32 @@ export default function App() {
               <PanelLeftOpen className="h-3.5 w-3.5" />
             </button>
             <button
+              type="button"
+              onClick={() => setProfileModalOpen(true)}
+              className="rounded-full ring-offset-1 transition hover:ring-2 hover:ring-indigo-400"
+              title={`${currentUser.displayName}（编辑个人资料）`}
+            >
+              <UserAvatar
+                userId={currentUser.id}
+                displayName={currentUser.displayName}
+                avatarUrl={currentUser.avatarUrl}
+                size="sm"
+              />
+            </button>
+            <button
+              type="button"
+              onClick={() => setNotificationsOpen(true)}
+              className="relative rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-100 hover:text-indigo-600"
+              title="互动消息通知"
+            >
+              <Bell className="h-3.5 w-3.5" />
+              {unreadNotificationCount > 0 && (
+                <span className="absolute -top-1 -right-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-rose-500 px-1 text-[9px] font-bold text-white">
+                  {unreadNotificationCount > 99 ? '99+' : unreadNotificationCount}
+                </span>
+              )}
+            </button>
+            <button
               onClick={cycleTheme}
               className="rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-100"
               title="切换主题"
@@ -735,38 +839,65 @@ export default function App() {
 
         {/* Active User Profile Card */}
         {!collapsed && (
-          <div className="px-3.5 py-2 border-b border-slate-100 bg-slate-50/70">
+          <div
+            data-testid="sidebar-user-card"
+            className="px-3 py-2.5 border-b border-slate-100 bg-slate-50/70"
+          >
             <div className="flex items-center justify-between gap-2">
-              <div className="min-w-0">
-                <div className="flex items-center gap-1.5">
-                  <span className="text-xs font-extrabold text-slate-900 truncate">{currentUser.displayName}</span>
-                  <span
-                    className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-bold ${
-                      isAdmin ? 'bg-indigo-100 text-indigo-700' : 'bg-emerald-100 text-emerald-700'
-                    }`}
-                  >
-                    {isAdmin && <Shield className="h-2.5 w-2.5" />}
-                    {isAdmin ? '超级管理员' : '学生'}
-                  </span>
+              <button
+                type="button"
+                data-testid="sidebar-profile-trigger"
+                onClick={() => setProfileModalOpen(true)}
+                className="flex min-w-0 flex-1 items-center gap-2.5 rounded-xl p-1 -m-1 text-left transition hover:bg-white/90"
+                title="编辑头像与个人资料"
+              >
+                <UserAvatar
+                  userId={currentUser.id}
+                  displayName={currentUser.displayName}
+                  avatarUrl={currentUser.avatarUrl}
+                  size="md"
+                />
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-xs font-extrabold text-slate-900 truncate">{currentUser.displayName}</span>
+                    <span
+                      className={`inline-flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                        isAdmin ? 'bg-indigo-100 text-indigo-700' : 'bg-emerald-100 text-emerald-700'
+                      }`}
+                    >
+                      {isAdmin && <Shield className="h-2.5 w-2.5" />}
+                      {isAdmin ? '管理员' : '学生'}
+                    </span>
+                  </div>
+                  <div className="text-[10px] text-slate-400 font-mono truncate">@{currentUser.username}</div>
                 </div>
-                <div className="text-[10px] text-slate-400 font-mono truncate">@{currentUser.username}</div>
-              </div>
-              <div className="flex items-center gap-0.5 shrink-0">
+              </button>
+              <div className="flex flex-col items-center gap-0.5 shrink-0">
                 <button
-                  onClick={() => setSecurityModalOpen(true)}
-                  className="rounded-lg p-1.5 text-slate-400 hover:bg-white hover:text-indigo-600"
-                  title="活跃设备会话与双因素认证"
+                  type="button"
+                  data-testid="sidebar-notifications-btn"
+                  onClick={() => setNotificationsOpen(true)}
+                  className="relative rounded-lg p-1.5 text-slate-500 hover:bg-white hover:text-indigo-600"
+                  title="互动消息通知"
                 >
-                  <Shield className="h-3.5 w-3.5" />
+                  <Bell className="h-3.5 w-3.5" />
+                  {unreadNotificationCount > 0 && (
+                    <span
+                      data-testid="sidebar-unread-badge"
+                      className="absolute -top-0.5 -right-0.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-rose-500 px-1 text-[9px] font-bold text-white"
+                    >
+                      {unreadNotificationCount > 99 ? '99+' : unreadNotificationCount}
+                    </span>
+                  )}
                 </button>
                 <button
-                  onClick={() => {
-                    setChangePwdOpen(true);
-                  }}
+                  type="button"
+                  data-testid="sidebar-profile-settings-btn"
+                  onClick={() => setProfileModalOpen(true)}
                   className="rounded-lg p-1.5 text-slate-400 hover:bg-white hover:text-indigo-600"
-                  title="修改个人密码"
+                  title="个人资料与账号安全设置"
                 >
-                  <KeyRound className="h-3.5 w-3.5" />
+                  <Settings className="h-3.5 w-3.5" />
                 </button>
               </div>
             </div>
@@ -1175,6 +1306,20 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              data-testid="compact-header-notifications-btn"
+              aria-label="互动消息通知"
+              onClick={() => setNotificationsOpen(true)}
+              className="relative inline-flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200 text-slate-600 hover:bg-slate-100 shrink-0"
+            >
+              <Bell className="h-4 w-4" />
+              {unreadNotificationCount > 0 && (
+                <span className="absolute top-1.5 right-1.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-rose-500 px-1 text-[9px] font-bold text-white">
+                  {unreadNotificationCount > 99 ? '99+' : unreadNotificationCount}
+                </span>
+              )}
+            </button>
             {layout.canDockLeftSidebar && (
               <button
                 type="button"
@@ -1454,6 +1599,7 @@ export default function App() {
                 initialKpId={drillKpId}
                 initialQuestionId={drillQuestionId}
                 initialRightTab={drillRightTab}
+                initialFocusCommentId={drillFocusCommentId}
                 fixedPaperSession={fixedPaperSession}
                 onExitFixedPaper={clearFixedPaperSession}
                 hasExternalTiku={hasExternalTiku}
@@ -1474,6 +1620,7 @@ export default function App() {
                 initialExamId={openExamId}
                 initialSubTab={mockSubTab}
                 initialOpenViewerTemplateId={mockViewerTemplateId}
+                initialFocusCommentId={mockFocusCommentId}
                 hasExternalTiku={hasExternalTiku}
                 onRefreshCourse={() => loadCourses(activeCourse.id)}
                 onGoMaterials={() => setActiveTab('materials')}
@@ -1485,6 +1632,7 @@ export default function App() {
                 onClearInitialIntent={() => {
                   setMockSubTab(null);
                   setMockViewerTemplateId(null);
+                  setMockFocusCommentId(null);
                 }}
               />
             )}
@@ -1560,6 +1708,23 @@ export default function App() {
       )}
 
       <ChangePasswordModal open={changePwdOpen} onClose={() => setChangePwdOpen(false)} />
+
+      {profileModalOpen && (
+        <ProfileSettingsModal
+          user={currentUser}
+          onClose={() => setProfileModalOpen(false)}
+          onUpdated={(updated) => setCurrentUser(updated)}
+          onOpenChangePassword={() => setChangePwdOpen(true)}
+          onOpenSecurity={() => setSecurityModalOpen(true)}
+        />
+      )}
+
+      <NotificationDrawer
+        open={notificationsOpen}
+        onClose={() => setNotificationsOpen(false)}
+        onUnreadCountChange={(cnt) => setUnreadNotificationCount(cnt)}
+        onNavigateToTarget={handleNavigateFromNotification}
+      />
 
       <AccountSecurityModal
         open={securityModalOpen}

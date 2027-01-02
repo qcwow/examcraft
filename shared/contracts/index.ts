@@ -8,3 +8,4 @@ export * from './ai.ts';
 export * from './questionImport.ts';
 export * from './handwriting.ts';
 export * from './notes.ts';
+export * from './comments.ts';

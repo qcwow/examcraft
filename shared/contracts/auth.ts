@@ -7,6 +7,9 @@ export interface AuthUser {
   role: UserRole;
   school?: string;
   major?: string;
+  avatarUrl?: string | null;
+  avatarUpdatedAt?: string | null;
+  commentMutedUntil?: string | null;
   totpEnabled?: boolean;
 }
 
