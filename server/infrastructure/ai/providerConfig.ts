@@ -96,15 +96,28 @@ export function listAdminProviderConfigs(): AdminAiProviderConfig[] {
 export function getAiRoutingConfig(): AiRoutingConfig {
   const ds = getProviderRowById('deepseek');
   const gm = getProviderRowById('gemini');
+  const geminiReady = Boolean(gm && isProviderReady(gm));
   const defaultTeacher = getSetting('defaultTeacherProvider', 'deepseek') || 'deepseek';
+  const rawThinkingMode = getSetting('handwritingThinkingMode', 'auto');
+  const handwritingThinkingMode: 'auto' | 'medium' | 'high' =
+    rawThinkingMode === 'medium' || rawThinkingMode === 'high' ? rawThinkingMode : 'auto';
   return {
     defaultTeacherProvider: defaultTeacher,
     defaultTextProvider: getSetting('defaultTextProvider', defaultTeacher) || 'deepseek',
     defaultTextModel: getSetting('defaultTextModel', ds?.default_model || 'deepseek-chat'),
-    defaultVisionProvider: getSetting('defaultVisionProvider', gm && isProviderReady(gm) ? 'gemini' : 'deepseek'),
+    defaultVisionProvider: getSetting('defaultVisionProvider', geminiReady ? 'gemini' : 'deepseek'),
     defaultVisionModel: getSetting('defaultVisionModel', gm?.default_model || 'gemini-2.5-flash'),
     defaultGradingProvider: getSetting('defaultGradingProvider', defaultTeacher) || 'deepseek',
     defaultGradingModel: getSetting('defaultGradingModel', ds?.default_model || 'deepseek-chat'),
+    defaultHandwritingGradeProvider: getSetting(
+      'defaultHandwritingGradeProvider',
+      geminiReady ? 'gemini' : getSetting('defaultVisionProvider', 'gemini') || 'gemini'
+    ),
+    defaultHandwritingGradeModel: getSetting(
+      'defaultHandwritingGradeModel',
+      geminiReady ? gm?.default_model || '' : getSetting('defaultVisionModel', '')
+    ),
+    handwritingThinkingMode,
     defaultGenerateProvider: getSetting('defaultGenerateProvider', defaultTeacher) || 'deepseek',
     defaultGenerateModel: getSetting('defaultGenerateModel', ds?.default_model || 'deepseek-chat'),
     allowAutoFallback: getSetting('allowAutoFallback', '0') === '1',
@@ -122,11 +135,83 @@ export function updateAiRoutingConfig(patch: Partial<AiRoutingConfig>): AiRoutin
     if (typeof patch.defaultVisionModel === 'string') setSetting('defaultVisionModel', patch.defaultVisionModel.trim());
     if (typeof patch.defaultGradingProvider === 'string') setSetting('defaultGradingProvider', patch.defaultGradingProvider.trim());
     if (typeof patch.defaultGradingModel === 'string') setSetting('defaultGradingModel', patch.defaultGradingModel.trim());
+    if (typeof patch.defaultHandwritingGradeProvider === 'string') {
+      setSetting('defaultHandwritingGradeProvider', patch.defaultHandwritingGradeProvider.trim());
+    }
+    if (typeof patch.defaultHandwritingGradeModel === 'string') {
+      setSetting('defaultHandwritingGradeModel', patch.defaultHandwritingGradeModel.trim());
+    }
+    if (patch.handwritingThinkingMode === 'auto' || patch.handwritingThinkingMode === 'medium' || patch.handwritingThinkingMode === 'high') {
+      setSetting('handwritingThinkingMode', patch.handwritingThinkingMode);
+    }
     if (typeof patch.defaultGenerateProvider === 'string') setSetting('defaultGenerateProvider', patch.defaultGenerateProvider.trim());
     if (typeof patch.defaultGenerateModel === 'string') setSetting('defaultGenerateModel', patch.defaultGenerateModel.trim());
     if (typeof patch.allowAutoFallback === 'boolean') setSetting('allowAutoFallback', patch.allowAutoFallback ? '1' : '0');
   });
   return getAiRoutingConfig();
+}
+
+export type VerifiedVisionCapabilityStatus = 'verified' | 'unsupported' | 'error' | 'unknown';
+
+export function getVerifiedVisionCapability(
+  providerId: string,
+  modelName: string
+): { status: VerifiedVisionCapabilityStatus; detail: string; lastCheckedAt: string | null } {
+  const pid = (providerId || '').trim();
+  const model = (modelName || '').trim();
+  if (!pid || !model) return { status: 'unknown', detail: '', lastCheckedAt: null };
+  try {
+    const row = db
+      .prepare('SELECT status, detail, last_checked_at FROM ai_vision_capabilities WHERE provider_id = ? AND model_name = ?')
+      .get(pid, model) as { status?: string; detail?: string; last_checked_at?: string } | undefined;
+    if (!row?.status) return { status: 'unknown', detail: '', lastCheckedAt: null };
+    const status =
+      row.status === 'verified' || row.status === 'unsupported' || row.status === 'error'
+        ? row.status
+        : 'unknown';
+    return {
+      status,
+      detail: String(row.detail || ''),
+      lastCheckedAt: row.last_checked_at ? String(row.last_checked_at) : null,
+    };
+  } catch {
+    return { status: 'unknown', detail: '', lastCheckedAt: null };
+  }
+}
+
+export function recordVisionCapabilityResult(
+  providerId: string,
+  modelName: string,
+  status: 'verified' | 'unsupported' | 'error',
+  detail = ''
+): void {
+  const pid = (providerId || '').trim();
+  const model = (modelName || '').trim();
+  if (!pid || !model) return;
+  try {
+    withDbRetry(() => {
+      db.prepare(`
+        INSERT INTO ai_vision_capabilities (provider_id, model_name, status, detail, last_checked_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(provider_id, model_name) DO UPDATE SET
+          status = excluded.status,
+          detail = excluded.detail,
+          last_checked_at = excluded.last_checked_at
+      `).run(pid, model, status, String(detail || '').slice(0, 400), nowIso());
+    });
+  } catch {
+    // non-fatal
+  }
+}
+
+/**
+ * Detects real upstream provider errors indicating the target model does NOT support image/vision input.
+ */
+export function isVisionUnsupportedError(errMessage: string): boolean {
+  const msg = String(errMessage || '');
+  return /unknown variant `image_url`|does not support image|image_url.*not supported|multimodal.*not supported|vision.*not supported|invalid.*image_url|expected.*string.*content|unsupported.*modality|cannot process image|image input.*unsupported/i.test(
+    msg
+  );
 }
 
 export function updateAdminProviderConfig(
@@ -335,7 +420,7 @@ export function resolveProviderRuntime(params: {
   user?: AuthUser | null;
   providerId?: AiProviderId;
   modelName?: string;
-  purpose?: 'chat' | 'vision' | 'grading' | 'generate';
+  purpose?: 'chat' | 'vision' | 'grading' | 'handwriting_grade' | 'generate';
   overrideRuntime?: Partial<ResolvedProviderRuntime>;
 }): ResolvedProviderRuntime {
   const legacy = getAISettings();
@@ -360,7 +445,9 @@ export function resolveProviderRuntime(params: {
 
   let targetProviderId = (params.providerId || '').trim();
   if (!targetProviderId) {
-    if (params.purpose === 'vision') targetProviderId = routing.defaultVisionProvider;
+    if (params.purpose === 'handwriting_grade') {
+      targetProviderId = routing.defaultHandwritingGradeProvider || routing.defaultVisionProvider || 'gemini';
+    } else if (params.purpose === 'vision') targetProviderId = routing.defaultVisionProvider;
     else if (params.purpose === 'grading') targetProviderId = routing.defaultGradingProvider;
     else if (params.purpose === 'generate') targetProviderId = routing.defaultGenerateProvider;
     else if (params.user) {
@@ -392,7 +479,13 @@ export function resolveProviderRuntime(params: {
 
   let resolvedModel = (params.modelName || '').trim();
   if (!resolvedModel) {
-    if (params.purpose === 'vision' && routing.defaultVisionProvider === row.id && routing.defaultVisionModel) {
+    if (
+      params.purpose === 'handwriting_grade' &&
+      routing.defaultHandwritingGradeProvider === row.id &&
+      routing.defaultHandwritingGradeModel
+    ) {
+      resolvedModel = routing.defaultHandwritingGradeModel;
+    } else if (params.purpose === 'vision' && routing.defaultVisionProvider === row.id && routing.defaultVisionModel) {
       resolvedModel = routing.defaultVisionModel;
     } else if (params.purpose === 'grading' && routing.defaultGradingProvider === row.id && routing.defaultGradingModel) {
       resolvedModel = routing.defaultGradingModel;

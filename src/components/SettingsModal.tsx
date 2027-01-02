@@ -56,6 +56,9 @@ const DEFAULT_ROUTING: AiRoutingConfig = {
   defaultVisionModel: 'gemini-2.5-flash',
   defaultGradingProvider: 'deepseek',
   defaultGradingModel: 'deepseek-chat',
+  defaultHandwritingGradeProvider: 'gemini',
+  defaultHandwritingGradeModel: 'gemini-2.5-flash',
+  handwritingThinkingMode: 'auto',
   defaultGenerateProvider: 'deepseek',
   defaultGenerateModel: 'deepseek-chat',
   allowAutoFallback: false,
@@ -743,6 +746,43 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, onS
                       placeholder="deepseek-chat"
                       className="flex-1 rounded-xl border border-slate-300 px-3 py-2 font-mono"
                     />
+                  </div>
+                </div>
+
+                <div className="sm:col-span-2 rounded-xl border border-indigo-200 bg-indigo-50/50 p-3 space-y-2">
+                  <div className="font-bold text-indigo-900">手写答卷 AI 视觉评分独立模型与推理强度（优先 Gemini 多模态）</div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <select
+                      value={routing.defaultHandwritingGradeProvider || 'gemini'}
+                      onChange={(e) => setRouting({ ...routing, defaultHandwritingGradeProvider: e.target.value })}
+                      className="rounded-xl border border-slate-300 bg-white px-2.5 py-2"
+                    >
+                      <option value="gemini">Gemini 多模态（推荐）</option>
+                      <option value="deepseek">DeepSeek / OpenAI 兼容视觉模型</option>
+                    </select>
+                    <input
+                      value={routing.defaultHandwritingGradeModel || ''}
+                      onChange={(e) => setRouting({ ...routing, defaultHandwritingGradeModel: e.target.value })}
+                      placeholder="gemini-2.5-flash / gemini-4-neon"
+                      className="rounded-xl border border-slate-300 bg-white px-3 py-2 font-mono"
+                    />
+                    <select
+                      value={routing.handwritingThinkingMode || 'auto'}
+                      onChange={(e) =>
+                        setRouting({
+                          ...routing,
+                          handwritingThinkingMode: e.target.value as 'auto' | 'medium' | 'high',
+                        })
+                      }
+                      className="rounded-xl border border-slate-300 bg-white px-2.5 py-2"
+                    >
+                      <option value="auto">推理强度：自动（普通中 / 复杂高）</option>
+                      <option value="medium">推理强度：标准（Medium）</option>
+                      <option value="high">推理强度：深度（High）</option>
+                    </select>
+                  </div>
+                  <div className="text-[11px] text-indigo-800/80">
+                    手写评分采用「一阶段忠实视觉转写 + 二阶段推理核分」；复杂计算、证明、代码、UML 及网络拓扑题自动启用高推理强度，识别失败时进入待批改状态不判 0 分。
                   </div>
                 </div>
               </div>

@@ -263,3 +263,110 @@ export function detectDeviceCapabilities(): {
     recommendedInputMode,
   };
 }
+
+export interface NormalizedCropRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  cropped: boolean;
+}
+
+/**
+ * Computes a safe normalized auto-crop rectangle `[0..1]` around all handwriting content
+ * (strokes including tiny decimal dots & minus signs, shapes including UML labels/arrows, and text).
+ * - Preserves full page when an original question diagram background image is present.
+ * - Leaves generous padding on every edge so exponents, subscripts, minus signs, and diagram labels are NEVER clipped.
+ */
+export function computeAnswerExportCropRect(page: HandwritingPage): NormalizedCropRect {
+  if (page.backgroundImageUrl) {
+    return { x: 0, y: 0, width: 1, height: 1, cropped: false };
+  }
+
+  let minX = 1;
+  let minY = 1;
+  let maxX = 0;
+  let maxY = 0;
+  let foundAny = false;
+
+  const expand = (x0: number, y0: number, x1: number, y1: number) => {
+    foundAny = true;
+    minX = Math.min(minX, x0);
+    minY = Math.min(minY, y0);
+    maxX = Math.max(maxX, x1);
+    maxY = Math.max(maxY, y1);
+  };
+
+  for (const s of page.strokes) {
+    if (s.tool === 'eraser_pixel' || s.points.length === 0) continue;
+    const strokeMargin = Math.max(0.01, (s.width / 1000) * 2.2);
+    if (s.bbox && s.bbox.length === 4) {
+      expand(s.bbox[0] - strokeMargin, s.bbox[1] - strokeMargin, s.bbox[2] + strokeMargin, s.bbox[3] + strokeMargin);
+    } else {
+      for (const p of s.points) {
+        expand(p[0] - strokeMargin, p[1] - strokeMargin, p[0] + strokeMargin, p[1] + strokeMargin);
+      }
+    }
+  }
+
+  for (const sh of page.shapes) {
+    const shapeMargin = 0.048;
+    const sx0 = Math.min(sh.x1, sh.x2);
+    const sx1 = Math.max(sh.x1, sh.x2);
+    const sy0 = Math.min(sh.y1, sh.y2);
+    const sy1 = Math.max(sh.y1, sh.y2);
+    expand(sx0 - shapeMargin, sy0 - shapeMargin, sx1 + shapeMargin, sy1 + shapeMargin);
+    if (sh.points) {
+      for (const pt of sh.points) {
+        expand(pt[0] - shapeMargin, pt[1] - shapeMargin, pt[0] + shapeMargin, pt[1] + shapeMargin);
+      }
+    }
+  }
+
+  for (const t of page.texts) {
+    const lines = String(t.text || '').split('\n');
+    const longest = lines.reduce((m, l) => Math.max(m, l.length), 1);
+    const estCharW = (t.fontSize / Math.max(1, page.width)) * 0.9;
+    const estLineH = (t.fontSize / Math.max(1, page.height)) * 1.45;
+    expand(
+      t.x - 0.015,
+      t.y - estLineH * 1.2,
+      t.x + Math.min(0.95, longest * estCharW + 0.03),
+      t.y + lines.length * estLineH + 0.02
+    );
+  }
+
+  if (!foundAny) {
+    return { x: 0, y: 0, width: 1, height: 1, cropped: false };
+  }
+
+  const contentW = Math.max(0.02, maxX - minX);
+  const contentH = Math.max(0.02, maxY - minY);
+  const padX = Math.max(0.055, contentW * 0.09);
+  const padY = Math.max(0.048, contentH * 0.09);
+
+  let x0 = Math.max(0, minX - padX);
+  let y0 = Math.max(0, minY - padY);
+  let x1 = Math.min(1, maxX + padX);
+  let y1 = Math.min(1, maxY + padY);
+
+  const minCropW = 0.3;
+  const minCropH = 0.22;
+  if (x1 - x0 < minCropW) {
+    const cx = (x0 + x1) / 2;
+    x0 = Math.max(0, cx - minCropW / 2);
+    x1 = Math.min(1, x0 + minCropW);
+    if (x1 - x0 < minCropW) x0 = Math.max(0, x1 - minCropW);
+  }
+  if (y1 - y0 < minCropH) {
+    const cy = (y0 + y1) / 2;
+    y0 = Math.max(0, cy - minCropH / 2);
+    y1 = Math.min(1, y0 + minCropH);
+    if (y1 - y0 < minCropH) y0 = Math.max(0, y1 - minCropH);
+  }
+
+  const width = Math.max(0.1, Math.min(1, x1 - x0));
+  const height = Math.max(0.1, Math.min(1, y1 - y0));
+  const cropped = width < 0.94 || height < 0.94;
+  return { x: x0, y: y0, width, height, cropped };
+}

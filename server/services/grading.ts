@@ -1,3 +1,8 @@
+import type {
+  DeductionReasonItem,
+  HandwritingGradingTraceSummary,
+  HandwritingLegibility,
+} from '../../shared/contracts/index.ts';
 import { db, nowIso, runInTransaction, safeJsonParse } from '../db.ts';
 import { assertExamItemOwned, HttpError } from './permissions.ts';
 import { recordQuestionAttempt } from './mastery.ts';
@@ -47,6 +52,12 @@ export interface GradeOutcome {
   subScores?: SubScoreOutcome[];
   knowledgeReviewMarkdown: string;
   visionUnsupported?: boolean;
+  recognizedAnswerMarkdown?: string;
+  recognitionLegibility?: HandwritingLegibility;
+  recognitionWarnings?: string[];
+  deductionReasons?: DeductionReasonItem[];
+  gradingTraceId?: string;
+  gradingMeta?: HandwritingGradingTraceSummary;
 }
 
 /**
@@ -165,17 +176,57 @@ export function validateSubjectiveGradePayload(params: {
     });
   }
 
+  // Enforce mathematical consistency between rubric point sum and final earnedScore
+  let finalEarned = parsedEarned;
+  if (rubric.length > 0) {
+    const sumMax = Math.round(rubric.reduce((acc, r) => acc + r.max, 0) * 2) / 2;
+    const sumEarned = Math.round(rubric.reduce((acc, r) => acc + r.earned, 0) * 2) / 2;
+    if (Math.abs(sumMax - maxScore) <= 0.5 && Math.abs(sumEarned - parsedEarned) > 0.01) {
+      finalEarned = Math.max(0, Math.min(maxScore, sumEarned));
+    }
+  }
+
+  const deductionReasons: DeductionReasonItem[] = [];
+  if (Array.isArray(obj.deductionReasons)) {
+    for (const rawItem of obj.deductionReasons) {
+      if (!rawItem || typeof rawItem !== 'object') continue;
+      const d = rawItem as Record<string, unknown>;
+      const reason = typeof d.reason === 'string' ? d.reason.trim() : '';
+      if (!reason) continue;
+      const rawType = String(d.errorType || 'other');
+      const errorType: DeductionReasonItem['errorType'] =
+        rawType === 'calculation_error' ||
+        rawType === 'conceptual_error' ||
+        rawType === 'missing_point' ||
+        rawType === 'recognition_uncertain'
+          ? rawType
+          : 'other';
+      const deducted = parseStrictScore(d.deducted, 0, maxScore) ?? 0;
+      deductionReasons.push({
+        point: typeof d.point === 'string' && d.point.trim() ? d.point.trim() : '扣分项',
+        errorType,
+        deducted,
+        reason,
+      });
+    }
+  }
+
   const isCorrect =
-    typeof obj.isCorrect === 'boolean' ? obj.isCorrect : parsedEarned >= maxScore * passThresholdRatio;
+    finalEarned !== parsedEarned
+      ? finalEarned >= maxScore * passThresholdRatio
+      : typeof obj.isCorrect === 'boolean'
+        ? obj.isCorrect
+        : finalEarned >= maxScore * passThresholdRatio;
 
   return {
     gradingStatus: 'graded',
     failureCategory: 'none',
     isCorrect,
-    earnedScore: parsedEarned,
+    earnedScore: finalEarned,
     maxScore,
     aiFeedbackMarkdown: feedback,
     rubricBreakdown: rubric,
+    ...(deductionReasons.length > 0 ? { deductionReasons } : {}),
     knowledgeReviewMarkdown:
       typeof obj.knowledgeReviewMarkdown === 'string' && obj.knowledgeReviewMarkdown.trim()
         ? obj.knowledgeReviewMarkdown.trim()

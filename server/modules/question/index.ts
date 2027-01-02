@@ -13,6 +13,14 @@ export {
   updateKnowledgePointStats,
 } from './grading.service.ts';
 export {
+  gradeHandwritingTwoStage,
+  inspectImageDataUrl,
+  selectHandwritingThinkingProfile,
+  resolveHandwritingVisionTarget,
+  listHandwritingGradingTracesForUser,
+  linkHandwritingTraceToAttempt,
+} from './handwritingGrading.service.ts';
+export {
   listQuestionsForUser,
   generateTargetedQuestions,
   generateQuestionDiagram,

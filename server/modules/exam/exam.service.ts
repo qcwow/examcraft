@@ -1586,6 +1586,8 @@ async function runExamGradingPipeline(params: {
               subAnswers,
               signal,
               timeoutMs: itemTimeoutMs,
+              examId,
+              examItemId: String(r.item_id),
             }),
           itemTimeoutMs,
           `单题 AI 阅卷超时（>${Math.max(1, Math.round(itemTimeoutMs / 1000))}s），已取消底层请求并转为待批改`
@@ -1979,6 +1981,8 @@ export async function regradeExamPendingItemsForUser(
               subAnswers,
               signal,
               timeoutMs: itemTimeoutMs,
+              examId,
+              examItemId: String(r.item_id),
             }),
           itemTimeoutMs,
           `重试 AI 批改超时（>${Math.max(1, Math.round(itemTimeoutMs / 1000))}s），已取消底层请求并保持待批改状态`

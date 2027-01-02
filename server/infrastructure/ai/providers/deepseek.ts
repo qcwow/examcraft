@@ -24,8 +24,10 @@ export function normalizeChatEndpoint(baseUrl: string): string {
 }
 
 export function supportsVisionModel(modelName?: string): boolean {
-  const m = (modelName || getAISettings().modelName || '').toLowerCase();
-  if (m.trim() === 'deepseek-flash') return true;
+  const m = (modelName || getAISettings().modelName || '').toLowerCase().trim();
+  if (!m) return false;
+  // DeepSeek text/reasoning models do NOT natively accept image_url unless explicitly verified by real probe
+  if (/^deepseek-(chat|reasoner|flash|r1|v3)/i.test(m)) return false;
   return /gpt-4o|gpt-4\.1|gpt-4-vision|gpt-5|claude-3|claude-4|gemini|qwen.*vl|qwen2\.5-vl|glm-4v|internvl|llava|pixtral|doubao.*vision|moonshot.*vision|vision/i.test(
     m
   );

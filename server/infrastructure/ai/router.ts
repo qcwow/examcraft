@@ -10,7 +10,14 @@ import {
   type AiUsageContext,
   type RecordedUsageSummary,
 } from './metering.ts';
-import { getAiRoutingConfig, getProviderRowById, isProviderReady, resolveProviderRuntime } from './providerConfig.ts';
+import {
+  getAiRoutingConfig,
+  getProviderRowById,
+  isProviderReady,
+  isVisionUnsupportedError,
+  recordVisionCapabilityResult,
+  resolveProviderRuntime,
+} from './providerConfig.ts';
 import { deepseekProviderAdapter } from './providers/deepseek.ts';
 import { geminiProviderAdapter } from './providers/gemini.ts';
 import {
@@ -32,7 +39,7 @@ export interface UnifiedInvokeOptions {
   user?: AuthUser | null;
   providerId?: AiProviderId;
   modelName?: string;
-  purpose?: 'chat' | 'vision' | 'grading' | 'generate';
+  purpose?: 'chat' | 'vision' | 'grading' | 'handwriting_grade' | 'generate';
   overrideRuntime?: Partial<ResolvedProviderRuntime>;
   temperature?: number;
   maxTokens?: number;
@@ -489,33 +496,45 @@ export async function runProviderDiagnostic(params: {
   }
 
   if (params.testType === 'vision') {
-    const res = await invokeUnifiedChat(
-      [
+    try {
+      const res = await invokeUnifiedChat(
+        [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: '这是一张测试图片，请用一句话回复你是否成功接收到了图片（以及大致颜色）。' },
+              { type: 'image_url', image_url: { url: TINY_TEST_PNG_DATA_URL } },
+            ],
+          },
+        ],
         {
-          role: 'user',
-          content: [
-            { type: 'text', text: '这是一张测试图片，请用一句话回复你是否成功接收到了图片（以及大致颜色）。' },
-            { type: 'image_url', image_url: { url: TINY_TEST_PNG_DATA_URL } },
-          ],
-        },
-      ],
-      {
-        overrideRuntime: runtime,
-        maxTokens: 2048,
-        temperature: 0,
-        timeoutMs: 60000,
-        usageContext: { feature: 'connection_test', skipQuotaCheck: true },
-      }
-    );
-    return {
-      ok: true,
-      testType: 'vision',
-      providerId: runtime.providerId,
-      model: res.model,
-      latencyMs: Date.now() - started,
-      reply: res.content,
-      usage: res.usage,
-    };
+          overrideRuntime: runtime,
+          maxTokens: 2048,
+          temperature: 0,
+          timeoutMs: 60000,
+          usageContext: { feature: 'connection_test', skipQuotaCheck: true },
+        }
+      );
+      recordVisionCapabilityResult(runtime.providerId, runtime.modelName, 'verified', '管理员视觉连通性探针验证通过');
+      return {
+        ok: true,
+        testType: 'vision',
+        providerId: runtime.providerId,
+        model: res.model,
+        latencyMs: Date.now() - started,
+        reply: res.content,
+        usage: res.usage,
+      };
+    } catch (err) {
+      const msg = (err as Error)?.message || '视觉验证失败';
+      recordVisionCapabilityResult(
+        runtime.providerId,
+        runtime.modelName,
+        isVisionUnsupportedError(msg) ? 'unsupported' : 'error',
+        msg
+      );
+      throw err;
+    }
   }
 
   // Tool calling test

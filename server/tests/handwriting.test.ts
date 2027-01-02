@@ -181,23 +181,34 @@ before(async () => {
       } catch {
         mockAiState.lastBody = null;
       }
+      const rawReqText = JSON.stringify(mockAiState.lastBody || {});
+      const isStage1 = rawReqText.includes('高精度手写答卷视觉识别专家');
       const content =
         mockAiState.mode === 'unreadable'
           ? JSON.stringify({
               unreadable: true,
               unreadableReason: '图片过于模糊，手写公式无法辨认',
             })
-          : JSON.stringify({
-              isCorrect: true,
-              earnedScore: 9,
-              maxScore: 10,
-              rubricBreakdown: [
-                { point: '写出子网划分公式', earned: 5, max: 5, comment: '第1页手写公式完整' },
-                { point: '写出最终主机范围', earned: 4, max: 5, comment: '第2页结论准确' },
-              ],
-              feedbackMarkdown: '手写步骤清晰，结合文字与多页答卷推导正确。',
-              knowledgeReviewMarkdown: '复习 CIDR 子网掩码与广播地址计算。',
-            });
+          : isStage1
+            ? JSON.stringify({
+                legibility: 'clear',
+                isBlank: false,
+                pages: [{ pageNo: 1, contentType: 'math', transcribedMarkdown: '借用2位主机位，子网掩码 255.255.255.192', illegibleSpans: [] }],
+                combinedTranscriptMarkdown: '借用2位主机位，子网掩码 255.255.255.192，4个可用子网',
+                unreadableRatio: 0,
+                warnings: [],
+              })
+            : JSON.stringify({
+                isCorrect: true,
+                earnedScore: 9,
+                maxScore: 10,
+                rubricBreakdown: [
+                  { point: '写出子网划分公式', earned: 5, max: 5, comment: '第1页手写公式完整' },
+                  { point: '写出最终主机范围', earned: 4, max: 5, comment: '第2页结论准确' },
+                ],
+                feedbackMarkdown: '手写步骤清晰，结合文字与多页答卷推导正确。',
+                knowledgeReviewMarkdown: '复习 CIDR 子网掩码与广播地址计算。',
+              });
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(
         JSON.stringify({
@@ -783,6 +794,7 @@ describe('4. Multi-Page Handwriting + Photo Vision Grading & Safe Pending Fallba
       apiBaseUrl: mockAiUrl,
       apiKey: 'sk-mock-vision-key',
       defaultModel: 'gpt-4o',
+      supportsVision: true,
     });
     updateAdminProviderConfig('gemini', { enabled: false });
 

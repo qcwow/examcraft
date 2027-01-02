@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { requireAuthUser } from '../../services/permissions.ts';
+import { listHandwritingGradingTracesForUser } from '../question/index.ts';
 import {
   createHandwritingSnapshotForUser,
   deleteHandwritingDocForUser,
@@ -100,6 +101,22 @@ router.get('/snapshots', (req, res, next) => {
       snapshots: listHandwritingSnapshotsForUser(user, {
         questionId: q.questionId,
         examId: q.examId,
+        examItemId: q.examItemId,
+        limit: q.limit ? Number(q.limit) : undefined,
+      }),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/grading-traces', (req, res, next) => {
+  try {
+    const user = requireAuthUser(req);
+    const q = req.query as Record<string, string | undefined>;
+    res.json({
+      traces: listHandwritingGradingTracesForUser(user.id, {
+        questionId: q.questionId,
         examItemId: q.examItemId,
         limit: q.limit ? Number(q.limit) : undefined,
       }),

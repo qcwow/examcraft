@@ -17,6 +17,8 @@ export type AiFeatureKey =
   | 'question_diagram'
   | 'mock_exam_generate'
   | 'subjective_grade'
+  | 'handwriting_recognize'
+  | 'handwriting_grade'
   | 'exam_grade'
   | 'mistake_variant'
   | 'skim_hint'
@@ -54,6 +56,8 @@ export const AI_FEATURE_LABELS: Record<string, string> = {
   question_diagram: 'AI 题目图解生成',
   mock_exam_generate: 'AI 生成模拟卷',
   subjective_grade: 'AI 主观题批改',
+  handwriting_recognize: '手写答卷视觉识别',
+  handwriting_grade: '手写答卷推理评分',
   exam_grade: 'AI 整卷批改与诊断',
   mistake_variant: 'AI 错题变式',
   skim_hint: 'AI 看刷渐进提示',

@@ -316,7 +316,7 @@ function isGeminiReasoningModel(modelName: string): boolean {
   );
 }
 
-function buildGeminiThinkingConfig(
+export function buildGeminiThinkingConfig(
   modelName: string,
   thinking?: UnifiedProviderRequest['thinking']
 ): Record<string, unknown> | undefined {
@@ -462,15 +462,22 @@ export const geminiProviderAdapter: AiProviderAdapter = {
     );
 
     let rawText = await response.text();
-    // Graceful degradation when a Gemini model does not support responseMimeType=application/json
+    // Graceful degradation when a Gemini model does not support responseMimeType=application/json or thinkingConfig
     if (
       !response.ok &&
-      req.jsonMode &&
       response.status === 400 &&
-      /response_mime_type|responseMimeType|json mode|unsupported|mime/i.test(rawText)
+      ((req.jsonMode && /response_mime_type|responseMimeType|json mode|unsupported|mime/i.test(rawText)) ||
+        /thinkingConfig|thinking_config|thinkingLevel|thinking_level|thinkingBudget|thinking_budget/i.test(rawText))
     ) {
       const genCfg = body.generationConfig as Record<string, unknown> | undefined;
-      if (genCfg) delete genCfg.responseMimeType;
+      if (genCfg) {
+        if (/response_mime_type|responseMimeType|json mode|mime/i.test(rawText)) {
+          delete genCfg.responseMimeType;
+        }
+        if (/thinkingConfig|thinking_config|thinkingLevel|thinking_level|thinkingBudget|thinking_budget/i.test(rawText)) {
+          delete genCfg.thinkingConfig;
+        }
+      }
       const retryRes = await fetchGeminiWithRetry(
         url,
         () => ({

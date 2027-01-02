@@ -73,6 +73,9 @@ export interface AiRoutingConfig {
   defaultVisionModel: string;
   defaultGradingProvider: AiProviderId;
   defaultGradingModel: string;
+  defaultHandwritingGradeProvider?: AiProviderId;
+  defaultHandwritingGradeModel?: string;
+  handwritingThinkingMode?: 'auto' | 'medium' | 'high';
   defaultGenerateProvider: AiProviderId;
   defaultGenerateModel: string;
   allowAutoFallback: boolean;

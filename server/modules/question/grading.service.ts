@@ -16,6 +16,10 @@ import { loadQuestionMediaForAi } from '../../services/questionMedia.service.ts'
 import { recordQuestionAttempt, recomputeCourseMastery } from '../../services/mastery.ts';
 import { assertExamItemOwned, assertQuestionVisible, HttpError } from '../../services/permissions.ts';
 import {
+  gradeHandwritingTwoStage,
+  linkHandwritingTraceToAttempt,
+} from './handwritingGrading.service.ts';
+import {
   findCourseNameById,
   insertDrillExamAndItem,
   serializeQuestion,
@@ -89,6 +93,8 @@ export async function gradeSingleAnswer(params: {
   subAnswers?: Record<string, string>;
   signal?: AbortSignal;
   timeoutMs?: number;
+  examId?: string | null;
+  examItemId?: string | null;
 }): Promise<GradeOutcome> {
   const { question, userAnswer, maxScore, courseName, userImageData, userDiagramCode, subAnswers, signal, timeoutMs } = params;
   if (signal?.aborted) {
@@ -178,31 +184,37 @@ export async function gradeSingleAnswer(params: {
     };
   }
 
+  const parsedUserImages = parseUserAnswerImages(userImageData);
+
+  // Dedicated 2-stage vision recognition -> reasoning grading pipeline for ALL handwriting / photo answers!
+  if (parsedUserImages.length > 0) {
+    return gradeHandwritingTwoStage({
+      question,
+      studentImages: parsedUserImages,
+      userAnswer: effectiveLegacyText || trimmedAns,
+      userDiagramCode,
+      subAnswers: effectiveSubAnswers,
+      maxScore: safeMax,
+      courseName,
+      signal,
+      timeoutMs,
+      examId: params.examId,
+      examItemId: params.examItemId,
+    });
+  }
+
   const questionMediaImages = loadQuestionMediaForAi(question.id, {
     includeStem: true,
     includeReferenceAnswer: true,
     maxImages: 4,
   });
-  const parsedUserImages = parseUserAnswerImages(userImageData);
-  const hasAnyVisualInput = parsedUserImages.length > 0 || questionMediaImages.length > 0;
+  const hasAnyVisualInput = questionMediaImages.length > 0;
 
   // Check vision capability across configured providers (Gemini vision OR OpenAI-compatible vision model)
   const geminiRow = getProviderRowById('gemini');
   const hasGeminiVision = Boolean(geminiRow && geminiRow.enabled && geminiRow.supports_vision && isProviderReady(geminiRow));
   const defaultCfg = getAISettings();
   const defaultSupportsVision = supportsVisionModel(defaultCfg.modelName);
-
-  if (parsedUserImages.length > 0) {
-    if (!defaultSupportsVision && !hasGeminiVision) {
-      return makePendingOutcome({
-        maxScore: safeMax,
-        category: 'vision_unsupported',
-        error: `当前模型（${defaultCfg.modelName || '未配置'}）不支持图片视觉识别`,
-        fallbackReview: question.explanation,
-        visionUnsupported: true,
-      });
-    }
-  }
 
   function withPhoto(prompt: string) {
     if (!hasAnyVisualInput || (!defaultSupportsVision && !hasGeminiVision)) return prompt;
@@ -570,6 +582,15 @@ export async function gradeDrillQuestion(user: AuthUser, input: GradeDrillInput)
       attemptedAt,
     });
   });
+
+  if (result.gradingTraceId) {
+    linkHandwritingTraceToAttempt({
+      traceId: result.gradingTraceId,
+      userId,
+      examId,
+      examItemId,
+    });
+  }
 
   if (sourceMode === 'type_drill') {
     clearDrillDraftForQuestion(userId, question.courseId, question.id);

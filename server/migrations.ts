@@ -2526,6 +2526,66 @@ const MIGRATIONS: MigrationDef[] = [
       `);
     },
   },
+  {
+    version: '20270102_031_handwriting_grading_traces',
+    description:
+      'Create per-user handwriting_grading_traces audit table and ai_vision_capabilities real vision capability registry',
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS handwriting_grading_traces (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          course_id TEXT NOT NULL DEFAULT '',
+          question_id TEXT NOT NULL DEFAULT '',
+          exam_id TEXT DEFAULT NULL,
+          exam_item_id TEXT DEFAULT NULL,
+          attempt_id TEXT DEFAULT NULL,
+          provider TEXT NOT NULL DEFAULT '',
+          model TEXT NOT NULL DEFAULT '',
+          stage1_provider TEXT NOT NULL DEFAULT '',
+          stage1_model TEXT NOT NULL DEFAULT '',
+          stage2_provider TEXT NOT NULL DEFAULT '',
+          stage2_model TEXT NOT NULL DEFAULT '',
+          image_count INTEGER NOT NULL DEFAULT 0,
+          image_resolutions_json TEXT NOT NULL DEFAULT '[]',
+          thinking_config_json TEXT NOT NULL DEFAULT '{}',
+          prompt_tokens INTEGER DEFAULT NULL,
+          completion_tokens INTEGER DEFAULT NULL,
+          image_tokens INTEGER DEFAULT NULL,
+          thinking_tokens INTEGER DEFAULT NULL,
+          total_tokens INTEGER DEFAULT NULL,
+          duration_ms INTEGER NOT NULL DEFAULT 0,
+          stage1_duration_ms INTEGER NOT NULL DEFAULT 0,
+          stage2_duration_ms INTEGER NOT NULL DEFAULT 0,
+          estimated_cost REAL DEFAULT NULL,
+          currency TEXT NOT NULL DEFAULT 'CNY',
+          recognition_status TEXT NOT NULL DEFAULT 'skipped',
+          grading_status TEXT NOT NULL DEFAULT 'pending_grade',
+          legibility TEXT NOT NULL DEFAULT 'unknown',
+          error_code TEXT NOT NULL DEFAULT '',
+          error_message TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_hw_grade_traces_user_created
+          ON handwriting_grading_traces(user_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_hw_grade_traces_user_item
+          ON handwriting_grading_traces(user_id, exam_item_id);
+        CREATE INDEX IF NOT EXISTS idx_hw_grade_traces_user_q
+          ON handwriting_grading_traces(user_id, question_id, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS ai_vision_capabilities (
+          provider_id TEXT NOT NULL,
+          model_name TEXT NOT NULL,
+          status TEXT NOT NULL CHECK(status IN ('verified', 'unsupported', 'error')),
+          detail TEXT NOT NULL DEFAULT '',
+          last_checked_at TEXT NOT NULL,
+          PRIMARY KEY (provider_id, model_name)
+        );
+      `);
+    },
+  },
 ];
 
 export function runMigrations(db: DatabaseSync, dbPath: string, options?: { skipBackup?: boolean }): MigrationResult {

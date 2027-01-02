@@ -6,7 +6,8 @@ import type {
   HandwritingTextElement,
   PaperTemplateStyle,
 } from '../../../../shared/contracts/index.ts';
-import { isPageNonBlank } from './geometry.ts';
+import { computeAnswerExportCropRect, isPageNonBlank, type NormalizedCropRect } from './geometry.ts';
+export { computeAnswerExportCropRect, type NormalizedCropRect };
 
 export function drawPaperBackground(
   ctx: CanvasRenderingContext2D,
@@ -850,16 +851,20 @@ async function loadImageForExport(url: string): Promise<HTMLImageElement | null>
 /**
  * Exports all NON-BLANK formal answer sheet pages in exact page order into crisp HD data URLs
  * for AI vision grading (Chapter 12).
- * - Clean white background, gently faded guide lines, composited original diagram background, ZERO UI chrome.
- * - Strictly refuses to export `scratchpad` documents unless explicitly forced!
+ * - Clean white background, subtle faded guide lines, composited original diagram background, ZERO UI chrome.
+ * - Auto-crops excess blank margins with generous safe padding so fine subscripts, minus signs, decimal points,
+ *   formula edges, and UML labels render at maximum clarity!
+ * - Prefers lossless PNG (zero JPEG mosquito artifacts around ink) with high-quality JPEG fallback for huge drawings.
+ * - Strictly refuses to export `scratchpad` documents!
  */
 export async function exportAnswerDocToHdImages(
   doc: HandwritingDocument,
-  options?: { maxPages?: number; maxEdgePx?: number }
+  options?: { maxPages?: number; maxEdgePx?: number; autoCrop?: boolean }
 ): Promise<string[]> {
   if (doc.sheetKind !== 'answer') return [];
-  const maxPages = options?.maxPages ?? 5;
-  const maxEdgePx = options?.maxEdgePx ?? 1650;
+  const maxPages = options?.maxPages ?? 6;
+  const maxEdgePx = options?.maxEdgePx ?? 1920;
+  const autoCrop = options?.autoCrop !== false;
   const nonBlank = doc.pages
     .filter((p) => isPageNonBlank(p))
     .sort((a, b) => a.order - b.order)
@@ -867,44 +872,70 @@ export async function exportAnswerDocToHdImages(
 
   const outputs: string[] = [];
   for (const page of nonBlank) {
-    const scale = maxEdgePx / Math.max(page.width, page.height);
-    const outW = Math.max(600, Math.round(page.width * scale));
-    const outH = Math.max(600, Math.round(page.height * scale));
-    const canvas = document.createElement('canvas');
-    canvas.width = outW;
-    canvas.height = outH;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) continue;
+    const crop = autoCrop ? computeAnswerExportCropRect(page) : { x: 0, y: 0, width: 1, height: 1, cropped: false };
+    const cropLogicalW = Math.max(100, page.width * crop.width);
+    const cropLogicalH = Math.max(100, page.height * crop.height);
+
+    // Choose high-DPI scale so cropped region reaches crisp readability (at least 1.5x logical density, capped at maxEdgePx)
+    const desiredScale = Math.min(maxEdgePx / Math.max(cropLogicalW, cropLogicalH), 2.4);
+    const effectiveScale = Math.max(1.25, desiredScale);
+    const fullW = Math.round(page.width * effectiveScale);
+    const fullH = Math.round(page.height * effectiveScale);
+
+    const fullCanvas = document.createElement('canvas');
+    fullCanvas.width = fullW;
+    fullCanvas.height = fullH;
+    const fullCtx = fullCanvas.getContext('2d');
+    if (!fullCtx) continue;
 
     const bgImg = page.backgroundImageUrl ? await loadImageForExport(page.backgroundImageUrl) : null;
-    renderPageToContext(ctx, page, outW, outH, {
+    renderPageToContext(fullCtx, page, fullW, fullH, {
       darkPaper: false,
       exportMode: true,
       backgroundImage: bgImg,
     });
 
+    const sx = Math.max(0, Math.floor(crop.x * fullW));
+    const sy = Math.max(0, Math.floor(crop.y * fullH));
+    const sw = Math.max(320, Math.min(fullW - sx, Math.ceil(crop.width * fullW)));
+    const sh = Math.max(240, Math.min(fullH - sy, Math.ceil(crop.height * fullH)));
+
+    const footerPad = nonBlank.length > 1 || page.label ? 34 : 0;
+    const outCanvas = document.createElement('canvas');
+    outCanvas.width = sw;
+    outCanvas.height = sh + footerPad;
+    const outCtx = outCanvas.getContext('2d');
+    if (!outCtx) continue;
+
+    outCtx.fillStyle = '#ffffff';
+    outCtx.fillRect(0, 0, outCanvas.width, outCanvas.height);
+    outCtx.drawImage(fullCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
+
     // Subtle page footer tag for AI multi-page ordering clarity
-    if (nonBlank.length > 1 || page.label) {
-      ctx.save();
-      ctx.fillStyle = 'rgba(71, 85, 105, 0.72)';
-      ctx.font = `600 ${Math.round(outW * 0.015)}px -apple-system, BlinkMacSystemFont, sans-serif`;
-      ctx.textAlign = 'right';
-      ctx.fillText(
+    if (footerPad > 0) {
+      outCtx.save();
+      outCtx.fillStyle = 'rgba(71, 85, 105, 0.78)';
+      outCtx.font = `600 ${Math.max(14, Math.round(sw * 0.015))}px -apple-system, BlinkMacSystemFont, sans-serif`;
+      outCtx.textAlign = 'right';
+      outCtx.fillText(
         `${page.label ? `${page.label} · ` : ''}第 ${outputs.length + 1} / ${nonBlank.length} 页`,
-        outW - 24,
-        outH - 18
+        outCanvas.width - 20,
+        outCanvas.height - 10
       );
-      ctx.restore();
+      outCtx.restore();
     }
 
-    let dataUrl = '';
-    for (const q of [0.9, 0.8, 0.68]) {
-      const candidate = canvas.toDataURL('image/jpeg', q);
-      if (candidate.length < 950_000) {
+    // Prefer lossless PNG for razor-sharp thin ink, subscripts, minus signs & decimal points!
+    let dataUrl = outCanvas.toDataURL('image/png');
+    if (dataUrl.length > 1_350_000) {
+      for (const q of [0.94, 0.86, 0.76]) {
+        const candidate = outCanvas.toDataURL('image/jpeg', q);
+        if (candidate.length < 1_050_000) {
+          dataUrl = candidate;
+          break;
+        }
         dataUrl = candidate;
-        break;
       }
-      dataUrl = candidate;
     }
     if (dataUrl.startsWith('data:image/')) {
       outputs.push(dataUrl);

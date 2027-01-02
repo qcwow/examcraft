@@ -279,11 +279,80 @@ export const QuestionAnswerReviewPanel: React.FC<QuestionAnswerReviewPanelProps>
         />
       )}
 
+      {/* Normal Mode Only: Stage-1 Handwriting Recognition Transcript + Deduction Reason Breakdown */}
+      {!isSkim && gradeResult?.recognizedAnswerMarkdown && (
+        <div
+          data-testid="handwriting-recognized-box"
+          className="rounded-xl bg-slate-50 dark:bg-slate-900/70 p-3.5 border border-slate-200 dark:border-slate-700 space-y-2"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-bold text-slate-700 dark:text-slate-200">AI 识别出的手写内容</span>
+            <div className="flex items-center gap-1.5">
+              {gradeResult.recognitionLegibility && (
+                <span
+                  className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                    gradeResult.recognitionLegibility === 'clear'
+                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                      : gradeResult.recognitionLegibility === 'partial'
+                        ? 'bg-amber-50 text-amber-700 border border-amber-200'
+                        : 'bg-rose-50 text-rose-700 border border-rose-200'
+                  }`}
+                >
+                  {gradeResult.recognitionLegibility === 'clear'
+                    ? '字迹清晰'
+                    : gradeResult.recognitionLegibility === 'partial'
+                      ? '局部存疑'
+                      : gradeResult.recognitionLegibility === 'blank'
+                        ? '空白答题纸'
+                        : '模糊难辨'}
+                </span>
+              )}
+              {gradeResult.gradingMeta && (
+                <span className="text-[10px] text-slate-400 font-mono">
+                  {gradeResult.gradingMeta.model} · {(gradeResult.gradingMeta.durationMs / 1000).toFixed(1)}s
+                </span>
+              )}
+            </div>
+          </div>
+          <RichContent content={gradeResult.recognizedAnswerMarkdown} className={compact ? 'text-xs' : 'text-sm'} />
+          {gradeResult.recognitionWarnings && gradeResult.recognitionWarnings.length > 0 && (
+            <div className="rounded-lg bg-amber-50 border border-amber-200 px-2.5 py-1.5 text-[11px] text-amber-800">
+              识别提示：{gradeResult.recognitionWarnings.join('；')}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Normal Mode Only: Substantive AI Scoring Feedback (suppress redundant boilerplate on simple objective questions!) */}
       {!isSkim && rawAiFeedback && !isBoilerplateObjectiveFeedback && (
-        <div className="rounded-xl bg-white dark:bg-slate-900/90 p-3.5 border border-[#E5E7EB] dark:border-slate-700">
-          <div className="text-xs font-bold text-[#64748B] mb-1.5">AI 评分点评</div>
+        <div className="rounded-xl bg-white dark:bg-slate-900/90 p-3.5 border border-[#E5E7EB] dark:border-slate-700 space-y-2">
+          <div className="text-xs font-bold text-[#64748B]">AI 评分点评</div>
           <RichContent content={rawAiFeedback} className={compact ? 'text-xs' : 'text-sm'} />
+          {gradeResult?.deductionReasons && gradeResult.deductionReasons.length > 0 && (
+            <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-1">
+              <div className="text-[11px] font-bold text-rose-700 dark:text-rose-400">扣分原因分类</div>
+              {gradeResult.deductionReasons.map((d, i) => (
+                <div key={i} className="flex items-start gap-2 text-xs text-slate-700 dark:text-slate-300">
+                  <span className="shrink-0 rounded bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 px-1.5 py-0.5 text-[10px] font-semibold text-rose-700 dark:text-rose-300">
+                    {d.errorType === 'calculation_error'
+                      ? '计算失误'
+                      : d.errorType === 'conceptual_error'
+                        ? '概念错误'
+                        : d.errorType === 'missing_point'
+                          ? '遗漏要点'
+                          : d.errorType === 'recognition_uncertain'
+                            ? '识别存疑'
+                            : '其他扣分'}
+                    {d.deducted > 0 ? ` -${d.deducted}` : ''}
+                  </span>
+                  <span>
+                    <strong>{d.point}：</strong>
+                    {d.reason}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
