@@ -24,6 +24,7 @@ import { assertCourseAccess, assertCourseManage } from '../../services/coursePer
 import { invalidatePastPaperAuditCacheByTemplate } from '../../services/pastPaperCacheInvalidator.ts';
 import { HttpError } from '../../services/permissions.ts';
 import { getQuestionMediaMap } from '../../services/questionMedia.service.ts';
+import { normalizeStructuredTables } from '../../services/questionTableQuality.ts';
 import {
   analyzeNumberingContinuity,
   buildSkipMatchKey,
@@ -245,6 +246,8 @@ export function getPastPaperReviewWorkbenchForAdmin(
         sourceBasis: String(qr.source_basis || ''),
         commonMistake: String(qr.common_mistake || ''),
         subQuestions: safeJsonParse(String(qr.sub_questions_json || '[]'), []),
+        structuredTables: normalizeStructuredTables(safeJsonParse(String(qr.structured_tables_json || '[]'), [])),
+        paperSectionLabel: String(qr.paper_section_label || ''),
         referenceDiagramCode: String(qr.reference_diagram_code || ''),
         needsImage: Number(qr.needs_image || 0) === 1,
         media: mediaMap.get(qid) || [],

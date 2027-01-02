@@ -3,17 +3,20 @@ import type {
   ImportAnswerSource,
   ImportDualVerifyInfo,
   ImportDuplicateInfo,
+  ImportExtractionMeta,
   ImportMediaRef,
   ImportPublishMode,
   ImportRecommendedKp,
   ImportSubQuestionItem,
   QuestionType,
+  StructuredTableSpec,
 } from '../../../shared/contracts/index.ts';
 import { db, nowIso, runInTransaction, safeJsonParse, uid } from '../../db.ts';
 import { computeStemHash } from '../../services/bankHealth.ts';
 import { HttpError } from '../../services/permissions.ts';
 import { attachMaterialMediaToQuestion } from '../../services/questionMedia.service.ts';
 import { computeQuestionFingerprint } from '../../services/questionQuality.ts';
+import { normalizeStructuredTables } from '../../services/questionTableQuality.ts';
 import { analyzeQuestionDuplicate } from './importDedupe.service.ts';
 import { checkQuestionNumberContinuity } from './importExtractor.service.ts';
 import { normalizeTrueFalseAnswer, validateImportItemForPublish } from './importValidation.service.ts';
@@ -193,9 +196,14 @@ export function publishImportJobItemsByAdmin(params: {
       const mediaItems = safeJsonParse<ImportMediaRef[]>(String(row.media_items_json || '[]'), []);
       const answerMediaItems = safeJsonParse<ImportMediaRef[]>(String(row.answer_media_items_json || '[]'), []);
       const subQuestions = safeJsonParse<ImportSubQuestionItem[]>(String(row.sub_questions_json || '[]'), []);
+      const structuredTables = normalizeStructuredTables(
+        safeJsonParse<StructuredTableSpec[]>(String(row.structured_tables_json || '[]'), [])
+      );
+      const paperSectionLabel = String(row.paper_section_label || row.section_title || '').trim();
       const rubric = safeJsonParse<string[]>(String(row.scoring_rubric_json || '[]'), []);
       const needsImage = Number(row.needs_image || 0) === 1;
       const aiVerify = safeJsonParse<ImportDualVerifyInfo>(String(row.ai_verify_json || '{}'), { status: 'not_run' });
+      const extractionMeta = safeJsonParse<ImportExtractionMeta>(String(row.extraction_meta_json || '{}'), {});
       const dup = safeJsonParse<ImportDuplicateInfo>(String(row.duplicate_json || '{}'), {
         kind: 'none',
         similarityScore: 0,
@@ -254,12 +262,14 @@ export function publishImportJobItemsByAdmin(params: {
         explanation,
         sharedMaterial: sharedMat,
         subQuestions,
+        structuredTables,
         scoringRubric: rubric,
         needsImage,
         mediaItems,
         answerMediaItems,
         duplicate: effectiveDup,
         aiVerify,
+        extractionMeta,
         status: String(row.status || ''),
         isBatchPublish,
       });
@@ -343,23 +353,24 @@ export function publishImportJobItemsByAdmin(params: {
 
         db.prepare(`
           INSERT INTO questions (
-            id, course_id, chapter_id, type, difficulty, stem, options_json, answer, explanation,
+            id, course_id, chapter_id, type, paper_section_label, difficulty, stem, options_json, answer, explanation,
             knowledge_points_json, source, is_ai_generated, verified_status, verify_note, quality_status,
             visibility, owner_user_id, creator_user_id, share_status, share_reviewed_by, share_review_note,
             generation_model, stem_hash, normalized_fingerprint, needs_image, image_review_status,
-            sub_questions_json, rubric_json, source_basis, source_page, source_question_no, source_job_id, created_at
+            sub_questions_json, structured_tables_json, rubric_json, source_basis, source_page, source_question_no, source_job_id, created_at
           ) VALUES (
-            ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
             ?, ?, ?, ?, ?, ?,
             'public', NULL, ?, 'approved', ?, ?,
             ?, ?, ?, ?, ?,
-            ?, ?, ?, ?, ?, ?, ?
+            ?, ?, ?, ?, ?, ?, ?, ?
           )
         `).run(
           finalQuestionId,
           courseId,
           row.chapter_id ? String(row.chapter_id) : null,
           qType,
+          paperSectionLabel,
           String(row.difficulty || 'medium'),
           finalStem,
           JSON.stringify(options),
@@ -381,8 +392,9 @@ export function publishImportJobItemsByAdmin(params: {
           stemHash,
           fingerprint,
           0,
-          mediaItems.length > 0 ? 'has_media' : 'none',
+          mediaItems.length > 0 ? 'verified' : 'none',
           JSON.stringify(subQuestions),
+          JSON.stringify(structuredTables),
           JSON.stringify(rubric),
           sourceBasisText,
           row.source_page ? Number(row.source_page) : null,
@@ -391,17 +403,47 @@ export function publishImportJobItemsByAdmin(params: {
           now
         );
 
-        // Attach confirmed media assets to the newly published public question (strictly public copy)
+        // Attach confirmed media assets to the newly published public question (preserving ALL metadata:
+        // role, optionKey, subQuestionId, sortOrder, displayPosition, bbox, sourcePage, sourceQuestionNo, sourceFile!)
         const allAttachedMedia = [...mediaItems, ...answerMediaItems];
-        for (const m of allAttachedMedia) {
+        const materialIdToPublicMedia = new Map<string, { id: string; url: string }>();
+        for (let mi = 0; mi < allAttachedMedia.length; mi++) {
+          const m = allAttachedMedia[mi];
           if (m.materialMediaId) {
-            attachMaterialMediaToQuestion({
+            const attached = attachMaterialMediaToQuestion({
               uploadedByUserId: admin.id,
               questionId: finalQuestionId,
               materialMediaId: m.materialMediaId,
               role: m.role || 'stem',
+              optionKey: m.optionKey,
+              subQuestionId: m.subQuestionId,
+              sortOrder: m.sortOrder !== undefined ? m.sortOrder : mi,
+              displayPosition: m.displayPosition,
               caption: m.caption || '',
+              sourceQuestionNo: rawNumber,
+              sourceFile: m.sourceFile || paperName || undefined,
+              bbox: m.bbox ?? null,
             });
+            materialIdToPublicMedia.set(m.materialMediaId, { id: attached.id, url: attached.url });
+          }
+        }
+
+        // Remap any structuredTables fallbackMediaId from staging material_media -> newly published public question_media
+        if (structuredTables.length > 0 && materialIdToPublicMedia.size > 0) {
+          let remapped = false;
+          const nextTables = structuredTables.map((tbl) => {
+            if (tbl.fallbackMediaId && materialIdToPublicMedia.has(tbl.fallbackMediaId)) {
+              const pub = materialIdToPublicMedia.get(tbl.fallbackMediaId)!;
+              remapped = true;
+              return { ...tbl, fallbackMediaId: pub.id, fallbackImageUrl: pub.url };
+            }
+            return tbl;
+          });
+          if (remapped) {
+            db.prepare('UPDATE questions SET structured_tables_json = ? WHERE id = ?').run(
+              JSON.stringify(nextTables),
+              finalQuestionId
+            );
           }
         }
 
@@ -768,12 +810,16 @@ export function publishImportJobItemsByAdmin(params: {
             explanation: String(r.explanation || ''),
             sharedMaterial: String(r.shared_material || ''),
             subQuestions: safeJsonParse<ImportSubQuestionItem[]>(String(r.sub_questions_json || '[]'), []),
+            structuredTables: normalizeStructuredTables(
+              safeJsonParse<StructuredTableSpec[]>(String(r.structured_tables_json || '[]'), [])
+            ),
             scoringRubric: safeJsonParse<string[]>(String(r.scoring_rubric_json || '[]'), []),
             needsImage: Number(r.needs_image || 0) === 1,
             mediaItems: media,
             answerMediaItems: ansMedia,
             duplicate: d,
             aiVerify: aiV,
+            extractionMeta: safeJsonParse<ImportExtractionMeta>(String(r.extraction_meta_json || '{}'), {}),
             status: st,
           });
           if (!vCheck.valid) blockedCount += 1;

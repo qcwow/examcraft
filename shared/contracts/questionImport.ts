@@ -1,4 +1,10 @@
-import type { QuestionDifficulty, QuestionType } from './question.ts';
+import type {
+  QuestionDifficulty,
+  QuestionMediaDisplayPosition,
+  QuestionMediaRole,
+  QuestionType,
+  StructuredTableSpec,
+} from './question.ts';
 
 export type ImportEntryMode = 'file' | 'image' | 'text' | 'manual' | 'material';
 
@@ -72,14 +78,30 @@ export interface ImportRecommendedKp {
 export interface ImportMediaRef {
   id: string;
   url: string;
-  role: 'stem' | 'option' | 'sub_question' | 'explanation' | 'reference_answer';
+  role: QuestionMediaRole;
+  optionKey?: string;
+  subQuestionId?: string;
+  sortOrder?: number;
+  displayPosition?: QuestionMediaDisplayPosition;
   caption: string;
   pageNumber?: number | null;
+  sourceFile?: string;
+  bbox?: ImportNormalizedBbox | null;
   materialMediaId?: string | null;
   sourceKind?: 'original' | 'ai_redrawn';
 }
 
 export type ImportNormalizedBbox = [number, number, number, number];
+
+export interface ImportVisualRegionRef {
+  role: QuestionMediaRole;
+  caption?: string;
+  pageNumber?: number | null;
+  bbox: ImportNormalizedBbox;
+  optionKey?: string;
+  subQuestionId?: string;
+  isTable?: boolean;
+}
 
 export interface ImportExtractionMeta {
   engine?: string;
@@ -94,7 +116,17 @@ export interface ImportExtractionMeta {
   sourceBbox?: ImportNormalizedBbox | null;
   /** Necessary figure/diagram region in source image/page, normalized [x, y, width, height] in 0..1000 */
   figureBbox?: ImportNormalizedBbox | null;
+  /** Multiple figure/table/option/material/answer regions (including cross-page regions) */
+  visualRegions?: ImportVisualRegionRef[];
   figureHasUnremovableAnnotations?: boolean;
+  /** True when the question contains a complex/merged-cell table */
+  hasComplexTable?: boolean;
+  /** True when OCR/PDF text extraction flattened a table into continuous text */
+  tableFlattenedSuspected?: boolean;
+  /** True when an answer/solution image appears mixed into question stem media */
+  answerImageLeakSuspected?: boolean;
+  layoutAnalysisReason?: string;
+  qualityFlags?: string[];
   /** Candidate answer clue detected from teacher ticks/circles/underlines (NEVER blindly trusted as official answer) */
   candidateAnswerEvidence?: string;
   /** Cleaned teacher notes / slide annotations removed from clean stem/options */
@@ -214,6 +246,7 @@ export interface QuestionImportDraftItem {
   rawNumber: string;
   sortOrder: number;
   type: QuestionType;
+  paperSectionLabel?: string;
   customTypeLabel?: string;
   stem: string;
   options: string[];
@@ -223,6 +256,7 @@ export interface QuestionImportDraftItem {
   explanation: string;
   scoringRubric: string[];
   subQuestions: ImportSubQuestionItem[];
+  structuredTables?: StructuredTableSpec[];
   sharedMaterial: string;
   difficulty: QuestionDifficulty;
   chapterId: string | null;

@@ -1,6 +1,7 @@
 import { nowIso, safeJsonParse } from '../../db.ts';
 import { assertMistakeOwned } from '../../services/permissions.ts';
 import { getQuestionMediaMap } from '../../services/questionMedia.service.ts';
+import { normalizeStructuredTables } from '../../services/questionTableQuality.ts';
 import { queryMistakeRowsForUser, updateMistakeRecordRow } from './mistakes.repository.ts';
 
 export interface ListMistakesFilter {
@@ -55,6 +56,8 @@ export function listMistakesForUser(userId: string, courseId: string, filter?: L
       explanation: String(r.explanation || ''),
       knowledgePoints: safeJsonParse<string[]>(String(r.knowledge_points_json || '[]'), []),
       subQuestions: safeJsonParse(String(r.sub_questions_json || '[]'), []),
+      structuredTables: normalizeStructuredTables(safeJsonParse(String(r.structured_tables_json || '[]'), [])),
+      paperSectionLabel: String(r.paper_section_label || ''),
       verifiedStatus: String(r.verified_status || 'unverified'),
       verifyNote: String(r.verify_note || ''),
       media: mediaMap.get(String(r.question_id)) || [],

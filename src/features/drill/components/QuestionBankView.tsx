@@ -24,6 +24,7 @@ import { drillApi } from '../api';
 import { RichContent } from '../../../components/RichContent';
 import { truncateMarkdownSafely } from '../../../shared/utils/mermaidUtils';
 import { AdminQuestionMediaManager, MissingImageNotice, QuestionMedia } from '../../../shared/components/QuestionMedia';
+import { StructuredTableRenderer } from '../../../shared/components/StructuredTableRenderer';
 import {
   QUESTION_TYPE_META,
   type AuthUser,
@@ -459,9 +460,16 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({
                 {/* Stem preview */}
                 <div className="text-sm text-slate-800 leading-relaxed">
                   <RichContent content={expanded ? q.stem : truncateMarkdownSafely(q.stem, 260)} />
-                  <QuestionMedia media={q.media} role={['stem', 'option', 'sub_question']} compact />
+                  <StructuredTableRenderer tables={q.structuredTables} readOnly showAnswers={expanded} compact />
+                  <QuestionMedia media={q.media} role={['shared_material', 'stem', 'option', 'sub_question']} compact />
                   {q.needsImage &&
-                    !(q.media || []).some((m) => m.role === 'stem' || m.role === 'option' || m.role === 'sub_question') && (
+                    !(q.media || []).some(
+                      (m) =>
+                        m.role === 'stem' ||
+                        m.role === 'option' ||
+                        m.role === 'sub_question' ||
+                        m.role === 'shared_material'
+                    ) && (
                       <MissingImageNotice reason={q.missingImageReason} />
                     )}
                 </div>

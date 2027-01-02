@@ -93,6 +93,7 @@ import {
 } from '../types';
 import { RichContent } from './RichContent';
 import { MissingImageNotice, QuestionMedia } from '../shared/components/QuestionMedia';
+import { StructuredTableRenderer } from '../shared/components/StructuredTableRenderer';
 import { AnswerPhoto } from './AnswerMedia';
 import {
   HandwritingAnswerBar,
@@ -2592,10 +2593,32 @@ export const DrillView: React.FC<DrillViewProps> = ({
 
                 {/* Stem (Tablet-friendly 17–18px reading size & 1.65 line-height) */}
                 <div className="text-[17px] sm:text-[18px] leading-[1.65]">
+                  {currentQ.paperSectionLabel && (
+                    <div className="mb-1 text-[11px] font-semibold text-slate-400">
+                      原卷大题：{currentQ.paperSectionLabel}
+                    </div>
+                  )}
                   <RichContent content={currentQ.stem} />
-                  <QuestionMedia media={currentQ.media} role={['stem', 'sub_question']} />
+                  <StructuredTableRenderer
+                    tables={currentQ.structuredTables}
+                    rawAnswerValue={currentAns}
+                    onChangeAnswerValue={
+                      !isSkimMode && currentQ.type === 'fill_blank'
+                        ? (nextVal) => updateDraftAnswer(currentQ.id, nextVal)
+                        : undefined
+                    }
+                    readOnly={isSkimMode || Boolean(currentRes)}
+                    showAnswers={Boolean(currentRes) || (isSkimMode && skim.currentStage >= 3)}
+                  />
+                  <QuestionMedia media={currentQ.media} role={['shared_material', 'stem', 'sub_question']} />
                   {currentQ.needsImage &&
-                    !(currentQ.media || []).some((m) => m.role === 'stem' || m.role === 'option' || m.role === 'sub_question') && (
+                    !(currentQ.media || []).some(
+                      (m) =>
+                        m.role === 'stem' ||
+                        m.role === 'option' ||
+                        m.role === 'sub_question' ||
+                        m.role === 'shared_material'
+                    ) && (
                       <MissingImageNotice
                         reason={currentQ.missingImageReason}
                         onSkip={() => {

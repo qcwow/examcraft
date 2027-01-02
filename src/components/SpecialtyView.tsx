@@ -40,6 +40,7 @@ import {
 } from '../features/ai-agent';
 import { MaterialSubScoresView } from './MaterialAnalysisSection';
 import { MissingImageNotice, QuestionMedia } from '../shared/components/QuestionMedia';
+import { StructuredTableRenderer } from '../shared/components/StructuredTableRenderer';
 
 interface SpecialtyModule {
   id: string;
@@ -765,15 +766,30 @@ export const SpecialtyView: React.FC<SpecialtyViewProps> = ({ userId = 'anon', c
                           )}
 
                           <RichContent content={currentQ.stem} />
+                          <StructuredTableRenderer
+                            tables={currentQ.structuredTables}
+                            rawAnswerValue={userAnswer}
+                            onChangeAnswerValue={
+                              !gradeRes && currentQ.type === 'fill_blank'
+                                ? (nextVal) => setUserAnswer(nextVal)
+                                : undefined
+                            }
+                            readOnly={Boolean(gradeRes)}
+                            showAnswers={Boolean(gradeRes)}
+                          />
 
                           <QuestionMedia
                             media={currentQ.media}
-                            role={['stem', 'sub_question']}
+                            role={['shared_material', 'stem', 'sub_question']}
                             hideAnswerMedia={!gradeRes}
                           />
                           {currentQ.needsImage &&
                             !(currentQ.media || []).some(
-                              (m) => m.role === 'stem' || m.role === 'option' || m.role === 'sub_question'
+                              (m) =>
+                                m.role === 'stem' ||
+                                m.role === 'option' ||
+                                m.role === 'sub_question' ||
+                                m.role === 'shared_material'
                             ) && (
                               <MissingImageNotice
                                 reason={currentQ.missingImageReason}

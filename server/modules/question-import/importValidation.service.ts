@@ -3,14 +3,25 @@ import type {
   ImportAnswerSource,
   ImportDualVerifyInfo,
   ImportDuplicateInfo,
+  ImportExtractionMeta,
   ImportMediaRef,
   ImportRecommendedKp,
   ImportSubQuestionItem,
   QuestionType,
+  StructuredTableSpec,
 } from '../../../shared/contracts/index.ts';
 import { db } from '../../db.ts';
 import { inspectChoiceQuestion } from '../../services/choiceOptionQuality.ts';
-import { resolveSafeMediaAbsolutePath } from '../../services/questionMedia.service.ts';
+import {
+  assessQuestionImageDependency,
+  inspectImageBuffer,
+  resolveSafeMediaAbsolutePath,
+} from '../../services/questionMedia.service.ts';
+import {
+  detectFlattenedTableAnomaly,
+  inspectQuestionMediaQuality,
+  normalizeStructuredTables,
+} from '../../services/questionTableQuality.ts';
 
 export const CHOICE_QUESTION_TYPES = new Set<QuestionType>(['single_choice', 'multiple_choice']);
 export const SUBJECTIVE_QUESTION_TYPES = new Set<QuestionType>([
@@ -128,6 +139,13 @@ export function validateReferencedMediaAssets(
         const abs = resolveSafeMediaAbsolutePath(String(row.storage_path || ''));
         if (!fs.existsSync(abs)) {
           missingReasons.push(`关联的图片文件已丢失，无法访问（${ref.caption || ref.materialMediaId}）`);
+        } else {
+          const buf = fs.readFileSync(abs);
+          try {
+            inspectImageBuffer(buf);
+          } catch {
+            missingReasons.push(`关联的图片文件已损坏或无法正常解码（${ref.caption || ref.materialMediaId}）`);
+          }
         }
       } catch {
         missingReasons.push(`关联的图片存储路径非法（${ref.caption || ref.materialMediaId}）`);
@@ -151,7 +169,28 @@ export function validateReferencedMediaAssets(
             missingReasons.push(`引用的图片路径非法（${ref.caption || ref.url}）`);
           }
         }
-      } else if (!/^\/api\/media\/questions\/[^/?#]+$/.test(String(ref.url))) {
+      } else if (/^\/api\/media\/questions\/([^/?#]+)$/.test(String(ref.url))) {
+        const qmMatch = String(ref.url).match(/^\/api\/media\/questions\/([^/?#]+)$/);
+        if (qmMatch) {
+          const qmRow = db
+            .prepare('SELECT id, course_id, storage_path FROM question_media WHERE id = ?')
+            .get(qmMatch[1]) as { id: string; course_id: string; storage_path: string } | undefined;
+          if (!qmRow || String(qmRow.course_id) !== courseId) {
+            missingReasons.push(`引用的题目图片不存在或跨课程（${ref.caption || ref.url}）`);
+          } else {
+            try {
+              const abs = resolveSafeMediaAbsolutePath(String(qmRow.storage_path || ''));
+              if (!fs.existsSync(abs)) {
+                missingReasons.push(`引用的题目图片文件缺失（${ref.caption || ref.url}）`);
+              } else {
+                inspectImageBuffer(fs.readFileSync(abs));
+              }
+            } catch {
+              missingReasons.push(`引用的题目图片已损坏或路径非法（${ref.caption || ref.url}）`);
+            }
+          }
+        }
+      } else {
         missingReasons.push(`不支持的外部或无效图片地址（${ref.caption || ref.url}）`);
       }
     }
@@ -173,12 +212,14 @@ export function validateImportItemForPublish(params: {
   explanation: string;
   sharedMaterial: string;
   subQuestions: ImportSubQuestionItem[];
+  structuredTables?: StructuredTableSpec[];
   scoringRubric: string[];
   needsImage: boolean;
   mediaItems: ImportMediaRef[];
   answerMediaItems: ImportMediaRef[];
   duplicate: ImportDuplicateInfo;
   aiVerify: ImportDualVerifyInfo;
+  extractionMeta?: ImportExtractionMeta;
   status: string;
   isBatchPublish?: boolean;
 }): ImportItemValidationResult {
@@ -266,16 +307,59 @@ export function validateImportItemForPublish(params: {
     blockingReasons.push('评分标准包含空白或非法条目');
   }
 
-  // 4. Required image & media file accessibility check
+  // 4. Required image, table structure, flattened-OCR interception & media asset integrity check
+  const normalizedTables = normalizeStructuredTables(params.structuredTables || []);
+  const flatTableCheck = detectFlattenedTableAnomaly({
+    stem,
+    type: params.type,
+    subQuestions,
+    structuredTables: normalizedTables,
+    mediaItems: params.mediaItems,
+  });
+  if (flatTableCheck.isFlattened) {
+    blockingReasons.push(...flatTableCheck.reasons);
+  } else if (flatTableCheck.reasons.length > 0) {
+    warnings.push(...flatTableCheck.reasons);
+  }
+
+  // Stem references figure/diagram without attached media
+  const stemImgDep = assessQuestionImageDependency({
+    stem,
+    options,
+    mediaCount: params.mediaItems.filter((m) =>
+      ['stem', 'option', 'sub_question', 'shared_material'].includes(String(m.role || 'stem'))
+    ).length,
+    existingImageReviewStatus: params.needsImage ? 'needs_image' : 'none',
+  });
   if (params.needsImage && params.mediaItems.length === 0) {
     blockingReasons.push('缺失关键题目配图，禁止直接发布（请先关联原图或取消缺图标记）');
+  } else if (stemImgDep.needsImage && normalizedTables.length === 0 && params.mediaItems.length === 0) {
+    blockingReasons.push(stemImgDep.reason || '题干引用图表但缺少对应图片资源');
   }
+
   const allMedia = [...params.mediaItems, ...params.answerMediaItems];
   if (allMedia.length > 0) {
     const mediaCheck = validateReferencedMediaAssets(params.courseId, allMedia);
     if (!mediaCheck.valid) {
       blockingReasons.push(...mediaCheck.missingReasons);
     }
+    const qualityCheck = inspectQuestionMediaQuality({
+      mediaItems: params.mediaItems,
+      answerMediaItems: params.answerMediaItems,
+      extractionMeta: params.extractionMeta,
+    });
+    if (!qualityCheck.valid) {
+      blockingReasons.push(...qualityCheck.blockingReasons);
+    }
+    if (qualityCheck.warnings.length > 0) {
+      warnings.push(...qualityCheck.warnings);
+    }
+  }
+  if (params.extractionMeta?.figureHasUnremovableAnnotations && !params.extractionMeta?.humanConfirmedRecognition) {
+    blockingReasons.push('配图包含难以清除的教师批注，请重新裁剪或替换为清晰原图后人工确认');
+  }
+  if (params.extractionMeta?.answerImageLeakSuspected && !params.extractionMeta?.humanConfirmedRecognition) {
+    blockingReasons.push('检测到题干配图疑似混入参考答案图片，请移除或移至答案配图区');
   }
 
   // 5. Dual-model conflict & disputed status consistency check
@@ -326,6 +410,7 @@ export function buildDraftItemIssues(params: {
   explanation: string;
   sharedMaterial: string;
   subQuestions: ImportSubQuestionItem[];
+  structuredTables?: StructuredTableSpec[];
   scoringRubric: string[];
   needsImage: boolean;
   mediaItems: ImportMediaRef[];
@@ -333,6 +418,7 @@ export function buildDraftItemIssues(params: {
   dup: ImportDuplicateInfo;
   kps: ImportRecommendedKp[];
   aiVerify: ImportDualVerifyInfo;
+  extractionMeta?: ImportExtractionMeta;
   status: string;
 }): string[] {
   const issues: string[] = [];
@@ -346,12 +432,14 @@ export function buildDraftItemIssues(params: {
     explanation: params.explanation,
     sharedMaterial: params.sharedMaterial,
     subQuestions: params.subQuestions,
+    structuredTables: params.structuredTables,
     scoringRubric: params.scoringRubric,
     needsImage: params.needsImage,
     mediaItems: params.mediaItems,
     answerMediaItems: params.answerMediaItems,
     duplicate: params.dup,
     aiVerify: params.aiVerify,
+    extractionMeta: params.extractionMeta,
     status: params.status,
   });
 

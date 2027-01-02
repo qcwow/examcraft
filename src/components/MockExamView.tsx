@@ -59,6 +59,7 @@ import {
 } from '../types';
 import { RichContent } from './RichContent';
 import { MissingImageNotice, QuestionMedia } from '../shared/components/QuestionMedia';
+import { StructuredTableRenderer } from '../shared/components/StructuredTableRenderer';
 import { AnswerPhoto, ReferenceDiagram } from './AnswerMedia';
 import {
   buildAnswerScopeKey,
@@ -1513,9 +1514,26 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
                   </div>
 
                   <RichContent content={q.stem} />
-                  <QuestionMedia media={q.media} role={['stem', 'sub_question']} hideAnswerMedia={!isGraded} />
+                  <StructuredTableRenderer
+                    tables={q.structuredTables}
+                    rawAnswerValue={ans}
+                    onChangeAnswerValue={
+                      !isReadOnly && q.type === 'fill_blank'
+                        ? (nextVal) => updateAnswer(item.id, nextVal)
+                        : undefined
+                    }
+                    readOnly={isReadOnly}
+                    showAnswers={isGraded}
+                  />
+                  <QuestionMedia media={q.media} role={['shared_material', 'stem', 'sub_question']} hideAnswerMedia={!isGraded} />
                   {q.needsImage &&
-                    !(q.media || []).some((m) => m.role === 'stem' || m.role === 'option' || m.role === 'sub_question') && (
+                    !(q.media || []).some(
+                      (m) =>
+                        m.role === 'stem' ||
+                        m.role === 'option' ||
+                        m.role === 'sub_question' ||
+                        m.role === 'shared_material'
+                    ) && (
                       <MissingImageNotice reason={q.missingImageReason} />
                     )}
 

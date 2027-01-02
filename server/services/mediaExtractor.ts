@@ -17,7 +17,7 @@ export interface MaterialMediaContext {
 }
 
 const VECTOR_FIGURE_PAGE_RE =
-  /(如图所示|如下图|见下图|见图\s*\d|如图\s*\d|图\s*\d+[-–.]\d+|网络拓扑|拓扑结构|电路图|流程图|UML|用例图|类图|时序图|顺序图|状态图|状态转换图|坐标图|函数图|树形图)/i;
+  /(如图所示|如下图|见下图|见图\s*\d|如图\s*\d|图\s*\d+[-–.]\d+|网络拓扑|拓扑结构|电路图|流程图|UML|用例图|类图|时序图|顺序图|状态图|状态转换图|坐标图|函数图|树形图|填写下[面列]?的?表格|填写下表|完成下表|填表|如下表|见下表|对照表|真值表|路由表|状态表)/i;
 
 function decodeXml(str: string): string {
   return str
@@ -384,7 +384,7 @@ export async function extractPdfMedia(params: {
       try {
         await execFileAsync(
           'pdftoppm',
-          ['-png', '-r', '180', '-f', String(pageNo), '-l', String(pageNo), pdfPath, outPrefix],
+          ['-png', '-r', '220', '-f', String(pageNo), '-l', String(pageNo), pdfPath, outPrefix],
           { timeout: 30000 }
         );
         const rendered = (await fs.readdir(tmpDir)).find((f) => f.startsWith(`vec_p${pageNo}`) && f.endsWith('.png'));

@@ -19,6 +19,7 @@ import {
 import { QUESTION_TYPE_META, type ExamTemplateItemSummary, type PastPaperViewPayload } from '../../../shared/types';
 import { RichContent } from '../../../components/RichContent';
 import { QuestionMedia } from '../../../shared/components/QuestionMedia';
+import { StructuredTableRenderer } from '../../../shared/components/StructuredTableRenderer';
 import { examApi } from '../api';
 
 interface OriginalPaperViewerModalProps {
@@ -533,10 +534,18 @@ export const OriginalPaperViewerModal: React.FC<OriginalPaperViewerModalProps> =
 
                           <div className="text-sm text-slate-800">
                             <RichContent content={item.question.stem} />
+                            <StructuredTableRenderer
+                              tables={item.question.structuredTables}
+                              readOnly
+                              showAnswers={ansVisible && !payload.activeInProgressExamId}
+                            />
                           </div>
 
                           {item.question.media && item.question.media.length > 0 && (
-                            <QuestionMedia media={item.question.media} />
+                            <QuestionMedia
+                              media={item.question.media}
+                              hideAnswerMedia={!ansVisible || Boolean(payload.activeInProgressExamId)}
+                            />
                           )}
 
                           {item.question.options && item.question.options.length > 0 && (

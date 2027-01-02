@@ -6,11 +6,13 @@ import type {
   QuestionDifficulty,
   QuestionImportDraftItem,
   QuestionType,
+  StructuredTableSpec,
 } from '../../../../shared/contracts/index.ts';
 
 export interface SerializedImportItemPatch {
   rawNumber: string;
   sectionTitle: string;
+  paperSectionLabel: string;
   type: QuestionType;
   customTypeLabel: string;
   difficulty: QuestionDifficulty;
@@ -22,6 +24,7 @@ export interface SerializedImportItemPatch {
   explanation: string;
   sharedMaterial: string;
   subQuestions: ImportSubQuestionItem[];
+  structuredTables: StructuredTableSpec[];
   scoringRubric: string[];
   mediaItems: ImportMediaRef[];
   answerMediaItems: ImportMediaRef[];
@@ -72,6 +75,7 @@ export function serializeImportDraftPayload(
   return {
     rawNumber: String(draft.rawNumber || '').trim(),
     sectionTitle: String(draft.sectionTitle || '').trim(),
+    paperSectionLabel: String(draft.paperSectionLabel || draft.sectionTitle || '').trim(),
     type: draft.type,
     customTypeLabel: String(draft.customTypeLabel || '').trim(),
     difficulty: draft.difficulty,
@@ -86,6 +90,7 @@ export function serializeImportDraftPayload(
     explanation: draft.explanation,
     sharedMaterial: draft.sharedMaterial,
     subQuestions: cleanSubQuestions,
+    structuredTables: Array.isArray(draft.structuredTables) ? draft.structuredTables : [],
     scoringRubric: parsedRubric,
     mediaItems: draft.mediaItems || [],
     answerMediaItems: draft.answerMediaItems || [],

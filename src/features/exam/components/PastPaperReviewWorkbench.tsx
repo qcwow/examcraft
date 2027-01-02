@@ -42,6 +42,7 @@ import {
 } from '../../../shared/types';
 import { RichContent } from '../../../components/RichContent';
 import { QuestionMedia } from '../../../shared/components/QuestionMedia';
+import { StructuredTableRenderer } from '../../../shared/components/StructuredTableRenderer';
 import { examApi } from '../api';
 
 export const REVIEW_STATUS_META: Record<
@@ -1452,8 +1453,9 @@ export const PastPaperReviewWorkbench: React.FC<PastPaperReviewWorkbenchProps> =
                                   <div className="text-xs text-slate-800 line-clamp-3">
                                     <RichContent content={slot.question.stem} className="text-xs" />
                                   </div>
+                                  <StructuredTableRenderer tables={slot.question.structuredTables} readOnly compact />
                                   {slot.question.media && slot.question.media.length > 0 && (
-                                    <QuestionMedia media={slot.question.media} />
+                                    <QuestionMedia media={slot.question.media} compact />
                                   )}
                                   <div className="text-[11px] text-slate-500 flex flex-wrap gap-3">
                                     <span>答案：{slot.question.answer ? slot.question.answer.slice(0, 40) : '⚠️ 缺失'}</span>

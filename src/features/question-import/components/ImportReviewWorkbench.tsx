@@ -27,6 +27,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { RichContent } from '../../../components/RichContent';
+import { StructuredTableRenderer } from '../../../shared/components/StructuredTableRenderer';
 import {
   QUESTION_TYPE_META,
   type ImportMediaRef,
@@ -35,6 +36,7 @@ import {
   type QuestionDifficulty,
   type QuestionImportDraftItem,
   type QuestionImportJobDetail,
+  type QuestionMediaRole,
   type QuestionType,
 } from '../../../shared/types';
 import { api } from '../../../shared/api/client';
@@ -232,6 +234,14 @@ export const ImportReviewWorkbench: React.FC<ImportReviewWorkbenchProps> = ({
   const [activePageIdx, setActivePageIdx] = useState(initialPos.activePageIdx ?? 0);
   const [zoomPct, setZoomPct] = useState(100);
   const [showConflictDiff, setShowConflictDiff] = useState(false);
+
+  // Interactive box-select crop state for fixing missing/cropped/table figures directly from original page
+  const [cropMode, setCropMode] = useState(false);
+  const [cropRole, setCropRole] = useState<QuestionMediaRole>('stem');
+  const [cropOptionKey, setCropOptionKey] = useState('');
+  const [cropRect, setCropRect] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
+  const [cropDragging, setCropDragging] = useState(false);
+  const sourcePageImgRef = useRef<HTMLImageElement | null>(null);
 
   // Right editor auxiliary inputs
   const [newKpAddId, setNewKpAddId] = useState('');
@@ -1296,17 +1306,37 @@ export const ImportReviewWorkbench: React.FC<ImportReviewWorkbenchProps> = ({
             </div>
           )}
 
-          {/* Page Navigation */}
+          {/* Page Navigation & Interactive Crop Bar */}
           {activeFile && activeFile.pagesPreview.length > 0 && (
-            <div className="flex items-center justify-between border-b border-slate-100 px-3 py-1.5 text-[11px] text-slate-500">
+            <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-slate-100 px-3 py-1.5 text-[11px] text-slate-500">
               <span>
                 第 {activePage?.pageNo || 1} 页 / 共 {activeFile.pagesPreview.length} 页（{activePage?.mode || 'text'}）
               </span>
-              <div className="flex items-center gap-1">
+              <div className="flex flex-wrap items-center gap-1">
+                {activePage?.imageUrl && draft && (
+                  <button
+                    type="button"
+                    data-testid="workbench-toggle-crop-btn"
+                    onClick={() => {
+                      setCropMode((v) => !v);
+                      setCropRect(null);
+                    }}
+                    className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 font-semibold ${
+                      cropMode
+                        ? 'border-indigo-500 bg-indigo-600 text-white'
+                        : 'border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100'
+                    }`}
+                  >
+                    <Scissors className="h-3 w-3" /> {cropMode ? '退出框选裁剪' : '框选原图补图'}
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={activePageIdx <= 0}
-                  onClick={() => setActivePageIdx((p) => Math.max(0, p - 1))}
+                  onClick={() => {
+                    setActivePageIdx((p) => Math.max(0, p - 1));
+                    setCropRect(null);
+                  }}
                   className="rounded border border-slate-200 px-2 py-0.5 hover:bg-slate-50 disabled:opacity-40"
                 >
                   上一页
@@ -1314,12 +1344,86 @@ export const ImportReviewWorkbench: React.FC<ImportReviewWorkbenchProps> = ({
                 <button
                   type="button"
                   disabled={activePageIdx >= activeFile.pagesPreview.length - 1}
-                  onClick={() => setActivePageIdx((p) => Math.min(activeFile.pagesPreview.length - 1, p + 1))}
+                  onClick={() => {
+                    setActivePageIdx((p) => Math.min(activeFile.pagesPreview.length - 1, p + 1));
+                    setCropRect(null);
+                  }}
                   className="rounded border border-slate-200 px-2 py-0.5 hover:bg-slate-50 disabled:opacity-40"
                 >
                   下一页
                 </button>
               </div>
+            </div>
+          )}
+
+          {cropMode && activePage?.imageUrl && draft && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-indigo-100 bg-indigo-50/70 px-3 py-1.5 text-[11px]">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="font-bold text-indigo-900">在下方原页拖拽框选图表/表格：</span>
+                <select
+                  value={cropRole}
+                  onChange={(e) => setCropRole(e.target.value as QuestionMediaRole)}
+                  className="rounded border border-indigo-200 bg-white px-1.5 py-0.5 text-[11px] font-semibold text-slate-700"
+                >
+                  <option value="stem">题干图/表格图</option>
+                  <option value="shared_material">公共材料图</option>
+                  <option value="option">选项图</option>
+                  <option value="sub_question">子问图</option>
+                  <option value="reference_answer">参考答案图</option>
+                  <option value="explanation">解析图</option>
+                </select>
+                {cropRole === 'option' && (
+                  <input
+                    value={cropOptionKey}
+                    onChange={(e) => setCropOptionKey(e.target.value.toUpperCase().slice(0, 1))}
+                    placeholder="选项A/B"
+                    className="w-16 rounded border border-indigo-200 bg-white px-1.5 py-0.5 text-[11px]"
+                  />
+                )}
+              </div>
+              <button
+                type="button"
+                disabled={!cropRect || busy === 'crop'}
+                onClick={async () => {
+                  if (!cropRect || !activePage?.imageUrl || !draft) return;
+                  const matMatch = activePage.imageUrl.match(/\/api\/media\/materials\/([^/?#]+)/);
+                  const sourceMaterialMediaId = matMatch?.[1] || availableMedia.find((m) => m.pageNumber === activePage.pageNo)?.id;
+                  if (!sourceMaterialMediaId) {
+                    setBanner({ type: 'err', text: '无法定位当前页原图资源 ID，请先使用下方原图列表关联。' });
+                    return;
+                  }
+                  const x = Math.round(Math.min(cropRect.x0, cropRect.x1) * 1000);
+                  const y = Math.round(Math.min(cropRect.y0, cropRect.y1) * 1000);
+                  const w = Math.round(Math.abs(cropRect.x1 - cropRect.x0) * 1000);
+                  const h = Math.round(Math.abs(cropRect.y1 - cropRect.y0) * 1000);
+                  if (w < 30 || h < 30) {
+                    setBanner({ type: 'err', text: '框选区域过小，请拖动框选完整图表或表格区域。' });
+                    return;
+                  }
+                  setBusy('crop');
+                  try {
+                    await questionImportApi.cropItemMedia(draft.id, {
+                      sourceMaterialMediaId,
+                      bbox: [x, y, w, h],
+                      role: cropRole,
+                      optionKey: cropRole === 'option' ? cropOptionKey || undefined : undefined,
+                      caption: `第${draft.rawNumber || '#'}题原页裁剪图`,
+                      pageNumber: activePage.pageNo,
+                    });
+                    setCropRect(null);
+                    setCropMode(false);
+                    setBanner({ type: 'ok', text: '已高清裁剪并关联到当前题目！' });
+                    await loadDetail(true);
+                  } catch (err) {
+                    setBanner({ type: 'err', text: `裁剪失败：${(err as Error).message}` });
+                  } finally {
+                    setBusy(null);
+                  }
+                }}
+                className="rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-indigo-700 disabled:opacity-40"
+              >
+                {busy === 'crop' ? '裁剪中...' : '确认裁剪并关联'}
+              </button>
             </div>
           )}
 
@@ -1331,12 +1435,47 @@ export const ImportReviewWorkbench: React.FC<ImportReviewWorkbenchProps> = ({
           >
             {activePage?.imageUrl ? (
               <div className="overflow-auto rounded-xl border border-slate-200 bg-white p-2 text-center">
-                <div className="relative inline-block" style={{ width: `${zoomPct}%` }}>
+                <div
+                  className={`relative inline-block ${cropMode ? 'cursor-crosshair select-none' : ''}`}
+                  style={{ width: `${zoomPct}%` }}
+                  onMouseDown={(e) => {
+                    if (!cropMode || !sourcePageImgRef.current) return;
+                    const rect = sourcePageImgRef.current.getBoundingClientRect();
+                    const rx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                    const ry = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+                    setCropDragging(true);
+                    setCropRect({ x0: rx, y0: ry, x1: rx, y1: ry });
+                  }}
+                  onMouseMove={(e) => {
+                    if (!cropMode || !cropDragging || !sourcePageImgRef.current) return;
+                    const rect = sourcePageImgRef.current.getBoundingClientRect();
+                    const rx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                    const ry = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+                    setCropRect((prev) => (prev ? { ...prev, x1: rx, y1: ry } : null));
+                  }}
+                  onMouseUp={() => {
+                    if (cropDragging) setCropDragging(false);
+                  }}
+                >
                   <img
+                    ref={sourcePageImgRef}
                     src={activePage.imageUrl}
                     alt={`第 ${activePage.pageNo} 页预览`}
+                    draggable={false}
                     className="block w-full h-auto rounded-lg"
                   />
+                  {cropMode && cropRect && (
+                    <div
+                      data-testid="workbench-crop-selection"
+                      style={{
+                        left: `${Math.min(cropRect.x0, cropRect.x1) * 100}%`,
+                        top: `${Math.min(cropRect.y0, cropRect.y1) * 100}%`,
+                        width: `${Math.abs(cropRect.x1 - cropRect.x0) * 100}%`,
+                        height: `${Math.abs(cropRect.y1 - cropRect.y0) * 100}%`,
+                      }}
+                      className="pointer-events-none absolute rounded border-2 border-emerald-500 bg-emerald-500/15"
+                    />
+                  )}
                   {draft?.extractionMeta?.sourceBbox &&
                     (!draft.sourcePage || draft.sourcePage === activePage.pageNo) && (
                       <div
@@ -1532,7 +1671,13 @@ export const ImportReviewWorkbench: React.FC<ImportReviewWorkbenchProps> = ({
                 </div>
               )}
               <div className="text-sm text-slate-900">
+                {draft.paperSectionLabel && (
+                  <div className="mb-1 text-[11px] font-semibold text-slate-400">
+                    原卷大题：{draft.paperSectionLabel}
+                  </div>
+                )}
                 <RichContent content={draft.stem} />
+                <StructuredTableRenderer tables={draft.structuredTables} readOnly showAnswers />
               </div>
               {draft.mediaItems.length > 0 && (
                 <div className="flex flex-wrap gap-2">
@@ -1924,6 +2069,23 @@ export const ImportReviewWorkbench: React.FC<ImportReviewWorkbenchProps> = ({
                   className="w-full rounded-xl border border-slate-200 p-2.5 leading-relaxed"
                 />
               </div>
+
+              {/* Structured Complex Tables Preview */}
+              {draft.structuredTables && draft.structuredTables.length > 0 && (
+                <div className="rounded-xl border border-indigo-200/80 bg-indigo-50/25 p-2.5 space-y-1.5">
+                  <div className="flex items-center justify-between text-[10px] font-bold text-indigo-800">
+                    <span>结构化复杂表格预览（支持跨行/跨列合并单元格与多空填空，共 {draft.structuredTables.length} 张）</span>
+                    <button
+                      type="button"
+                      onClick={() => updateDraftLocal((prev) => ({ ...prev, structuredTables: [] }))}
+                      className="text-rose-600 hover:underline"
+                    >
+                      清空表格结构
+                    </button>
+                  </div>
+                  <StructuredTableRenderer tables={draft.structuredTables} readOnly showAnswers compact />
+                </div>
+              )}
 
               {/* Attached Stem & Answer Media Chips */}
               {(draft.mediaItems.length > 0 || draft.answerMediaItems.length > 0) && (

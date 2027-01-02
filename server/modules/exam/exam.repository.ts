@@ -32,7 +32,8 @@ export function findExamItemsWithQuestions(examId: string): Array<Record<string,
     .prepare(
       `SELECT ei.*, q.type, q.difficulty, q.stem, q.options_json, q.answer, q.rubric_json, q.explanation,
               q.knowledge_points_json, q.chapter_id, q.source, q.verified_status, COALESCE(q.quality_status, 'unverified') AS quality_status, q.verify_note,
-              q.scope_status, q.is_ai_generated, q.sub_questions_json, q.reference_diagram_code,
+              q.scope_status, q.is_ai_generated, q.sub_questions_json, q.structured_tables_json,
+              COALESCE(q.paper_section_label, '') AS paper_section_label, q.reference_diagram_code,
               q.code_verification_status, q.common_mistake, q.source_basis, q.owner_user_id,
               COALESCE(q.visibility, 'public') AS visibility,
               COALESCE(q.share_status, 'none') AS share_status,
@@ -752,7 +753,7 @@ export function findExamItemQuestionRef(examId: string, itemId: string) {
 export function findExamExportItems(examId: string): Array<Record<string, unknown>> {
   return db
     .prepare(
-      `SELECT ei.question_id, ei.idx, ei.max_score, q.type, q.stem, q.options_json, q.answer, q.explanation, q.rubric_json, q.sub_questions_json
+      `SELECT ei.question_id, ei.idx, ei.max_score, q.type, q.stem, q.options_json, q.answer, q.explanation, q.rubric_json, q.sub_questions_json, q.structured_tables_json, COALESCE(q.paper_section_label, '') AS paper_section_label
        FROM exam_items ei
        JOIN questions q ON ei.question_id = q.id
        WHERE ei.exam_id = ?

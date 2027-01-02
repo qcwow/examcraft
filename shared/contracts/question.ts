@@ -44,7 +44,57 @@ export type QuestionQualityStatus =
   | 'disabled';
 export type QuestionSharePolicy = 'course_shared' | 'private';
 
-export type QuestionMediaRole = 'stem' | 'option' | 'sub_question' | 'explanation' | 'reference_answer';
+export type QuestionMediaRole =
+  | 'stem'
+  | 'option'
+  | 'sub_question'
+  | 'shared_material'
+  | 'explanation'
+  | 'reference_answer';
+export type QuestionMediaDisplayPosition =
+  | 'above_stem'
+  | 'below_stem'
+  | 'inline'
+  | 'option'
+  | 'material'
+  | 'answer';
+
+export interface StructuredTableCell {
+  content: string;
+  rowSpan?: number;
+  colSpan?: number;
+  isHeader?: boolean;
+  align?: 'left' | 'center' | 'right';
+  /** Blank identifier when this cell contains a fill-in-the-blank slot, e.g. "1" */
+  blankId?: string;
+  /** Visual blank marker shown in the cell, e.g. "（1）" */
+  blankLabel?: string;
+}
+
+export interface StructuredTableRow {
+  cells: StructuredTableCell[];
+}
+
+export interface StructuredTableBlankDef {
+  id: string;
+  label: string;
+  /** Standard answer for this blank (stripped during active formal mock exams) */
+  answer?: string;
+  score?: number;
+}
+
+export interface StructuredTableSpec {
+  id: string;
+  title?: string;
+  caption?: string;
+  headers?: StructuredTableRow[];
+  rows: StructuredTableRow[];
+  blanks?: StructuredTableBlankDef[];
+  /** Optional HD cropped original table image used when complex layout cannot be reliably reconstructed */
+  fallbackMediaId?: string | null;
+  fallbackImageUrl?: string | null;
+  renderMode?: 'structured' | 'image_fallback';
+}
 export type ImageReviewStatus =
   | 'none'
   | 'needs_image'
@@ -85,10 +135,125 @@ export interface QuestionMediaItem {
   sourceMaterialId?: string | null;
   sourcePage?: number | null;
   sourceQuestionNo?: string;
+  sourceFile?: string;
+  contentHash?: string;
+  batchKey?: string;
+  displayPosition?: QuestionMediaDisplayPosition;
   bbox?: [number, number, number, number] | null;
   extractionMethod: string;
   visibility: 'public' | 'private';
   createdAt?: string;
+}
+
+export interface QuestionLocatorQuery {
+  courseId?: string;
+  questionId?: string;
+  templateId?: string;
+  rawNumber?: string;
+  sourceFile?: string;
+  pageNumber?: number;
+  keyword?: string;
+  onlyNeedsImage?: boolean;
+  limit?: number;
+}
+
+export interface QuestionLocatorMatch {
+  questionId: string;
+  courseId: string;
+  courseName?: string;
+  type: QuestionType;
+  paperSectionLabel?: string;
+  rawNumber?: string;
+  templateId?: string | null;
+  templateTitle?: string;
+  sourceMaterialId?: string | null;
+  sourceFile?: string;
+  sourcePage?: number | null;
+  stemPreview: string;
+  needsImage: boolean;
+  imageReviewStatus: ImageReviewStatus;
+  mediaCount: number;
+  media: QuestionMediaItem[];
+  matchReason: string;
+}
+
+export interface BatchMediaManifestEntry {
+  courseId?: string;
+  questionId?: string;
+  templateId?: string;
+  sourceFile?: string;
+  sourceMaterialId?: string | null;
+  pageNumber?: number | null;
+  rawNumber?: string;
+  mediaRole?: QuestionMediaRole;
+  optionKey?: string;
+  subQuestionId?: string;
+  fileName?: string;
+  sortOrder?: number;
+  displayPosition?: QuestionMediaDisplayPosition;
+  bbox?: [number, number, number, number] | null;
+  caption?: string;
+  altText?: string;
+  /** Base64 data URL or raw base64 (when submitting JSON without multipart files) */
+  imageBase64?: string;
+  /** Existing material_media id to attach */
+  materialMediaId?: string;
+  /** Optional: clear needs_image after successful attach (default true for stem/option/sub_question/shared_material) */
+  clearNeedsImage?: boolean;
+}
+
+export interface BatchMediaImportItemResult {
+  index: number;
+  status: 'created' | 'deduplicated' | 'updated' | 'dry_run_ok' | 'failed';
+  questionId?: string;
+  mediaId?: string;
+  url?: string;
+  role?: QuestionMediaRole;
+  fileName?: string;
+  matchReason?: string;
+  errorCode?: string;
+  error?: string;
+}
+
+export interface BatchMediaImportResult {
+  ok: boolean;
+  dryRun: boolean;
+  batchKey: string;
+  total: number;
+  createdCount: number;
+  deduplicatedCount: number;
+  updatedCount: number;
+  failedCount: number;
+  affectedQuestionIds: string[];
+  results: BatchMediaImportItemResult[];
+}
+
+export interface QuestionMediaVerifyItem {
+  mediaId: string;
+  role: QuestionMediaRole;
+  url: string;
+  fileExists: boolean;
+  readable: boolean;
+  validImage: boolean;
+  fileSize: number;
+  width: number | null;
+  height: number | null;
+  mimeType: string;
+  hashMatches: boolean;
+  issues: string[];
+}
+
+export interface QuestionMediaVerifyResult {
+  questionId: string;
+  courseId: string;
+  ok: boolean;
+  needsImage: boolean;
+  imageReviewStatus: ImageReviewStatus;
+  mediaCount: number;
+  validMediaCount: number;
+  brokenMediaCount: number;
+  qualityIssues: string[];
+  items: QuestionMediaVerifyItem[];
 }
 
 export interface MaterialMediaItem {
@@ -177,6 +342,8 @@ export interface Question {
   memoryTip?: string;
   textbookRef?: string;
   media?: QuestionMediaItem[];
+  structuredTables?: StructuredTableSpec[];
+  paperSectionLabel?: string;
   needsImage?: boolean;
   missingImageReason?: string;
   imageReviewStatus?: ImageReviewStatus;

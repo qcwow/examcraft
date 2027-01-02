@@ -24,6 +24,7 @@ import {
   type GradeOutcome,
 } from '../../services/grading.ts';
 import { loadQuestionMediaForAi } from '../../services/questionMedia.service.ts';
+import { formatStructuredTablesForAiPrompt } from '../../services/questionTableQuality.ts';
 import type { SerializedQuestion } from './question.types.ts';
 
 export interface InspectedImageMeta {
@@ -726,10 +727,11 @@ export async function gradeHandwritingTwoStage(params: {
       );
     });
 
+    const stage1TablePrompt = formatStructuredTablesForAiPrompt(question.structuredTables, { includeAnswers: false });
     const stage1Prompt = [
       `你是《${courseName}》高精度手写答卷视觉识别专家。你的唯一任务是【忠实转写】学生提交的正式答题纸图片内容，不要评分、不要纠错、严禁自行补全学生未写出的公式或步骤！`,
-      `【题型】${QUESTION_TYPE_LABELS[question.type] || question.type}`,
-      `【题干背景（仅用于消歧手写专有名词，禁止把题干抄成学生答案）】\n${question.stem}`,
+      `【题型】${QUESTION_TYPE_LABELS[question.type] || question.type}${question.paperSectionLabel ? `（原卷大题：${question.paperSectionLabel}）` : ''}`,
+      `【题干背景（仅用于消歧手写专有名词，禁止把题干抄成学生答案）】\n${question.stem}${stage1TablePrompt ? `\n\n${stage1TablePrompt}` : ''}`,
       `【图片顺序与角色】\n${roleList.join('\n')}`,
       `【识别细则】
 1. 中文、英文、数字、小数点、负号、上下标、分数、根号、求和/积分、矩阵、等号/不等号与推导箭头必须逐行精确还原（数学公式用标准 LaTeX 表示）。
@@ -1084,14 +1086,15 @@ ${trimmedTextAns ? `\n【学生补充文字作答】\n${trimmedTextAns}` : ''}
   "knowledgeReviewMarkdown": "本题核心知识框架与考场避坑总结"
 }`;
   } else {
+    const stage2TablePrompt = formatStructuredTablesForAiPrompt(question.structuredTables, { includeAnswers: true });
     stage2Prompt = `请作为《${courseName}》资深期末阅卷教授，结合【第一阶段忠实识别结果】与【学生原始正式答题纸图片】，严格、公正地完成评分。
-【题型】${QUESTION_TYPE_LABELS[question.type] || question.type}
+【题型】${QUESTION_TYPE_LABELS[question.type] || question.type}${question.paperSectionLabel ? `（原卷大题：${question.paperSectionLabel}）` : ''}
 【满分】${safeMax} 分
 【图片角色严格区分】${roleDescriptions.join('；')}（严禁把题目原图或参考答案图示误判为学生作答！）
 
 【题干】
 ${question.stem}
-
+${stage2TablePrompt ? `\n${stage2TablePrompt}\n` : ''}
 【标准参考答案】
 ${question.answer}
 ${question.referenceDiagramCode ? `\n【参考图代码】\n${question.referenceDiagramCode}` : ''}

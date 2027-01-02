@@ -14,6 +14,7 @@ import {
 } from '../../services/questionMedia.service.ts';
 import { autoLinkQuestion } from '../../services/kpMatcher.ts';
 import { HttpError } from '../../services/permissions.ts';
+import { normalizeStructuredTables } from '../../services/questionTableQuality.ts';
 import type { GradeOutcome, QuestionBankFilter, QuestionListFilter, SerializedQuestion, SubQuestionDef } from './question.types.ts';
 
 export function getQuestionLinkedKPs(
@@ -116,6 +117,8 @@ export function serializeQuestion(row: Record<string, unknown>, includeLinks = t
     memoryTip: String(row.memory_tip || ''),
     textbookRef: String(row.textbook_ref || ''),
     media: includeLinks ? listQuestionMedia(id, true) : undefined,
+    structuredTables: normalizeStructuredTables(safeJsonParse(String(row.structured_tables_json || '[]'), [])),
+    paperSectionLabel: String(row.paper_section_label || ''),
     needsImage: Boolean(row.needs_image),
     missingImageReason: String(row.missing_image_reason || ''),
     imageReviewStatus: String(row.image_review_status || 'none') as SerializedQuestion['imageReviewStatus'],

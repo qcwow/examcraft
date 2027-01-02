@@ -5,6 +5,7 @@ import { canAccessCourse, getEffectiveCourseConfigForUser, listUserActiveShelfCo
 import { getUserQuotaStatus } from './aiMetering.ts';
 import { computeCoursePersonalStats, computeGlobalPersonalStats } from './stats.ts';
 import { computeDaysUntilShanghai } from './time.ts';
+import { formatStructuredTablesForAiPrompt, normalizeStructuredTables } from './questionTableQuality.ts';
 import { upsertBookmarkForUser } from '../modules/bookmarks/index.ts';
 import type { AiPageContext, AiProviderId, AuthUser, ControlledUiAction } from '../../shared/contracts/index.ts';
 
@@ -892,11 +893,20 @@ export function hydratePageContextForUser(
         .all(ctx.questionId) as Array<{ name: string }>;
       const kps = Array.from(new Set([...rawKps, ...linkedKpRows.map((r) => String(r.name || '')).filter(Boolean)]));
       const subQs = safeJsonParse<Array<Record<string, unknown>>>(String(q.sub_questions_json || '[]'), []);
+      const structuredTables = normalizeStructuredTables(
+        safeJsonParse(String(q.structured_tables_json || '[]'), [])
+      );
+      const paperSectionLabel = String(q.paper_section_label || '');
 
       parts.push(`\n--- 当前题目 (questionId=${q.id}) ---`);
-      parts.push(`题型：${String(q.type || '')} | 难度：${String(q.difficulty || '')}`);
+      parts.push(
+        `题型：${String(q.type || '')}${paperSectionLabel ? `（原卷大题：${paperSectionLabel}）` : ''} | 难度：${String(q.difficulty || '')}`
+      );
       if (kps.length) parts.push(`关联知识点：${kps.join('、')}`);
       parts.push(`题干：\n${String(q.stem || '').slice(0, 2200)}`);
+      if (structuredTables.length > 0) {
+        parts.push(formatStructuredTablesForAiPrompt(structuredTables, { includeAnswers: answerRevealedServer }));
+      }
       if (options.length) {
         parts.push(`选项：\n${options.map((o, i) => `${String.fromCharCode(65 + i)}. ${o}`).join('\n')}`);
       }

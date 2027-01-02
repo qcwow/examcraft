@@ -13,6 +13,7 @@ import { chatJSON, QUESTION_TYPE_LABELS, STEM_SYSTEM_PROMPT, supportsVisionModel
 import { invokeUnifiedChat } from '../../infrastructure/ai/router.ts';
 import { getProviderRowById, isProviderReady } from '../../infrastructure/ai/providerConfig.ts';
 import { loadQuestionMediaForAi } from '../../services/questionMedia.service.ts';
+import { formatStructuredTablesForAiPrompt } from '../../services/questionTableQuality.ts';
 import { recordQuestionAttempt, recomputeCourseMastery } from '../../services/mastery.ts';
 import { assertExamItemOwned, assertQuestionVisible, HttpError } from '../../services/permissions.ts';
 import {
@@ -27,6 +28,185 @@ import {
 } from './question.repository.ts';
 import { clearDrillDraftForQuestion } from './drillProgress.repository.ts';
 import type { GradeDrillInput, SerializedQuestion } from './question.types.ts';
+
+function parseNumberedBlankEntries(text: string): Map<string, string> {
+  const map = new Map<string, string>();
+  const raw = String(text || '').trim();
+  if (!raw) return map;
+
+  // 1. JSON map format e.g. {"1":"会话层","2":"网络层"}
+  if (raw.startsWith('{') && raw.endsWith('}')) {
+    try {
+      const obj = JSON.parse(raw) as Record<string, unknown>;
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+        for (const [k, v] of Object.entries(obj)) {
+          const cleanK = String(k).replace(/[^\d]/g, '');
+          if (cleanK) map.set(cleanK, String(v ?? '').trim());
+        }
+        if (map.size > 0) return map;
+      }
+    } catch {
+      // fall through to text parsing
+    }
+  }
+
+  // 2. Numbered markers: （1）xxx（2）yyy or (1) xxx (2) yyy or 1. xxx\n2. yyy
+  const markerRe = /(?:^|[\s;；,，\n])(?:[（(](\d{1,2})[)）]|\[(\d{1,2})\]|(\d{1,2})\s*[.、:：])\s*/g;
+  const hits: Array<{ id: string; start: number; contentStart: number }> = [];
+  for (const m of raw.matchAll(markerRe)) {
+    const id = m[1] || m[2] || m[3];
+    if (!id || Number(id) <= 0 || Number(id) > 30) continue;
+    const idx = m.index ?? 0;
+    hits.push({ id, start: idx, contentStart: idx + m[0].length });
+  }
+  if (hits.length >= 2) {
+    for (let i = 0; i < hits.length; i++) {
+      const end = i + 1 < hits.length ? hits[i + 1].start : raw.length;
+      const val = raw.slice(hits[i].contentStart, end).replace(/^[：:\s]+|[;；,\s]+$/g, '').trim();
+      if (!map.has(hits[i].id)) map.set(hits[i].id, val);
+    }
+    return map;
+  }
+
+  // 3. Fallback: newline / semicolon separated sequential blanks
+  const lines = raw
+    .split(/\n|[;；]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (lines.length >= 2) {
+    lines.forEach((line, idx) => {
+      map.set(String(idx + 1), line);
+    });
+  }
+  return map;
+}
+
+function normalizeBlankValueToken(raw: string): string {
+  return String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/（/g, '(')
+    .replace(/）/g, ')')
+    .replace(/\s+/g, '')
+    .replace(/[。.;；]+$/g, '');
+}
+
+function doesBlankAnswerMatch(studentRaw: string, expectedRaw: string): boolean {
+  const s = normalizeBlankValueToken(studentRaw);
+  const eRaw = String(expectedRaw || '').trim();
+  if (!s || !eRaw) return false;
+
+  // Extract parenthetical alias like "传输层（或运输层）" -> ["传输层", "运输层"]
+  const candidates = new Set<string>();
+  const baseNoParen = eRaw.replace(/[（(][^()（）]*或[^()（）]*[)）]/g, '').trim();
+  if (baseNoParen) candidates.add(normalizeBlankValueToken(baseNoParen));
+  candidates.add(normalizeBlankValueToken(eRaw));
+
+  const aliasMatches = Array.from(eRaw.matchAll(/[（(](?:或|也可写作?|又称|即)?\s*([^()（）]+)[)）]/g));
+  for (const am of aliasMatches) {
+    for (const part of String(am[1] || '').split(/或|\/|\|/)) {
+      const tok = normalizeBlankValueToken(part);
+      if (tok) candidates.add(tok);
+    }
+  }
+  for (const part of eRaw.split(/\s*(?:或|\/|\|)\s*/)) {
+    const tok = normalizeBlankValueToken(part);
+    if (tok) candidates.add(tok);
+  }
+  if (candidates.has(s)) return true;
+
+  // Unordered set comparison for multi-item lists like "IP、ICMP、ARP、RARP"
+  const splitList = (v: string) =>
+    v
+      .replace(/[（(][^()（）]*[)）]/g, '')
+      .split(/[、,，\s]+/)
+      .map((x) => normalizeBlankValueToken(x).replace(/等$/, ''))
+      .filter(Boolean);
+  const expItems = splitList(eRaw);
+  const stuItems = splitList(studentRaw);
+  if (expItems.length >= 2 && stuItems.length === expItems.length) {
+    const expSet = new Set(expItems);
+    if (stuItems.every((x) => expSet.has(x))) return true;
+  }
+  return false;
+}
+
+/**
+ * Deterministic multi-blank partial-credit grading for table fill-in-the-blank & numbered fill_blank questions.
+ * Returns null if the question doesn't have >= 2 identifiable numbered blanks so AI grading handles it normally.
+ */
+export function tryGradeMultiBlankDeterministically(params: {
+  question: SerializedQuestion;
+  rawUserAnswer: string;
+  maxScore: number;
+}): GradeOutcome | null {
+  const expectedMap = new Map<string, { label: string; answer: string; score?: number }>();
+  for (const tbl of params.question.structuredTables || []) {
+    for (const b of tbl.blanks || []) {
+      if (b.id && b.answer && !expectedMap.has(b.id)) {
+        expectedMap.set(b.id, { label: b.label || `（${b.id}）`, answer: b.answer, score: b.score });
+      }
+    }
+  }
+  if (expectedMap.size < 2) {
+    const parsedStd = parseNumberedBlankEntries(params.question.answer || '');
+    if (parsedStd.size >= 2) {
+      for (const [id, ans] of parsedStd.entries()) {
+        if (!expectedMap.has(id)) expectedMap.set(id, { label: `（${id}）`, answer: ans });
+      }
+    }
+  }
+  if (expectedMap.size < 2) return null;
+
+  const studentMap = parseNumberedBlankEntries(params.rawUserAnswer);
+  if (studentMap.size === 0) return null;
+
+  const blankIds = Array.from(expectedMap.keys()).sort((a, b) => Number(a) - Number(b));
+  const explicitSum = blankIds.reduce((acc, id) => acc + (expectedMap.get(id)?.score || 0), 0);
+  const useExplicitScores = explicitSum > 0 && blankIds.every((id) => (expectedMap.get(id)?.score || 0) > 0);
+  const perBlankScore = params.maxScore / blankIds.length;
+
+  let earnedTotal = 0;
+  let correctCount = 0;
+  const breakdown: Array<{ point: string; earned: number; max: number; comment: string }> = [];
+
+  for (const id of blankIds) {
+    const exp = expectedMap.get(id)!;
+    const stuVal = (studentMap.get(id) || '').trim();
+    const blankMax = useExplicitScores ? (exp.score! / explicitSum) * params.maxScore : perBlankScore;
+    const matched = Boolean(stuVal) && doesBlankAnswerMatch(stuVal, exp.answer);
+    const blankEarned = matched ? blankMax : 0;
+    if (matched) correctCount += 1;
+    earnedTotal += blankEarned;
+    breakdown.push({
+      point: `第 ${exp.label} 空（标准答案：${exp.answer}）`,
+      earned: Math.round(blankEarned * 100) / 100,
+      max: Math.round(blankMax * 100) / 100,
+      comment: matched
+        ? `正确（你的答案：${stuVal}）`
+        : stuVal
+          ? `不匹配（你的答案：${stuVal}，参考答案：${exp.answer}）`
+          : '未作答',
+    });
+  }
+
+  const roundedScore = Math.min(params.maxScore, Math.max(0, Math.round(earnedTotal * 2) / 2));
+  const isCorrect = correctCount === blankIds.length || roundedScore >= params.maxScore * 0.8;
+  const summaryLines = breakdown.map(
+    (b) => `- **${b.point}**：${b.earned}/${b.max} 分 — ${b.comment}`
+  );
+
+  return {
+    gradingStatus: 'graded',
+    failureCategory: 'none',
+    isCorrect,
+    earnedScore: roundedScore,
+    maxScore: params.maxScore,
+    aiFeedbackMarkdown: `多空填空自动评分：共 **${blankIds.length}** 空，答对 **${correctCount}** 空，得分 **${roundedScore} / ${params.maxScore}**。\n\n${summaryLines.join('\n')}`,
+    rubricBreakdown: breakdown,
+    knowledgeReviewMarkdown: params.question.explanation || '请核对各空对应层次/概念关系。',
+  };
+}
 
 const DATA_IMAGE_RE = /^data:image\/(jpeg|png|webp|gif);base64,[A-Za-z0-9+/]+=*$/;
 
@@ -440,14 +620,24 @@ ${trimmedAns || '（无文字作答，请结合手写图片批改）'}
         knowledgeReviewMarkdown: question.explanation,
       };
     }
+
+    const multiBlankResult = tryGradeMultiBlankDeterministically({
+      question,
+      rawUserAnswer: trimmedAns,
+      maxScore: safeMax,
+    });
+    if (multiBlankResult) {
+      return multiBlankResult;
+    }
   }
 
+  const structuredTablePrompt = formatStructuredTablesForAiPrompt(question.structuredTables, { includeAnswers: true });
   const graded = await invokeGradeJson(`请作为《${courseName}》期末阅卷教授，严格按照采分点对学生答案进行评分与知识点回顾。
-【题型】${QUESTION_TYPE_LABELS[question.type] || question.type}
+【题型】${QUESTION_TYPE_LABELS[question.type] || question.type}${question.paperSectionLabel ? `（原卷大题：${question.paperSectionLabel}）` : ''}
 【满分】${safeMax} 分
 【题干】
 ${question.stem}
-
+${structuredTablePrompt ? `\n${structuredTablePrompt}\n` : ''}
 【参考标准答案】
 ${question.answer}
 
@@ -462,7 +652,7 @@ ${trimmedAns}
 
 评分要求：
 - 理工科计算/推导/编程题支持“等价解法”与“过程分”（思路对但最后算错可给部分步骤分）。
-- 填空/程序阅读题支持等价格式（如多余空格/换行差异合理容忍，但关键数值与顺序必须准确）。
+- 填空/表格填空/程序阅读题支持按空给部分分及等价格式（如多余空格/换行/协议顺序差异合理容忍，但关键术语与数值必须准确）。
 - earnedScore 必须在 [0, ${safeMax}] 之间，保留最多 0.5 分粒度；如果学生答案完全错误可真实评 0 分，并必须在 feedbackMarkdown 说明扣分原因。
 - 若 earnedScore >= ${safeMax * 0.8} 则 isCorrect 为 true，否则为 false。
 

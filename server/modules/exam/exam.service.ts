@@ -12,6 +12,11 @@ import {
 import { runWithAiContext } from '../../infrastructure/ai/metering.ts';
 import { computeStemHash } from '../../services/bankHealth.ts';
 import { getQuestionMediaMap } from '../../services/questionMedia.service.ts';
+import {
+  formatStructuredTablesForAiPrompt,
+  normalizeStructuredTables,
+  sanitizeStructuredTablesForExam,
+} from '../../services/questionTableQuality.ts';
 import { buildCourseContext } from '../../services/courseContext.ts';
 import { assertCourseAccess, assertCourseManage, getCourseRowById, getEffectiveCourseConfigForUser, getEffectiveExamDateForUser } from '../../services/coursePermissions.ts';
 import { runAiQuestionQualityGate } from '../../services/questionQuality.ts';
@@ -308,6 +313,11 @@ export function getExamDetailForUser(userId: string, examId: string) {
           scopeStatus: row.scope_status || 'in_scope',
           isAiGenerated: Boolean(row.is_ai_generated),
           subQuestions: safeJsonParse(String(row.sub_questions_json || '[]'), []),
+          structuredTables: sanitizeStructuredTablesForExam(
+            normalizeStructuredTables(safeJsonParse(String(row.structured_tables_json || '[]'), [])),
+            !showAnswers
+          ),
+          paperSectionLabel: String(row.paper_section_label || meta?.sectionTitle || ''),
         referenceDiagramCode: showAnswers ? row.reference_diagram_code || '' : '',
         codeVerificationStatus: row.code_verification_status || 'not_applicable',
         commonMistake: showAnswers ? row.common_mistake || '' : '',
@@ -2079,14 +2089,19 @@ export function exportExamMarkdownForUser(userId: string, examId: string, includ
     const opts = safeJsonParse<string[]>(String(it.options_json || '[]'), []);
     const subs = safeJsonParse<Array<{ prompt: string; score: number }>>(String(it.sub_questions_json || '[]'), []);
     const qMedia = mediaMap.get(String(it.question_id)) || [];
-    const stemMedia = qMedia.filter((m) => m.role === 'stem' || m.role === 'sub_question');
+    const stemMedia = qMedia.filter((m) => m.role === 'stem' || m.role === 'sub_question' || m.role === 'shared_material');
     const optionMedia = qMedia.filter((m) => m.role === 'option');
     const answerMedia = includeAnswers ? qMedia.filter((m) => m.role === 'reference_answer') : [];
     const explMedia = includeAnswers ? qMedia.filter((m) => m.role === 'explanation') : [];
+    const tables = normalizeStructuredTables(safeJsonParse(String(it.structured_tables_json || '[]'), []));
 
     lines.push(`### ${idx + 1}. 【${typeLabel}】（${it.max_score} 分）`);
     lines.push('');
     lines.push(String(it.stem));
+    if (tables.length > 0) {
+      lines.push('');
+      lines.push(formatStructuredTablesForAiPrompt(tables, { includeAnswers }));
+    }
     if (stemMedia.length > 0) {
       lines.push('');
       stemMedia.forEach((m, mi) => {

@@ -26,6 +26,7 @@ import { assertCourseAccess, assertCourseManage } from '../../services/coursePer
 import { invalidatePastPaperAuditCacheByTemplate } from '../../services/pastPaperCacheInvalidator.ts';
 import { HttpError } from '../../services/permissions.ts';
 import { getQuestionMediaMap } from '../../services/questionMedia.service.ts';
+import { normalizeStructuredTables, sanitizeStructuredTablesForExam } from '../../services/questionTableQuality.ts';
 import {
   analyzeNumberingContinuity,
   classifyTemplatePaperKind,
@@ -139,7 +140,7 @@ export function resolveOriginalFileInfoForTemplate(row: Record<string, unknown>)
         db
           .prepare('SELECT id FROM material_media WHERE material_id = ? ORDER BY page_number ASC, sort_order ASC LIMIT 60')
           .all(sourceMaterialId) as Array<{ id: string }>
-      ).map((m) => `/api/media/material/${m.id}`);
+      ).map((m) => `/api/media/materials/${m.id}`);
 
       if (existing || matImages.length > 0) {
         const fileType: PastPaperOriginalFileInfo['fileType'] =
@@ -386,9 +387,16 @@ export function getPastPaperViewForUser(user: AuthUser, templateId: string): Pas
         sourceBasis: String(qr.source_basis || ''),
         commonMistake: hideAnswers ? '' : String(qr.common_mistake || ''),
         subQuestions: safeJsonParse(String(qr.sub_questions_json || '[]'), []),
+        structuredTables: sanitizeStructuredTablesForExam(
+          normalizeStructuredTables(safeJsonParse(String(qr.structured_tables_json || '[]'), [])),
+          hideAnswers
+        ),
+        paperSectionLabel: String(qr.paper_section_label || ''),
         referenceDiagramCode: hideAnswers ? '' : String(qr.reference_diagram_code || ''),
         needsImage: Number(qr.needs_image || 0) === 1,
-        media: mediaMap.get(qid) || [],
+        media: (mediaMap.get(qid) || []).filter(
+          (m) => !hideAnswers || (m.role !== 'reference_answer' && m.role !== 'explanation')
+        ),
         createdAt: String(qr.created_at || ''),
       });
     }

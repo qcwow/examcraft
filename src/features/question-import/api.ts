@@ -97,6 +97,24 @@ export const questionImportApi = {
     api.post<{ item: QuestionImportDraftItem }>(`/api/question-import/items/${itemId}/ai-complete`),
   dualVerifyItem: (itemId: string) =>
     api.post<{ item: QuestionImportDraftItem }>(`/api/question-import/items/${itemId}/dual-verify`),
+  cropItemMedia: (
+    itemId: string,
+    payload: {
+      sourceMaterialMediaId: string;
+      bbox: [number, number, number, number];
+      role?: string;
+      optionKey?: string;
+      subQuestionId?: string;
+      displayPosition?: string;
+      caption?: string;
+      pageNumber?: number | null;
+      replaceMediaRefId?: string;
+    }
+  ) =>
+    api.post<{ item: QuestionImportDraftItem; mediaRef: Record<string, unknown> }>(
+      `/api/question-import/items/${itemId}/crop-media`,
+      payload
+    ),
   getMyContributions: () => api.get<ImportContributionSummary>('/api/question-import/my-contributions'),
   getAdminQueue: (status = 'all', courseId = 'all') =>
     api.get<{ jobs: QuestionImportJob[] }>(

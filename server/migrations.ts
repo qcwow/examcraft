@@ -2586,6 +2586,78 @@ const MIGRATIONS: MigrationDef[] = [
       `);
     },
   },
+  {
+    version: '20270102_032_complex_tables_and_batch_media',
+    description:
+      'Add structured_tables_json & paper_section_label to questions and import items, expand question_media roles to include shared_material, and add source_file/content_hash/batch_key/display_position for idempotent batch media imports',
+    up: (db) => {
+      // 1. Additive columns on questions & question_import_items
+      ensureColumn(db, 'questions', 'structured_tables_json', "TEXT NOT NULL DEFAULT '[]'");
+      ensureColumn(db, 'questions', 'paper_section_label', "TEXT NOT NULL DEFAULT ''");
+      ensureColumn(db, 'question_import_items', 'structured_tables_json', "TEXT NOT NULL DEFAULT '[]'");
+      ensureColumn(db, 'question_import_items', 'paper_section_label', "TEXT NOT NULL DEFAULT ''");
+
+      // 2. Expand question_media CHECK constraint to allow 'shared_material' while preserving 100% of existing rows
+      const qmSchemaRow = db
+        .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'question_media'")
+        .get() as { sql?: string } | undefined;
+
+      if (qmSchemaRow?.sql && !qmSchemaRow.sql.includes("'shared_material'")) {
+        const savedIndexes = (
+          db
+            .prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'question_media' AND sql IS NOT NULL")
+            .all() as Array<{ sql: string }>
+        ).map((r) => r.sql);
+
+        const existingCols = Array.from(getColumnNames(db, 'question_media'));
+        const colCsv = existingCols.map((c) => `"${c}"`).join(', ');
+
+        let createV2Sql = qmSchemaRow.sql.replace(
+          /^CREATE\s+TABLE\s+(?:"?question_media"?)/i,
+          'CREATE TABLE "question_media_v2"'
+        );
+        createV2Sql = createV2Sql.replace(
+          "'sub_question'",
+          "'sub_question', 'shared_material'"
+        );
+
+        db.exec('PRAGMA foreign_keys = OFF;');
+        db.exec('BEGIN TRANSACTION;');
+        try {
+          db.exec(createV2Sql);
+          db.exec(`INSERT INTO "question_media_v2" (${colCsv}) SELECT ${colCsv} FROM "question_media";`);
+          db.exec('DROP TABLE "question_media";');
+          db.exec('ALTER TABLE "question_media_v2" RENAME TO "question_media";');
+          for (const idxSql of savedIndexes) {
+            db.exec(idxSql);
+          }
+          db.exec('COMMIT;');
+        } catch (err) {
+          try {
+            db.exec('ROLLBACK;');
+          } catch {
+            // ignore
+          }
+          throw err;
+        } finally {
+          db.exec('PRAGMA foreign_keys = ON;');
+        }
+      }
+
+      // 3. Add provenance, idempotency & display-position columns on question_media
+      ensureColumn(db, 'question_media', 'source_file', "TEXT NOT NULL DEFAULT ''");
+      ensureColumn(db, 'question_media', 'content_hash', "TEXT NOT NULL DEFAULT ''");
+      ensureColumn(db, 'question_media', 'batch_key', "TEXT NOT NULL DEFAULT ''");
+      ensureColumn(db, 'question_media', 'display_position', "TEXT NOT NULL DEFAULT 'below_stem'");
+
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_question_media_dedupe
+          ON question_media(question_id, role, content_hash);
+        CREATE INDEX IF NOT EXISTS idx_question_media_batch
+          ON question_media(batch_key);
+      `);
+    },
+  },
 ];
 
 export function runMigrations(db: DatabaseSync, dbPath: string, options?: { skipBackup?: boolean }): MigrationResult {

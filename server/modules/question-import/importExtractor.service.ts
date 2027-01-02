@@ -4,9 +4,18 @@ import type {
   ImportExtractionMeta,
   ImportNormalizedBbox,
   ImportSubQuestionItem,
+  ImportVisualRegionRef,
   QuestionDifficulty,
+  QuestionMediaRole,
   QuestionType,
+  StructuredTableSpec,
 } from '../../../shared/contracts/index.ts';
+import {
+  detectFlattenedTableAnomaly,
+  extractNumberedBlankMarkers,
+  normalizeStructuredTables,
+  TABLE_REFERENCE_RE,
+} from '../../services/questionTableQuality.ts';
 import type { RecordedUsageSummary } from '../../infrastructure/ai/metering.ts';
 import {
   getAiRoutingConfig,
@@ -29,6 +38,7 @@ import {
 export interface ExtractedRawQuestion {
   rawNumber: string;
   sectionTitle: string;
+  paperSectionLabel?: string;
   type: QuestionType;
   stem: string;
   options: string[];
@@ -38,6 +48,7 @@ export interface ExtractedRawQuestion {
   explanation: string;
   scoringRubric: string[];
   subQuestions: ImportSubQuestionItem[];
+  structuredTables?: StructuredTableSpec[];
   sharedMaterial: string;
   difficulty: QuestionDifficulty;
   paperScore: number | null;
@@ -348,9 +359,16 @@ export function segmentExamTextDeterministically(params: {
     const finalExplanation = explanation || keyed?.explanation || '';
     const answerSource: ImportAnswerSource = finalAnswer ? 'original_paper' : 'missing';
 
-    // Determine exact QuestionType
+    // Determine exact QuestionType (separate original paper section label from actual answering type!)
+    const paperSectionLabel = blk.sectionTitle || '';
+    const blankMarkers = extractNumberedBlankMarkers(stem);
+    const isTableFillCue = TABLE_REFERENCE_RE.test(stem) && blankMarkers.length >= 2;
     let qType: QuestionType = blk.sectionType || 'short_answer';
-    if (!blk.sectionType) {
+    if (isTableFillCue && (qType === 'calculation' || qType === 'analysis' || qType === 'short_answer')) {
+      // Table fill-in-the-blank placed inside a "综合题/计算题" section on the original exam
+      // MUST keep paperSectionLabel for paper structure while using fill_blank as actual answering type!
+      qType = 'fill_blank';
+    } else if (!blk.sectionType) {
       if (options.length >= 2) {
         const cleanLetters = finalAnswer.replace(/[^A-F]/gi, '');
         qType = cleanLetters.length >= 2 ? 'multiple_choice' : 'single_choice';
@@ -369,15 +387,27 @@ export function segmentExamTextDeterministically(params: {
       }
     }
 
+    const flatCheck = detectFlattenedTableAnomaly({
+      stem,
+      type: qType,
+      subQuestions,
+      structuredTables: [],
+      mediaItems: [],
+    });
+
     const issues: string[] = [];
     if (!finalAnswer) issues.push('缺少标准答案');
     if ((qType === 'single_choice' || qType === 'multiple_choice') && options.length < 2) {
       issues.push('选择题选项不完整');
     }
+    if (flatCheck.isFlattened) {
+      issues.push(...flatCheck.reasons);
+    }
 
     results.push({
       rawNumber: blk.rawNumber,
       sectionTitle: blk.sectionTitle,
+      paperSectionLabel,
       type: qType,
       stem: stem || rawBody,
       options,
@@ -387,6 +417,7 @@ export function segmentExamTextDeterministically(params: {
       explanation: finalExplanation,
       scoringRubric: [],
       subQuestions,
+      structuredTables: [],
       sharedMaterial: blk.sharedMaterial,
       difficulty: qType === 'calculation' || qType === 'modeling' || qType === 'material_analysis' || qType === 'programming' ? 'hard' : 'medium',
       paperScore,
@@ -394,6 +425,15 @@ export function segmentExamTextDeterministically(params: {
       kpHints: [],
       aiModel: 'local_deterministic',
       issues,
+      extractionMeta: flatCheck.isFlattened
+        ? {
+            engine: 'local_deterministic',
+            hasComplexTable: true,
+            tableFlattenedSuspected: true,
+            suspectedRecognitionError: true,
+            qualityFlags: flatCheck.reasons,
+          }
+        : undefined,
     });
   }
 
@@ -546,6 +586,30 @@ export function crossValidateExtractedQuestion(item: ExtractedRawQuestion): Type
     suggestedType = 'material_analysis';
   }
 
+  // Check table-fill question misclassified as calculation/analysis (e.g., OSI/RM merged-cell table)
+  const blankMarkers = extractNumberedBlankMarkers(stem);
+  const hasTableBlanks = (item.structuredTables || []).some((t) => (t.blanks?.length || 0) >= 2);
+  if (
+    (TABLE_REFERENCE_RE.test(stem) || hasTableBlanks) &&
+    (blankMarkers.length >= 2 || hasTableBlanks) &&
+    (item.type === 'calculation' || item.type === 'analysis')
+  ) {
+    reasons.push(`表格填空题包含 ${Math.max(blankMarkers.length, 2)} 个编号填空，实际作答类型应为 fill_blank（原卷大题类别单独保留）`);
+    suggestedType = 'fill_blank';
+  }
+
+  // Check flattened table OCR anomaly
+  const flatCheck = detectFlattenedTableAnomaly({
+    stem,
+    type: item.type,
+    subQuestions: item.subQuestions,
+    structuredTables: item.structuredTables,
+    mediaItems: [],
+  });
+  if (flatCheck.isFlattened) {
+    reasons.push(...flatCheck.reasons);
+  }
+
   const conf = item.extractionMeta?.confidence ?? 0.9;
   const typeConf = item.extractionMeta?.typeConfidence ?? 0.9;
   const lowConfidence = conf < 0.72 || typeConf < 0.72;
@@ -625,11 +689,17 @@ export async function extractQuestionsChunkWithAi(params: {
    - 无选项的简答/计算/证明题绝不能默认标为 single_choice；
    - 代码块中的变量/语句绝不能拆成选项；
    - 若确实难以判断，将 typeUncertain 设为 true 并降低 typeConfidence。
-4. 【区域定位与配图裁剪】针对图片输入，为每道题输出 0..1000 归一化坐标 sourceBbox=[x,y,width,height]；若题目确实依赖独立图形（拓扑图/电路图/UML/函数图），设 needsDiagram=true 并输出仅包含纯图形区域（避开答案与文字）的 figureBbox=[x,y,width,height]；若图形上覆盖了无法可靠去除的教师手写批注，设 figureHasUnremovableAnnotations=true。`;
+4. 【区域定位、多图与复杂表格】针对图片/PDF 渲染页输入：
+   - 为每道题输出 0..1000 归一化坐标 sourceBbox=[x,y,width,height]。
+   - 若题目包含一个或多个图表（拓扑图/电路图/UML/函数图/复杂表格/选项图/公共材料图/答案图，支持跨页），输出 visualRegions 数组，每项包含 role（stem/option/sub_question/shared_material/explanation/reference_answer）、bbox=[x,y,width,height]、caption、pageNumber、optionKey（选项图必填 A/B/C/D）、isTable（是否为表格裁剪）。严禁把参考答案或解析区域标成 stem！
+   - 若题目包含合并单元格（rowSpan/colSpan）或表格填空（如 OSI/RM 与 TCP/IP 对照表、状态转换表），必须优先输出 structuredTables（严格还原表头、每行单元格、rowSpan、colSpan 和填空编号 blankId/blankLabel），并同时给出该表格在原页上的 visualRegions（isTable=true）以便必要时高清裁剪保底。
+   - 若已输出 structuredTables 或表格原图裁剪，stem 中仅保留简洁引导题干（如「根据 OSI/RM 和 TCP/IP，填写下面的表格。」），严禁再把被压平的表格零散文字重复堆进 stem！
+   - 独立区分原卷大题类别（paperSectionLabel，如「五、综合题」）与实际作答类型（type，如表格填空应填 fill_blank）。
+   - 若图形上覆盖了无法可靠去除的教师手写批注，设 figureHasUnremovableAnnotations=true。`;
 
   const auxOcrSection = useVision
     ? params.chunkText.trim()
-      ? `\n辅助参考 OCR（可能存在错字、批注干扰或漏字，请以图片实际视觉内容为准）：\n${params.chunkText.slice(0, 2200)}`
+      ? `\n辅助参考 OCR（可能存在错字、批注干扰或表格被压平，请以图片实际视觉版面与表格边框为准）：\n${params.chunkText.slice(0, 2200)}`
       : '\n（无辅助 OCR，请完全依据图片视觉内容精准提取）'
     : `\n待提取内容：\n${params.chunkText.slice(0, 7500)}`;
 
@@ -640,12 +710,13 @@ export async function extractQuestionsChunkWithAi(params: {
   "questions": [
     {
       "rawNumber": "原始题号（无则按顺序 1, 2...）",
-      "sectionTitle": "大题分组名称（如 一、单选题）",
+      "sectionTitle": "大题分组名称（如 五、综合题）",
+      "paperSectionLabel": "原卷大题原始标题（与实际作答 type 独立保存）",
       "type": "single_choice|multiple_choice|true_false|fill_blank|short_answer|analysis|calculation|programming|modeling|material_analysis|code_reading|code_fill|proof",
       "typeConfidence": 0.95,
       "typeUncertain": false,
       "confidence": 0.94,
-      "stem": "清洗后的干净题干（保留 LaTeX 公式与代码缩进，不含教师批注和界面元素）",
+      "stem": "清洗后的干净题干（若有 structuredTables 或表格原图，不要把压平的表格文字重复拼进 stem）",
       "options": ["A. 干净选项文本", "B. 干净选项文本"],
       "answer": "原卷印刷标准答案（若仅为教师手写/打勾猜测可留空或填候选值并设 answerFromTeacherAnnotation=true）",
       "answerFromOfficialPrint": false,
@@ -656,12 +727,24 @@ export async function extractQuestionsChunkWithAi(params: {
       "cleaningNotes": "清洗说明（可选）",
       "sharedMaterial": "公共材料（如有）",
       "subQuestions": [{"label": "(1)", "prompt": "小问内容", "score": 10, "answer": ""}],
+      "structuredTables": [
+        {
+          "id": "tbl_1",
+          "title": "表格标题（可选）",
+          "headers": [{"cells": [{"content": "列1", "isHeader": true}, {"content": "列2", "colSpan": 2, "isHeader": true}]}],
+          "rows": [{"cells": [{"content": "应用层"}, {"content": "应用层", "rowSpan": 3}, {"content": "FTP、HTTP", "rowSpan": 3}]}, {"cells": [{"content": "（1）", "blankId": "1", "blankLabel": "（1）"}]}],
+          "blanks": [{"id": "1", "label": "（1）", "answer": "会话层"}]
+        }
+      ],
       "paperScore": 2,
       "difficulty": "easy|medium|hard",
       "kpHints": ["考点关键词"],
       "sourceBbox": [40, 120, 920, 380],
       "needsDiagram": false,
       "figureBbox": null,
+      "visualRegions": [
+        {"role": "stem", "bbox": [60, 220, 880, 420], "caption": "原卷表格/图示", "pageNumber": 1, "isTable": true}
+      ],
       "figureHasUnremovableAnnotations": false
     }
   ]
@@ -772,6 +855,56 @@ ${auxOcrSection}`;
     const figureBbox =
       q.needsDiagram || q.needsImage || Array.isArray(q.figureBbox) ? parseNormalizedBbox(q.figureBbox) : null;
     const figureHasUnremovableAnnotations = Boolean(q.figureHasUnremovableAnnotations);
+    const structuredTables = normalizeStructuredTables(q.structuredTables);
+
+    const validRegionRoles = new Set<QuestionMediaRole>([
+      'stem',
+      'option',
+      'sub_question',
+      'shared_material',
+      'explanation',
+      'reference_answer',
+    ]);
+    const visualRegions: ImportVisualRegionRef[] = [];
+    if (Array.isArray(q.visualRegions)) {
+      for (const vr of q.visualRegions) {
+        if (!vr || typeof vr !== 'object') continue;
+        const vro = vr as Record<string, unknown>;
+        const parsedBbox = parseNormalizedBbox(vro.bbox);
+        if (!parsedBbox) continue;
+        const rawRole = String(vro.role || 'stem') as QuestionMediaRole;
+        const role: QuestionMediaRole = validRegionRoles.has(rawRole) ? rawRole : 'stem';
+        const pgNo =
+          typeof vro.pageNumber === 'number' && Number.isFinite(vro.pageNumber) && vro.pageNumber > 0
+            ? Math.floor(vro.pageNumber)
+            : params.pageNo;
+        visualRegions.push({
+          role,
+          bbox: parsedBbox,
+          caption: String(vro.caption || '').trim() || undefined,
+          pageNumber: pgNo,
+          optionKey: typeof vro.optionKey === 'string' && vro.optionKey.trim() ? vro.optionKey.trim().toUpperCase() : undefined,
+          subQuestionId: typeof vro.subQuestionId === 'string' && vro.subQuestionId.trim() ? vro.subQuestionId.trim() : undefined,
+          isTable: Boolean(vro.isTable),
+        });
+      }
+    }
+    if (visualRegions.length === 0 && figureBbox) {
+      visualRegions.push({
+        role: 'stem',
+        bbox: figureBbox,
+        caption: `第${String(q.rawNumber || i + 1)}题配图`,
+        pageNumber: params.pageNo,
+      });
+    }
+
+    const flatCheck = detectFlattenedTableAnomaly({
+      stem,
+      type: qType,
+      subQuestions: subs,
+      structuredTables,
+      mediaItems: visualRegions.map((vr) => ({ role: vr.role })),
+    });
 
     const extractionMeta: ImportExtractionMeta = {
       engine: engineLabel,
@@ -784,11 +917,15 @@ ${auxOcrSection}`;
       typeUncertain,
       sourceBbox,
       figureBbox,
+      visualRegions: visualRegions.length > 0 ? visualRegions : undefined,
       figureHasUnremovableAnnotations,
+      hasComplexTable: structuredTables.length > 0 || visualRegions.some((r) => r.isTable) || flatCheck.isFlattened,
+      tableFlattenedSuspected: flatCheck.isFlattened,
       candidateAnswerEvidence: candidateEvidence || undefined,
       removedAnnotations: removedAnnotations.length > 0 ? Array.from(new Set(removedAnnotations)) : undefined,
       cleaningNotes: String(q.cleaningNotes || '').trim() || undefined,
-      suspectedRecognitionError: confidence < 0.72 || typeConfidence < 0.72,
+      suspectedRecognitionError: confidence < 0.72 || typeConfidence < 0.72 || flatCheck.isFlattened,
+      qualityFlags: flatCheck.reasons.length > 0 ? flatCheck.reasons : undefined,
     };
 
     const issues: string[] = [];
@@ -798,10 +935,12 @@ ${auxOcrSection}`;
     }
     if (typeUncertain) issues.push('题型待人工确认');
     if (figureHasUnremovableAnnotations) issues.push('配图含难以清除的教师批注，需人工核对');
+    if (flatCheck.isFlattened) issues.push(...flatCheck.reasons);
 
     const extractedItem: ExtractedRawQuestion = {
       rawNumber: String(q.rawNumber || i + 1),
       sectionTitle: String(q.sectionTitle || ''),
+      paperSectionLabel: String(q.paperSectionLabel || q.sectionTitle || '').trim(),
       type: qType,
       stem,
       options: opts,
@@ -811,6 +950,7 @@ ${auxOcrSection}`;
       explanation: String(q.explanation || '').trim(),
       scoringRubric: [],
       subQuestions: subs,
+      structuredTables,
       sharedMaterial: String(q.sharedMaterial || '').trim(),
       difficulty: normalizeDifficultyFromText(String(q.difficulty || 'medium')),
       paperScore: typeof q.paperScore === 'number' && q.paperScore > 0 ? q.paperScore : null,

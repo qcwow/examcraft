@@ -16,6 +16,7 @@ import {
   batchUpdateImportItemsForUser,
   cancelImportJob,
   createImportJobForUser,
+  cropAndAttachImportItemMediaForUser,
   deleteImportItemForUser,
   estimateImportCost,
   getImportConfig,
@@ -415,6 +416,38 @@ router.post('/items/:itemId/dual-verify', async (req, res, next) => {
   try {
     const user = getReqUser(req);
     res.json({ item: await runDualVerifyOnItemForUser(user, req.params.itemId) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/items/:itemId/crop-media', async (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    const body = (req.body || {}) as Record<string, unknown>;
+    const sourceMaterialMediaId = String(body.sourceMaterialMediaId || '').trim();
+    const bbox = body.bbox;
+    if (
+      !sourceMaterialMediaId ||
+      !Array.isArray(bbox) ||
+      bbox.length !== 4 ||
+      !bbox.every((n) => typeof n === 'number' && Number.isFinite(n))
+    ) {
+      res.status(400).json({ error: '请提供有效的 sourceMaterialMediaId 与四元归一化裁剪坐标 bbox [x,y,w,h]' });
+      return;
+    }
+    const result = await cropAndAttachImportItemMediaForUser(user, req.params.itemId, {
+      sourceMaterialMediaId,
+      bbox: bbox as [number, number, number, number],
+      role: typeof body.role === 'string' ? (body.role as any) : undefined,
+      optionKey: typeof body.optionKey === 'string' ? body.optionKey : undefined,
+      subQuestionId: typeof body.subQuestionId === 'string' ? body.subQuestionId : undefined,
+      displayPosition: typeof body.displayPosition === 'string' ? (body.displayPosition as any) : undefined,
+      caption: typeof body.caption === 'string' ? body.caption : undefined,
+      pageNumber: typeof body.pageNumber === 'number' ? body.pageNumber : undefined,
+      replaceMediaRefId: typeof body.replaceMediaRefId === 'string' ? body.replaceMediaRefId : undefined,
+    });
+    res.status(201).json(result);
   } catch (err) {
     next(err);
   }

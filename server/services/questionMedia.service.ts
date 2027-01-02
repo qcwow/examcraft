@@ -1,17 +1,34 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
   AuthUser,
+  BatchMediaImportItemResult,
+  BatchMediaImportResult,
+  BatchMediaManifestEntry,
   ImageReviewStatus,
   MaterialMediaItem,
+  QuestionLocatorMatch,
+  QuestionLocatorQuery,
+  QuestionMediaDisplayPosition,
   QuestionMediaItem,
   QuestionMediaRole,
+  QuestionMediaVerifyItem,
+  QuestionMediaVerifyResult,
+  QuestionType,
+  StructuredTableSpec,
 } from '../../shared/contracts/index.ts';
-import { BACKUPS_DIR, db, MEDIA_DIR, nowIso, runInTransaction, uid } from '../db.ts';
+import { BACKUPS_DIR, db, MEDIA_DIR, nowIso, runInTransaction, safeJsonParse, uid } from '../db.ts';
 import { assertCourseAccess } from './coursePermissions.ts';
 import { assertQuestionManageable, assertQuestionVisible, HttpError } from './permissions.ts';
 import { logSecurityAudit } from './securityAudit.ts';
 import { invalidatePastPaperAuditCacheByQuestion } from './pastPaperCacheInvalidator.ts';
+import {
+  ANSWER_IMAGE_LEAK_RE,
+  detectFlattenedTableAnomaly,
+  normalizeStructuredTables,
+  TABLE_REFERENCE_RE,
+} from './questionTableQuality.ts';
 
 export const ALLOWED_IMAGE_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 export const MAX_MEDIA_BYTES = 10 * 1024 * 1024; // 10 MB
@@ -19,9 +36,36 @@ export const VALID_MEDIA_ROLES = new Set<QuestionMediaRole>([
   'stem',
   'option',
   'sub_question',
+  'shared_material',
   'explanation',
   'reference_answer',
 ]);
+export const VALID_DISPLAY_POSITIONS = new Set<QuestionMediaDisplayPosition>([
+  'above_stem',
+  'below_stem',
+  'inline',
+  'option',
+  'material',
+  'answer',
+]);
+
+function sha256Hex(buf: Buffer): string {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function defaultDisplayPositionForRole(role: QuestionMediaRole): QuestionMediaDisplayPosition {
+  switch (role) {
+    case 'option':
+      return 'option';
+    case 'shared_material':
+      return 'material';
+    case 'explanation':
+    case 'reference_answer':
+      return 'answer';
+    default:
+      return 'below_stem';
+  }
+}
 
 const MIME_TO_EXT: Record<string, string> = {
   'image/png': '.png',
@@ -187,6 +231,12 @@ export function serializeQuestionMediaRow(row: Record<string, unknown>): Questio
     sourceMaterialId: row.source_material_id ? String(row.source_material_id) : null,
     sourcePage: row.source_page !== null && row.source_page !== undefined ? Number(row.source_page) : null,
     sourceQuestionNo: row.source_question_no ? String(row.source_question_no) : undefined,
+    sourceFile: row.source_file ? String(row.source_file) : undefined,
+    contentHash: row.content_hash ? String(row.content_hash) : undefined,
+    batchKey: row.batch_key ? String(row.batch_key) : undefined,
+    displayPosition: row.display_position
+      ? (String(row.display_position) as QuestionMediaDisplayPosition)
+      : defaultDisplayPositionForRole(String(row.role || 'stem') as QuestionMediaRole),
     bbox: (() => {
       if (!row.bbox_json) return null;
       try {
@@ -312,16 +362,21 @@ export function saveQuestionMediaBuffer(params: {
   optionKey?: string;
   subQuestionId?: string;
   sortOrder?: number;
+  displayPosition?: QuestionMediaDisplayPosition;
   caption?: string;
   altText?: string;
   sourceMaterialId?: string | null;
   sourcePage?: number | null;
   sourceQuestionNo?: string;
+  sourceFile?: string;
+  batchKey?: string;
   extractionMethod?: string;
   bbox?: number[] | null;
   uploadedByUserId?: string | null;
   clearNeedsImage?: boolean;
-}): QuestionMediaItem {
+  /** When true, identical (questionId, role, optionKey, subQuestionId, sha256) reuses existing media idempotently */
+  dedupeByHash?: boolean;
+}): QuestionMediaItem & { deduplicated?: boolean } {
   if (!VALID_MEDIA_ROLES.has(params.role)) {
     throw new HttpError(400, `无效的图片用途角色: ${params.role}`, 'VALIDATION_ERROR');
   }
@@ -333,6 +388,56 @@ export function saveQuestionMediaBuffer(params: {
   if (!qRow) throw new HttpError(404, '题目不存在', 'NOT_FOUND');
 
   const meta = inspectImageBuffer(params.buffer);
+  const contentHash = sha256Hex(params.buffer);
+  const normOptionKey = (params.optionKey || '').trim().toUpperCase();
+  const normSubQuestionId = (params.subQuestionId || '').trim();
+  const displayPos: QuestionMediaDisplayPosition =
+    params.displayPosition && VALID_DISPLAY_POSITIONS.has(params.displayPosition)
+      ? params.displayPosition
+      : defaultDisplayPositionForRole(params.role);
+
+  // Idempotency check: prevent duplicate media files & rows on repeat batch execution!
+  if (params.dedupeByHash) {
+    const existing = db
+      .prepare(`
+        SELECT * FROM question_media
+        WHERE question_id = ? AND role = ? AND COALESCE(option_key, '') = ? AND COALESCE(sub_question_id, '') = ? AND content_hash = ?
+        LIMIT 1
+      `)
+      .get(qRow.id, params.role, normOptionKey, normSubQuestionId, contentHash) as Record<string, unknown> | undefined;
+    if (existing) {
+      const existingAbs = resolveSafeMediaAbsolutePath(String(existing.storage_path || ''));
+      if (fs.existsSync(existingAbs)) {
+        // Refresh optional metadata cleanly without creating a second file
+        db.prepare(`
+          UPDATE question_media
+          SET sort_order = COALESCE(?, sort_order),
+              display_position = COALESCE(?, display_position),
+              caption = CASE WHEN ? != '' THEN ? ELSE caption END,
+              source_file = CASE WHEN ? != '' THEN ? ELSE source_file END,
+              source_page = COALESCE(?, source_page),
+              source_question_no = CASE WHEN ? != '' THEN ? ELSE source_question_no END,
+              bbox_json = COALESCE(?, bbox_json)
+          WHERE id = ?
+        `).run(
+          params.sortOrder !== undefined ? Math.floor(params.sortOrder) : null,
+          params.displayPosition ? displayPos : null,
+          (params.caption || '').trim(),
+          (params.caption || '').trim().slice(0, 240),
+          (params.sourceFile || '').trim(),
+          (params.sourceFile || '').trim().slice(0, 260),
+          params.sourcePage ?? null,
+          (params.sourceQuestionNo || '').trim(),
+          (params.sourceQuestionNo || '').trim().slice(0, 40),
+          params.bbox ? JSON.stringify(params.bbox) : null,
+          String(existing.id)
+        );
+        const refreshed = db.prepare('SELECT * FROM question_media WHERE id = ?').get(String(existing.id)) as Record<string, unknown>;
+        return { ...serializeQuestionMediaRow(refreshed), deduplicated: true };
+      }
+    }
+  }
+
   const id = uid();
   const relDir = path.join('questions', qRow.id);
   const relPath = path.join(relDir, `${id}${meta.ext}`);
@@ -345,26 +450,27 @@ export function saveQuestionMediaBuffer(params: {
       .prepare('SELECT COALESCE(MAX(sort_order), -1) AS m FROM question_media WHERE question_id = ? AND role = ?')
       .get(qRow.id, params.role) as { m: number }
   ).m;
-  const sortOrder = params.sortOrder !== undefined ? params.sortOrder : existingMax + 1;
+  const sortOrder = params.sortOrder !== undefined ? Math.floor(params.sortOrder) : existingMax + 1;
   const vis = qRow.owner_user_id || qRow.visibility === 'private' ? 'private' : 'public';
   const now = nowIso();
 
   runInTransaction(() => {
     db.prepare(`
       INSERT INTO question_media (
-        id, question_id, course_id, role, option_key, sub_question_id, sort_order,
+        id, question_id, course_id, role, option_key, sub_question_id, sort_order, display_position,
         caption, alt_text, storage_path, mime_type, file_size, width, height,
-        source_material_id, source_page, source_question_no, extraction_method, bbox_json,
-        visibility, owner_user_id, uploaded_by_user_id, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        source_material_id, source_page, source_question_no, source_file, content_hash, batch_key,
+        extraction_method, bbox_json, visibility, owner_user_id, uploaded_by_user_id, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
       qRow.id,
       qRow.course_id,
       params.role,
-      (params.optionKey || '').trim().toUpperCase(),
-      (params.subQuestionId || '').trim(),
+      normOptionKey,
+      normSubQuestionId,
       sortOrder,
+      displayPos,
       (params.caption || '').trim().slice(0, 240),
       (params.altText || params.caption || '题目图示').trim().slice(0, 240),
       relPath,
@@ -375,6 +481,9 @@ export function saveQuestionMediaBuffer(params: {
       params.sourceMaterialId ?? null,
       params.sourcePage ?? null,
       (params.sourceQuestionNo || '').trim().slice(0, 40),
+      (params.sourceFile || '').trim().slice(0, 260),
+      contentHash,
+      (params.batchKey || '').trim().slice(0, 120),
       params.extractionMethod || 'manual_upload',
       params.bbox ? JSON.stringify(params.bbox) : null,
       vis,
@@ -385,13 +494,20 @@ export function saveQuestionMediaBuffer(params: {
 
     if (
       params.clearNeedsImage !== false &&
-      (params.role === 'stem' || params.role === 'option' || params.role === 'sub_question')
+      (params.role === 'stem' ||
+        params.role === 'option' ||
+        params.role === 'sub_question' ||
+        params.role === 'shared_material')
     ) {
       db.prepare(`
         UPDATE questions
         SET needs_image = 0,
             missing_image_reason = '',
-            image_review_status = CASE WHEN image_review_status = 'needs_image' THEN 'verified' ELSE 'verified' END
+            image_review_status = CASE
+              WHEN image_review_status IN ('needs_image', 'wrong_image', 'cropped_incomplete') THEN 'recovered'
+              WHEN image_review_status = 'none' THEN 'recovered'
+              ELSE image_review_status
+            END
         WHERE id = ?
       `).run(qRow.id);
     }
@@ -399,11 +515,11 @@ export function saveQuestionMediaBuffer(params: {
 
   const row = db.prepare('SELECT * FROM question_media WHERE id = ?').get(id) as Record<string, unknown>;
   invalidatePastPaperAuditCacheByQuestion(qRow.id, qRow.course_id);
-  return serializeQuestionMediaRow(row);
+  return { ...serializeQuestionMediaRow(row), deduplicated: false };
 }
 
 /**
- * Copy a material_media asset onto a question as question_media (preserving original image file cleanly).
+ * Copy a material_media asset onto a question as question_media (preserving original image file & full metadata cleanly).
  */
 export function attachMaterialMediaToQuestion(params: {
   materialMediaId: string;
@@ -412,11 +528,16 @@ export function attachMaterialMediaToQuestion(params: {
   optionKey?: string;
   subQuestionId?: string;
   sortOrder?: number;
+  displayPosition?: QuestionMediaDisplayPosition;
   caption?: string;
   sourceQuestionNo?: string;
+  sourceFile?: string;
+  bbox?: number[] | null;
+  batchKey?: string;
   extractionMethod?: string;
   uploadedByUserId?: string | null;
-}): QuestionMediaItem {
+  dedupeByHash?: boolean;
+}): QuestionMediaItem & { deduplicated?: boolean } {
   const matMedia = db.prepare('SELECT * FROM material_media WHERE id = ?').get(params.materialMediaId) as
     | Record<string, unknown>
     | undefined;
@@ -425,6 +546,12 @@ export function attachMaterialMediaToQuestion(params: {
   const srcPath = resolveSafeMediaAbsolutePath(String(matMedia.storage_path));
   if (!fs.existsSync(srcPath)) throw new HttpError(404, '原始图片文件已丢失', 'MEDIA_FILE_MISSING');
   const buf = fs.readFileSync(srcPath);
+  const existingBbox =
+    params.bbox !== undefined
+      ? params.bbox
+      : matMedia.bbox_json
+        ? safeJsonParse<number[] | null>(String(matMedia.bbox_json), null)
+        : null;
 
   return saveQuestionMediaBuffer({
     questionId: params.questionId,
@@ -433,12 +560,17 @@ export function attachMaterialMediaToQuestion(params: {
     optionKey: params.optionKey,
     subQuestionId: params.subQuestionId,
     sortOrder: params.sortOrder,
+    displayPosition: params.displayPosition,
     caption: params.caption || String(matMedia.caption || ''),
     sourceMaterialId: String(matMedia.material_id),
     sourcePage: matMedia.page_number !== null && matMedia.page_number !== undefined ? Number(matMedia.page_number) : null,
     sourceQuestionNo: params.sourceQuestionNo,
+    sourceFile: params.sourceFile || String(matMedia.original_ref || ''),
+    bbox: existingBbox,
+    batchKey: params.batchKey,
     extractionMethod: params.extractionMethod || String(matMedia.extraction_method || 'recovered'),
     uploadedByUserId: params.uploadedByUserId || null,
+    dedupeByHash: params.dedupeByHash,
   });
 }
 
@@ -618,9 +750,10 @@ export function replaceQuestionMediaBuffer(
   fs.writeFileSync(nextAbs, buffer);
 
   const oldAbs = resolveSafeMediaAbsolutePath(String(row.storage_path));
+  const nextHash = sha256Hex(buffer);
   db.prepare(`
     UPDATE question_media
-    SET storage_path = ?, mime_type = ?, file_size = ?, width = ?, height = ?,
+    SET storage_path = ?, mime_type = ?, file_size = ?, width = ?, height = ?, content_hash = ?,
         caption = COALESCE(?, caption), alt_text = COALESCE(?, alt_text),
         uploaded_by_user_id = ?
     WHERE id = ?
@@ -630,6 +763,7 @@ export function replaceQuestionMediaBuffer(
     buffer.length,
     meta.width,
     meta.height,
+    nextHash,
     caption !== undefined ? caption.trim().slice(0, 240) : null,
     caption !== undefined ? caption.trim().slice(0, 240) : null,
     user.id,
@@ -645,6 +779,7 @@ export function replaceQuestionMediaBuffer(
   }
 
   const updated = db.prepare('SELECT * FROM question_media WHERE id = ?').get(mediaId) as Record<string, unknown>;
+  invalidatePastPaperAuditCacheByQuestion(String(row.question_id), row.course_id ? String(row.course_id) : undefined);
   return serializeQuestionMediaRow(updated);
 }
 
@@ -656,10 +791,13 @@ export function updateQuestionMediaMeta(
     optionKey?: string;
     subQuestionId?: string;
     sortOrder?: number;
+    displayPosition?: QuestionMediaDisplayPosition;
     caption?: string;
     altText?: string;
     sourceMaterialId?: string | null;
     sourcePage?: number | null;
+    sourceFile?: string;
+    sourceQuestionNo?: string;
     bbox?: [number, number, number, number] | null;
   }
 ): QuestionMediaItem {
@@ -672,6 +810,9 @@ export function updateQuestionMediaMeta(
   if (patch.role !== undefined && !VALID_MEDIA_ROLES.has(patch.role)) {
     throw new HttpError(400, '无效的图片用途角色', 'VALIDATION_ERROR');
   }
+  if (patch.displayPosition !== undefined && !VALID_DISPLAY_POSITIONS.has(patch.displayPosition)) {
+    throw new HttpError(400, '无效的图片显示位置', 'VALIDATION_ERROR');
+  }
 
   db.prepare(`
     UPDATE question_media
@@ -679,10 +820,13 @@ export function updateQuestionMediaMeta(
         option_key = COALESCE(?, option_key),
         sub_question_id = COALESCE(?, sub_question_id),
         sort_order = COALESCE(?, sort_order),
+        display_position = COALESCE(?, display_position),
         caption = COALESCE(?, caption),
         alt_text = COALESCE(?, alt_text),
         source_material_id = CASE WHEN ? = 1 THEN ? ELSE source_material_id END,
         source_page = CASE WHEN ? = 1 THEN ? ELSE source_page END,
+        source_file = COALESCE(?, source_file),
+        source_question_no = COALESCE(?, source_question_no),
         bbox_json = CASE WHEN ? = 1 THEN ? ELSE bbox_json END
     WHERE id = ?
   `).run(
@@ -690,18 +834,22 @@ export function updateQuestionMediaMeta(
     patch.optionKey !== undefined ? patch.optionKey.trim().toUpperCase() : null,
     patch.subQuestionId !== undefined ? patch.subQuestionId.trim() : null,
     typeof patch.sortOrder === 'number' && Number.isFinite(patch.sortOrder) ? Math.floor(patch.sortOrder) : null,
+    patch.displayPosition ?? null,
     patch.caption !== undefined ? patch.caption.trim().slice(0, 240) : null,
     patch.altText !== undefined ? patch.altText.trim().slice(0, 240) : null,
     patch.sourceMaterialId !== undefined ? 1 : 0,
     patch.sourceMaterialId ?? null,
     patch.sourcePage !== undefined ? 1 : 0,
     patch.sourcePage ?? null,
+    patch.sourceFile !== undefined ? patch.sourceFile.trim().slice(0, 260) : null,
+    patch.sourceQuestionNo !== undefined ? patch.sourceQuestionNo.trim().slice(0, 40) : null,
     patch.bbox !== undefined ? 1 : 0,
     patch.bbox ? JSON.stringify(patch.bbox) : null,
     mediaId
   );
 
   const updated = db.prepare('SELECT * FROM question_media WHERE id = ?').get(mediaId) as Record<string, unknown>;
+  invalidatePastPaperAuditCacheByQuestion(String(row.question_id), row.course_id ? String(row.course_id) : undefined);
   return serializeQuestionMediaRow(updated);
 }
 
@@ -750,7 +898,7 @@ export function loadQuestionMediaForAi(
   const maxImages = Math.max(1, Math.min(8, options?.maxImages ?? 4));
 
   const allowedRoles: QuestionMediaRole[] = [];
-  if (includeStem) allowedRoles.push('stem', 'option', 'sub_question');
+  if (includeStem) allowedRoles.push('stem', 'option', 'sub_question', 'shared_material');
   if (includeRef) allowedRoles.push('reference_answer', 'explanation');
   if (allowedRoles.length === 0) return [];
 
@@ -759,13 +907,14 @@ export function loadQuestionMediaForAi(
     .prepare(`
       SELECT * FROM question_media
       WHERE question_id = ? AND role IN (${placeholders})
-      ORDER BY CASE role WHEN 'stem' THEN 0 WHEN 'option' THEN 1 WHEN 'sub_question' THEN 2 WHEN 'reference_answer' THEN 3 ELSE 4 END,
+      ORDER BY CASE role WHEN 'shared_material' THEN 0 WHEN 'stem' THEN 1 WHEN 'option' THEN 2 WHEN 'sub_question' THEN 3 WHEN 'reference_answer' THEN 4 ELSE 5 END,
                sort_order ASC
       LIMIT ?
     `)
     .all(questionId, ...allowedRoles, maxImages) as Array<Record<string, unknown>>;
 
   const roleLabels: Record<QuestionMediaRole, string> = {
+    shared_material: '公共材料图示',
     stem: '题目原图',
     option: '选项图示',
     sub_question: '子问题图示',
@@ -809,7 +958,7 @@ export function loadQuestionMediaForAi(
 // ===== MISSING-IMAGE DETECTION, CLASSIFICATION & MATERIAL RECOVERY =====
 
 const STRONG_VISUAL_DEP_RE =
-  /(如图所示|如下图|见下图|见上图|见图\s*\d|如图\s*\d|根据下图|根据上图|根据图示|图中所示|图示如下|下图所示|上图所示|由图可知|看图|读图|图\s*\d+[-–.]\d+|如下左表所示|如上右表所示|如图\s*\d+\s*左表|如图\s*\d+\s*右表)/;
+  /(如图所示|如下图|见下图|见上图|见图\s*\d|如图\s*\d|根据下图|根据上图|根据图示|图中所示|图示如下|下图所示|上图所示|由图可知|看图|读图|图\s*\d+[-–.]\d+|如下左表所示|如上右表所示|如图\s*\d+\s*左表|如图\s*\d+\s*右表|填写下[面列]?的?表格|填写下表|完成下表|如下表所示|见下表|填入下表)/;
 
 const DOMAIN_DIAGRAM_RE =
   /(网络拓扑图?|拓扑结构|电路图|流程图|UML\s*图|用例图|类图|时序图|顺序图|状态图|状态转换图|活动图|坐标图|函数图|树形图|二叉树|哈夫曼树|路由表|波形图|逻辑图|真值表|状态机)/i;
@@ -1239,13 +1388,19 @@ export function resolveQuestionMissingImageStatusByAdmin(
     );
   } else {
     if (payload.status === 'verified') {
-      const cnt = (
-        db
-          .prepare("SELECT COUNT(*) AS c FROM question_media WHERE question_id = ?")
-          .get(questionId) as { c: number }
-      ).c;
-      if (cnt === 0) {
+      const verify = verifyQuestionMediaIntegrity(admin, questionId);
+      if (verify.mediaCount === 0) {
         throw new HttpError(400, '尚未上传任何题目图片，请先上传图片或选择「确认文字完整无需配图」', 'NO_MEDIA_ATTACHED');
+      }
+      const blockingMediaIssues = verify.qualityIssues.filter(
+        (msg) => msg.includes('损坏') || msg.includes('不存在') || msg.includes('混入') || msg.includes('压平')
+      );
+      if (verify.brokenMediaCount > 0 || blockingMediaIssues.length > 0) {
+        throw new HttpError(
+          400,
+          `存在未解决的图片质量异常，禁止标为人工核验完成：${blockingMediaIssues.join('；') || '包含损坏或缺失图片'}`,
+          'MEDIA_QUALITY_BLOCKED'
+        );
       }
     }
     db.prepare(`UPDATE questions SET needs_image = 0, missing_image_reason = '', image_review_status = ? WHERE id = ?`).run(
@@ -1254,10 +1409,743 @@ export function resolveQuestionMissingImageStatusByAdmin(
     );
   }
 
+  invalidatePastPaperAuditCacheByQuestion(questionId);
   return {
     ok: true,
     questionId,
     needsImage: payload.status === 'needs_image' || payload.status === 'wrong_image',
     imageReviewStatus: payload.status,
+  };
+}
+
+// ===== STANDARDIZED QUESTION LOCATOR, REORDER, VERIFICATION & IDEMPOTENT BATCH MEDIA IMPORT =====
+
+function normalizeRawNumberToken(raw: string | undefined | null): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  return s
+    .replace(/^第\s*/, '')
+    .replace(/\s*题$/, '')
+    .replace(/[.、．:：]+$/, '')
+    .trim();
+}
+
+/**
+ * Locate existing questions by courseId, questionId, templateId, rawNumber, sourceFile, pageNumber, or keyword.
+ * Strictly enforces course access & private question isolation.
+ */
+export function locateQuestionsForMedia(user: AuthUser, query: QuestionLocatorQuery): QuestionLocatorMatch[] {
+  const limit = Math.max(1, Math.min(100, Number(query.limit || 30)));
+  const normRawNo = normalizeRawNumberToken(query.rawNumber);
+  const sourceFileFilter = String(query.sourceFile || '').trim().toLowerCase();
+  const keywordFilter = String(query.keyword || '').trim().toLowerCase();
+  const targetPage =
+    query.pageNumber !== undefined && query.pageNumber !== null && Number.isFinite(Number(query.pageNumber))
+      ? Number(query.pageNumber)
+      : null;
+
+  if (query.courseId) {
+    assertCourseAccess(user, query.courseId);
+  }
+
+  // 1. Direct exact questionId lookup
+  if (query.questionId) {
+    const qRow = assertQuestionVisible(query.questionId, user);
+    assertCourseAccess(user, String(qRow.course_id));
+    if (query.courseId && String(qRow.course_id) !== query.courseId) return [];
+    const courseRow = db.prepare('SELECT name FROM courses WHERE id = ?').get(String(qRow.course_id)) as { name?: string } | undefined;
+    const media = listQuestionMedia(String(qRow.id), user.role === 'admin' || !isQuestionAnswerMediaLockedForUser(user, String(qRow.id)));
+    return [
+      {
+        questionId: String(qRow.id),
+        courseId: String(qRow.course_id),
+        courseName: courseRow?.name,
+        type: String(qRow.type || 'short_answer') as QuestionType,
+        paperSectionLabel: String(qRow.paper_section_label || ''),
+        rawNumber: String(qRow.source_question_no || ''),
+        templateId: query.templateId || null,
+        sourceMaterialId: qRow.source_material_id ? String(qRow.source_material_id) : null,
+        sourcePage: qRow.source_page !== null && qRow.source_page !== undefined ? Number(qRow.source_page) : null,
+        stemPreview: String(qRow.stem || '').slice(0, 160),
+        needsImage: Number(qRow.needs_image || 0) === 1,
+        imageReviewStatus: String(qRow.image_review_status || 'none') as ImageReviewStatus,
+        mediaCount: media.length,
+        media,
+        matchReason: 'exact_question_id',
+      },
+    ];
+  }
+
+  // Candidate map: questionId -> metadata & matchReason
+  const candidateMeta = new Map<
+    string,
+    { templateId: string | null; templateTitle?: string; rawNumber?: string; sourceFile?: string; matchReason: string }
+  >();
+
+  // 2. Template-scoped lookup (exact templateId + optional rawNumber)
+  if (query.templateId) {
+    const tpl = db
+      .prepare('SELECT id, course_id, title, question_items_json, source_material_id FROM exam_templates WHERE id = ?')
+      .get(query.templateId) as
+      | { id: string; course_id: string; title: string; question_items_json: string; source_material_id: string | null }
+      | undefined;
+    if (!tpl) return [];
+    assertCourseAccess(user, tpl.course_id);
+    if (query.courseId && tpl.course_id !== query.courseId) return [];
+
+    const items = safeJsonParse<Array<Record<string, unknown>>>(tpl.question_items_json || '[]', []);
+    items.forEach((entry, idx) => {
+      const qid = String(entry.questionId || '').trim();
+      if (!qid) return;
+      const entryRaw = normalizeRawNumberToken(String(entry.rawNumber || entry.order || idx + 1));
+      if (normRawNo && entryRaw !== normRawNo && String(entry.order || idx + 1) !== normRawNo) return;
+      candidateMeta.set(qid, {
+        templateId: tpl.id,
+        templateTitle: tpl.title,
+        rawNumber: entryRaw,
+        matchReason: normRawNo ? `template:${tpl.id}#${entryRaw}` : `template:${tpl.id}`,
+      });
+    });
+
+    if (candidateMeta.size === 0) return [];
+  }
+
+  // 3. Course / sourceFile / rawNumber / pageNumber / keyword lookup
+  const where: string[] = [];
+  const params: Array<string | number> = [];
+
+  if (query.courseId) {
+    where.push('q.course_id = ?');
+    params.push(query.courseId);
+  }
+  if (user.role !== 'admin') {
+    where.push("((q.owner_user_id IS NULL AND COALESCE(q.visibility, 'public') = 'public') OR q.owner_user_id = ?)");
+    params.push(user.id);
+  }
+  if (candidateMeta.size > 0) {
+    const ids = Array.from(candidateMeta.keys());
+    where.push(`q.id IN (${ids.map(() => '?').join(',')})`);
+    params.push(...ids);
+  }
+  if (query.onlyNeedsImage) {
+    where.push("(COALESCE(q.needs_image, 0) = 1 OR q.image_review_status IN ('needs_image', 'wrong_image', 'cropped_incomplete'))");
+  }
+  if (targetPage !== null) {
+    where.push('q.source_page = ?');
+    params.push(targetPage);
+  }
+
+  const sql = `
+    SELECT q.id, q.course_id, COALESCE(c.name, '') AS course_name, q.type,
+           COALESCE(q.paper_section_label, '') AS paper_section_label,
+           q.stem, COALESCE(q.needs_image, 0) AS needs_image,
+           COALESCE(q.image_review_status, 'none') AS image_review_status,
+           q.source_material_id, q.source_page, COALESCE(q.source_question_no, '') AS source_question_no,
+           COALESCE(q.source_basis, '') AS source_basis,
+           COALESCE(m.file_name, '') AS material_file_name,
+           COALESCE(m.title, '') AS material_title
+    FROM questions q
+    LEFT JOIN courses c ON q.course_id = c.id
+    LEFT JOIN materials m ON q.source_material_id = m.id
+    ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''}
+    ORDER BY COALESCE(q.source_page, 999999) ASC, q.created_at DESC
+    LIMIT 600
+  `;
+  const rows = db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
+
+  // Optional source_records map for matching paper_name / raw_number across multi-year provenance
+  const srcRecMap = new Map<string, Array<{ rawNumber: string; paperName: string }>>();
+  if (rows.length > 0 && (normRawNo || sourceFileFilter)) {
+    const qIds = rows.map((r) => String(r.id));
+    try {
+      const recRows = db
+        .prepare(
+          `SELECT question_id, COALESCE(raw_number, '') AS raw_number, COALESCE(paper_name, '') AS paper_name
+           FROM question_source_records WHERE question_id IN (${qIds.map(() => '?').join(',')})`
+        )
+        .all(...qIds) as Array<{ question_id: string; raw_number: string; paper_name: string }>;
+      for (const rr of recRows) {
+        const list = srcRecMap.get(rr.question_id) || [];
+        list.push({ rawNumber: normalizeRawNumberToken(rr.raw_number), paperName: rr.paper_name });
+        srcRecMap.set(rr.question_id, list);
+      }
+    } catch {
+      // ignore if table absent in minimal test DB
+    }
+  }
+
+  const matchedRows: Array<{ row: Record<string, unknown>; reason: string; rawNo: string; srcFile: string }> = [];
+  for (const r of rows) {
+    const qid = String(r.id);
+    const meta = candidateMeta.get(qid);
+    const recs = srcRecMap.get(qid) || [];
+    const qRawNo = meta?.rawNumber || normalizeRawNumberToken(String(r.source_question_no || '')) || recs[0]?.rawNumber || '';
+    const srcFileHay = [
+      String(r.material_file_name || ''),
+      String(r.material_title || ''),
+      String(r.source_basis || ''),
+      ...recs.map((x) => x.paperName),
+    ]
+      .join(' ')
+      .toLowerCase();
+
+    if (normRawNo && !meta) {
+      const hitsRaw =
+        normalizeRawNumberToken(String(r.source_question_no || '')) === normRawNo ||
+        recs.some((x) => x.rawNumber === normRawNo);
+      if (!hitsRaw) continue;
+    }
+    if (sourceFileFilter) {
+      const baseTarget = path.basename(sourceFileFilter);
+      if (!srcFileHay.includes(sourceFileFilter) && !srcFileHay.includes(baseTarget)) continue;
+    }
+    if (keywordFilter && !String(r.stem || '').toLowerCase().includes(keywordFilter)) {
+      continue;
+    }
+
+    const reasonParts: string[] = [];
+    if (meta?.matchReason) reasonParts.push(meta.matchReason);
+    if (normRawNo && !meta) reasonParts.push(`rawNumber:${normRawNo}`);
+    if (sourceFileFilter) reasonParts.push(`sourceFile:${query.sourceFile}`);
+    if (targetPage !== null) reasonParts.push(`page:${targetPage}`);
+    if (keywordFilter) reasonParts.push(`keyword:${query.keyword}`);
+
+    matchedRows.push({
+      row: r,
+      reason: reasonParts.join(' + ') || 'course_filter',
+      rawNo: qRawNo,
+      srcFile: String(r.material_file_name || r.material_title || ''),
+    });
+    if (matchedRows.length >= limit) break;
+  }
+
+  const mediaMap = getQuestionMediaMap(
+    matchedRows.map((m) => String(m.row.id)),
+    user.role === 'admin'
+  );
+
+  return matchedRows.map(({ row, reason, rawNo, srcFile }) => {
+    const qid = String(row.id);
+    const meta = candidateMeta.get(qid);
+    const media = mediaMap.get(qid) || [];
+    return {
+      questionId: qid,
+      courseId: String(row.course_id),
+      courseName: String(row.course_name || ''),
+      type: String(row.type || 'short_answer') as QuestionType,
+      paperSectionLabel: String(row.paper_section_label || ''),
+      rawNumber: rawNo || undefined,
+      templateId: meta?.templateId ?? null,
+      templateTitle: meta?.templateTitle,
+      sourceMaterialId: row.source_material_id ? String(row.source_material_id) : null,
+      sourceFile: srcFile || undefined,
+      sourcePage: row.source_page !== null && row.source_page !== undefined ? Number(row.source_page) : null,
+      stemPreview: String(row.stem || '').slice(0, 160),
+      needsImage: Number(row.needs_image || 0) === 1,
+      imageReviewStatus: String(row.image_review_status || 'none') as ImageReviewStatus,
+      mediaCount: media.length,
+      media,
+      matchReason: reason,
+    };
+  });
+}
+
+/**
+ * Atomically reorder media items (and optionally adjust role / displayPosition / optionKey) for a question.
+ */
+export function reorderQuestionMedia(
+  user: AuthUser,
+  questionId: string,
+  items: Array<{
+    mediaId: string;
+    sortOrder: number;
+    role?: QuestionMediaRole;
+    displayPosition?: QuestionMediaDisplayPosition;
+    optionKey?: string;
+    subQuestionId?: string;
+  }>
+): QuestionMediaItem[] {
+  assertQuestionManageable(questionId, user);
+  if (!Array.isArray(items) || items.length === 0) {
+    throw new HttpError(400, '请提供待排序的图片列表 items', 'VALIDATION_ERROR');
+  }
+
+  runInTransaction(() => {
+    for (const entry of items) {
+      if (!entry?.mediaId || !Number.isFinite(Number(entry.sortOrder))) {
+        throw new HttpError(400, '每项必须包含有效的 mediaId 和 sortOrder', 'VALIDATION_ERROR');
+      }
+      if (entry.role !== undefined && !VALID_MEDIA_ROLES.has(entry.role)) {
+        throw new HttpError(400, `无效的图片用途角色: ${entry.role}`, 'VALIDATION_ERROR');
+      }
+      if (entry.displayPosition !== undefined && !VALID_DISPLAY_POSITIONS.has(entry.displayPosition)) {
+        throw new HttpError(400, `无效的图片显示位置: ${entry.displayPosition}`, 'VALIDATION_ERROR');
+      }
+      const res = db
+        .prepare(`
+          UPDATE question_media
+          SET sort_order = ?,
+              role = COALESCE(?, role),
+              display_position = COALESCE(?, display_position),
+              option_key = COALESCE(?, option_key),
+              sub_question_id = COALESCE(?, sub_question_id)
+          WHERE id = ? AND question_id = ?
+        `)
+        .run(
+          Math.floor(Number(entry.sortOrder)),
+          entry.role ?? null,
+          entry.displayPosition ?? null,
+          entry.optionKey !== undefined ? entry.optionKey.trim().toUpperCase() : null,
+          entry.subQuestionId !== undefined ? entry.subQuestionId.trim() : null,
+          entry.mediaId,
+          questionId
+        );
+      if (Number(res.changes || 0) === 0) {
+        throw new HttpError(404, `图片 ${entry.mediaId} 不属于题目 ${questionId}`, 'NOT_FOUND');
+      }
+    }
+  });
+
+  invalidatePastPaperAuditCacheByQuestion(questionId);
+  return listQuestionMedia(questionId, true);
+}
+
+/**
+ * Verify that all media files attached to a question truly exist on disk, are valid decodable images,
+ * match stored SHA-256 hashes, and have no flattened-table / answer-leak quality defects.
+ */
+export function verifyQuestionMediaIntegrity(user: AuthUser, questionId: string): QuestionMediaVerifyResult {
+  const qRow = assertQuestionVisible(questionId, user);
+  assertCourseAccess(user, String(qRow.course_id));
+
+  const rows = db
+    .prepare('SELECT * FROM question_media WHERE question_id = ? ORDER BY sort_order ASC, created_at ASC')
+    .all(questionId) as Array<Record<string, unknown>>;
+
+  const items: QuestionMediaVerifyItem[] = [];
+  const qualityIssues: string[] = [];
+  let validMediaCount = 0;
+  let brokenMediaCount = 0;
+
+  for (const r of rows) {
+    const mediaId = String(r.id);
+    const role = String(r.role || 'stem') as QuestionMediaRole;
+    const issues: string[] = [];
+    let fileExists = false;
+    let readable = false;
+    let validImage = false;
+    let fileSize = 0;
+    let width: number | null = r.width !== null && r.width !== undefined ? Number(r.width) : null;
+    let height: number | null = r.height !== null && r.height !== undefined ? Number(r.height) : null;
+    let mimeType = String(r.mime_type || 'image/png');
+    let hashMatches = true;
+
+    try {
+      const abs = resolveSafeMediaAbsolutePath(String(r.storage_path || ''));
+      fileExists = fs.existsSync(abs);
+      if (!fileExists) {
+        issues.push('磁盘图片文件不存在');
+      } else {
+        const buf = fs.readFileSync(abs);
+        readable = true;
+        fileSize = buf.length;
+        try {
+          const meta = inspectImageBuffer(buf);
+          validImage = true;
+          width = meta.width;
+          height = meta.height;
+          mimeType = meta.mimeType;
+        } catch {
+          issues.push('图片文件损坏或格式无效');
+        }
+        const storedHash = String(r.content_hash || '');
+        if (storedHash) {
+          hashMatches = sha256Hex(buf) === storedHash;
+          if (!hashMatches) issues.push('图片内容哈希与记录不一致');
+        }
+      }
+    } catch {
+      issues.push('图片存储路径非法');
+    }
+
+    const nonAnswerRoles = new Set(['stem', 'option', 'sub_question', 'shared_material']);
+    if (nonAnswerRoles.has(role) && ANSWER_IMAGE_LEAK_RE.test(`${String(r.caption || '')} ${String(r.source_file || '')}`)) {
+      issues.push('题干/材料位疑似混入参考答案或解析图片');
+    }
+
+    if (issues.length === 0) validMediaCount += 1;
+    else {
+      brokenMediaCount += 1;
+      qualityIssues.push(`图片 ${mediaId} (${role}): ${issues.join('、')}`);
+    }
+
+    items.push({
+      mediaId,
+      role,
+      url: `/api/media/questions/${mediaId}`,
+      fileExists,
+      readable,
+      validImage,
+      fileSize,
+      width,
+      height,
+      mimeType,
+      hashMatches,
+      issues,
+    });
+  }
+
+  const structuredTables = normalizeStructuredTables(
+    safeJsonParse<StructuredTableSpec[]>(String(qRow.structured_tables_json || '[]'), [])
+  );
+  const stem = String(qRow.stem || '');
+  const validNonAnswerMedia = items.filter(
+    (it) => it.validImage && ['stem', 'option', 'sub_question', 'shared_material'].includes(it.role)
+  );
+  const flatCheck = detectFlattenedTableAnomaly({
+    stem,
+    type: String(qRow.type || ''),
+    structuredTables,
+    mediaItems: validNonAnswerMedia.map((m) => ({ role: m.role, url: m.url })),
+  });
+  if (flatCheck.isFlattened) {
+    qualityIssues.push(...flatCheck.reasons);
+  }
+  const imgDep = assessQuestionImageDependency({
+    stem,
+    referenceDiagramCode: String(qRow.reference_diagram_code || ''),
+    mediaCount: validNonAnswerMedia.length + (structuredTables.length > 0 ? 1 : 0),
+    existingImageReviewStatus: String(qRow.image_review_status || 'none'),
+  });
+  if (imgDep.needsImage) {
+    qualityIssues.push(imgDep.reason);
+  }
+
+  const dedupedIssues = Array.from(new Set(qualityIssues));
+  return {
+    questionId,
+    courseId: String(qRow.course_id),
+    ok: brokenMediaCount === 0 && dedupedIssues.length === 0,
+    needsImage: Number(qRow.needs_image || 0) === 1,
+    imageReviewStatus: String(qRow.image_review_status || 'none') as ImageReviewStatus,
+    mediaCount: items.length,
+    validMediaCount,
+    brokenMediaCount,
+    qualityIssues: dedupedIssues,
+    items,
+  };
+}
+
+function decodeBase64ImageInput(raw: string): Buffer {
+  const s = String(raw || '').trim();
+  const m = s.match(/^data:image\/[a-z0-9.+-]+;base64,(.+)$/i);
+  const b64 = m ? m[1] : s;
+  const buf = Buffer.from(b64, 'base64');
+  if (buf.length < 12) {
+    throw new HttpError(400, 'imageBase64 内容无效或为空', 'INVALID_IMAGE');
+  }
+  return buf;
+}
+
+/**
+ * Standardized, idempotent batch question media manifest importer.
+ * Supports:
+ * - Locating target questions by questionId OR (courseId + templateId + rawNumber / sourceFile / pageNumber)
+ * - Multipart uploaded files matched by `fileName`, OR `imageBase64`, OR `materialMediaId`
+ * - Strict admin control for public bank; student limited to own editable private questions
+ * - Full idempotency on repeat runs (SHA-256 content_hash + role + optionKey + subQuestionId dedupe)
+ * - Dry-run preview mode (`dryRun: true`)
+ * - 100% preservation of original questionId and all historical exams/attempts/notes/bookmarks/mastery!
+ */
+export function importBatchQuestionMedia(
+  user: AuthUser,
+  payload: {
+    batchKey?: string;
+    dryRun?: boolean;
+    replaceExistingForRole?: boolean;
+    entries: BatchMediaManifestEntry[];
+    uploadedFilesByName?: Map<string, Buffer>;
+  }
+): BatchMediaImportResult {
+  const entries = Array.isArray(payload.entries) ? payload.entries : [];
+  if (entries.length === 0) {
+    throw new HttpError(400, '批量补图清单 entries 不能为空', 'VALIDATION_ERROR');
+  }
+  if (entries.length > 500) {
+    throw new HttpError(400, '单次批量补图最多支持 500 条映射记录，请分批提交', 'BATCH_TOO_LARGE');
+  }
+
+  const dryRun = Boolean(payload.dryRun);
+  const batchKey =
+    (payload.batchKey || '').trim().slice(0, 120) ||
+    `batch_${sha256Hex(Buffer.from(JSON.stringify(entries.map((e) => ({ q: e.questionId, t: e.templateId, r: e.rawNumber, f: e.fileName, role: e.mediaRole }))))).slice(0, 16)}`;
+
+  const results: BatchMediaImportItemResult[] = [];
+  const affectedQuestionIds = new Set<string>();
+  const replacedRoleKeys = new Set<string>();
+  let createdCount = 0;
+  let deduplicatedCount = 0;
+  let updatedCount = 0;
+  let failedCount = 0;
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    try {
+      if (!entry || typeof entry !== 'object') {
+        throw new HttpError(400, '映射条目格式无效', 'VALIDATION_ERROR');
+      }
+      const role: QuestionMediaRole = (entry.mediaRole || 'stem') as QuestionMediaRole;
+      if (!VALID_MEDIA_ROLES.has(role)) {
+        throw new HttpError(400, `无效的 mediaRole: ${String(entry.mediaRole)}`, 'INVALID_ROLE');
+      }
+      if (entry.displayPosition && !VALID_DISPLAY_POSITIONS.has(entry.displayPosition)) {
+        throw new HttpError(400, `无效的 displayPosition: ${String(entry.displayPosition)}`, 'INVALID_DISPLAY_POSITION');
+      }
+
+      // 1. Resolve target question deterministically:
+      //    Priority A: exact questionId
+      //    Priority B: templateId + rawNumber (treats sourceFile/pageNumber as image provenance, crucial for historical questions with NULL source_page!)
+      //    Priority C: courseId + sourceFile + pageNumber + rawNumber (full filter)
+      let targetQuestionId = String(entry.questionId || '').trim();
+      let matchReason = 'exact_question_id';
+      if (!targetQuestionId) {
+        if (!entry.courseId && !entry.templateId) {
+          throw new HttpError(400, '未提供 questionId 时，必须提供 courseId 或 templateId 用于定位题目', 'MISSING_LOCATOR');
+        }
+        let matches: QuestionLocatorMatch[] = [];
+        if (entry.templateId && entry.rawNumber) {
+          matches = locateQuestionsForMedia(user, {
+            courseId: entry.courseId,
+            templateId: entry.templateId,
+            rawNumber: entry.rawNumber,
+            limit: 5,
+          });
+        }
+        if (matches.length === 0) {
+          matches = locateQuestionsForMedia(user, {
+            courseId: entry.courseId,
+            templateId: entry.templateId,
+            rawNumber: entry.rawNumber,
+            sourceFile: entry.sourceFile,
+            pageNumber: entry.pageNumber ?? undefined,
+            limit: 5,
+          });
+        }
+        if (matches.length === 0 && entry.sourceFile && entry.rawNumber && entry.pageNumber !== undefined && entry.pageNumber !== null) {
+          // Fallback when historical question has NULL source_page but matches courseId + sourceFile + rawNumber uniquely
+          matches = locateQuestionsForMedia(user, {
+            courseId: entry.courseId,
+            rawNumber: entry.rawNumber,
+            sourceFile: entry.sourceFile,
+            limit: 5,
+          });
+        }
+        if (matches.length === 0) {
+          throw new HttpError(404, '未匹配到对应的已有题目（请检查 courseId / templateId / rawNumber / sourceFile / pageNumber）', 'QUESTION_NOT_FOUND');
+        }
+        if (matches.length > 1) {
+          throw new HttpError(
+            409,
+            `定位条件命中 ${matches.length} 道候选题目（${matches.map((m) => m.questionId).slice(0, 3).join(', ')}），请补充 questionId 或 templateId+rawNumber 精确定位`,
+            'AMBIGUOUS_QUESTION_MATCH'
+          );
+        }
+        targetQuestionId = matches[0].questionId;
+        matchReason = matches[0].matchReason;
+      }
+
+      // 2. Enforce strict write permissions (admin for public bank; owner for own private questions)
+      const qRow = assertQuestionManageable(targetQuestionId, user);
+      if (entry.courseId && String(qRow.course_id) !== entry.courseId) {
+        throw new HttpError(400, `题目 ${targetQuestionId} 不属于指定课程 ${entry.courseId}`, 'COURSE_MISMATCH');
+      }
+
+      // 3. Answer-leak safety guard for non-answer media slots
+      const nonAnswerRoles = new Set<QuestionMediaRole>(['stem', 'option', 'sub_question', 'shared_material']);
+      if (nonAnswerRoles.has(role) && ANSWER_IMAGE_LEAK_RE.test(`${entry.caption || ''} ${entry.fileName || ''}`)) {
+        throw new HttpError(
+          400,
+          `条目 #${i + 1} 文件名或标题包含答案图标识，禁止写入 ${role} 位置（请改用 reference_answer 或 explanation）`,
+          'ANSWER_IMAGE_LEAK_BLOCKED'
+        );
+      }
+
+      // 4. Resolve binary image buffer securely (NO arbitrary local filesystem reads!)
+      let buffer: Buffer | null = null;
+      let resolvedSourceMaterialId: string | null = entry.sourceMaterialId ?? null;
+      let resolvedSourcePage: number | null =
+        entry.pageNumber !== undefined && entry.pageNumber !== null && Number.isFinite(Number(entry.pageNumber))
+          ? Number(entry.pageNumber)
+          : null;
+
+      const fileNameClean = String(entry.fileName || '').trim();
+      if (fileNameClean && payload.uploadedFilesByName) {
+        buffer =
+          payload.uploadedFilesByName.get(fileNameClean) ||
+          payload.uploadedFilesByName.get(path.basename(fileNameClean)) ||
+          null;
+      }
+      if (!buffer && entry.imageBase64) {
+        buffer = decodeBase64ImageInput(entry.imageBase64);
+      }
+      if (!buffer && entry.materialMediaId) {
+        const resolvedMat = resolveMaterialMediaFileForUser(user, entry.materialMediaId);
+        if (resolvedMat.item.courseId !== String(qRow.course_id)) {
+          throw new HttpError(403, 'materialMediaId 不属于目标题目所在课程', 'FORBIDDEN');
+        }
+        buffer = fs.readFileSync(resolvedMat.absPath);
+        resolvedSourceMaterialId = resolvedSourceMaterialId || resolvedMat.item.materialId;
+        resolvedSourcePage = resolvedSourcePage ?? resolvedMat.item.pageNumber;
+      }
+      if (!buffer) {
+        throw new HttpError(
+          400,
+          fileNameClean
+            ? `未在上传文件列表中找到文件「${fileNameClean}」，且未提供 imageBase64 或 materialMediaId`
+            : '请提供上传文件（fileName）、imageBase64 或 materialMediaId',
+          'IMAGE_PAYLOAD_MISSING'
+        );
+      }
+
+      // Validate image header & bbox before any DB write
+      inspectImageBuffer(buffer);
+      let validBbox: [number, number, number, number] | null = null;
+      if (entry.bbox !== undefined && entry.bbox !== null) {
+        if (!Array.isArray(entry.bbox) || entry.bbox.length !== 4 || !entry.bbox.every((n) => Number.isFinite(Number(n)))) {
+          throw new HttpError(400, 'bbox 必须为四元数值数组 [x, y, w, h]', 'INVALID_BBOX');
+        }
+        validBbox = entry.bbox.map((n) => Number(n)) as [number, number, number, number];
+        if (validBbox[2] < 15 || validBbox[3] < 15) {
+          throw new HttpError(400, 'bbox 裁剪宽高过小（< 15），疑似缺失关键区域', 'INVALID_BBOX');
+        }
+      }
+
+      if (dryRun) {
+        affectedQuestionIds.add(targetQuestionId);
+        results.push({
+          index: i,
+          status: 'dry_run_ok',
+          questionId: targetQuestionId,
+          role,
+          fileName: fileNameClean || undefined,
+          matchReason,
+        });
+        continue;
+      }
+
+      // Optional replaceExistingForRole (once per questionId+role in this batch)
+      const replaceKey = `${targetQuestionId}:${role}:${(entry.optionKey || '').toUpperCase()}`;
+      if (payload.replaceExistingForRole && !replacedRoleKeys.has(replaceKey)) {
+        replacedRoleKeys.add(replaceKey);
+        const oldRows = db
+          .prepare("SELECT id, storage_path FROM question_media WHERE question_id = ? AND role = ? AND COALESCE(option_key, '') = ?")
+          .all(targetQuestionId, role, (entry.optionKey || '').trim().toUpperCase()) as Array<{
+          id: string;
+          storage_path: string;
+        }>;
+        for (const old of oldRows) {
+          db.prepare('DELETE FROM question_media WHERE id = ?').run(old.id);
+          try {
+            const abs = resolveSafeMediaAbsolutePath(old.storage_path);
+            if (fs.existsSync(abs)) fs.unlinkSync(abs);
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      const saved = saveQuestionMediaBuffer({
+        questionId: targetQuestionId,
+        buffer,
+        role,
+        optionKey: entry.optionKey,
+        subQuestionId: entry.subQuestionId,
+        sortOrder: entry.sortOrder,
+        displayPosition: entry.displayPosition,
+        caption: entry.caption || (fileNameClean ? path.basename(fileNameClean, path.extname(fileNameClean)) : ''),
+        altText: entry.altText || entry.caption || '题目原图',
+        sourceMaterialId: resolvedSourceMaterialId,
+        sourcePage: resolvedSourcePage,
+        sourceQuestionNo: entry.rawNumber,
+        sourceFile: entry.sourceFile || fileNameClean,
+        batchKey,
+        extractionMethod: 'batch_manifest_import',
+        bbox: validBbox,
+        uploadedByUserId: user.id,
+        clearNeedsImage: entry.clearNeedsImage,
+        dedupeByHash: true,
+      });
+
+      affectedQuestionIds.add(targetQuestionId);
+      if (saved.deduplicated) {
+        deduplicatedCount += 1;
+        results.push({
+          index: i,
+          status: 'deduplicated',
+          questionId: targetQuestionId,
+          mediaId: saved.id,
+          url: saved.url,
+          role: saved.role,
+          fileName: fileNameClean || undefined,
+          matchReason,
+        });
+      } else {
+        if (payload.replaceExistingForRole) updatedCount += 1;
+        else createdCount += 1;
+        results.push({
+          index: i,
+          status: payload.replaceExistingForRole ? 'updated' : 'created',
+          questionId: targetQuestionId,
+          mediaId: saved.id,
+          url: saved.url,
+          role: saved.role,
+          fileName: fileNameClean || undefined,
+          matchReason,
+        });
+      }
+    } catch (err) {
+      failedCount += 1;
+      const httpErr = err instanceof HttpError ? err : null;
+      results.push({
+        index: i,
+        status: 'failed',
+        questionId: entry?.questionId || undefined,
+        role: entry?.mediaRole,
+        fileName: entry?.fileName,
+        errorCode: httpErr?.code || 'BATCH_ITEM_ERROR',
+        error: (err as Error).message || '处理失败',
+      });
+    }
+  }
+
+  if (!dryRun && affectedQuestionIds.size > 0) {
+    logSecurityAudit({
+      eventType: 'question_media_batch_import',
+      actorUserId: user.id,
+      actorUsername: user.username,
+      status: failedCount === 0 ? 'success' : 'failure',
+      detail: {
+        batchKey,
+        total: entries.length,
+        createdCount,
+        deduplicatedCount,
+        updatedCount,
+        failedCount,
+        affectedQuestions: affectedQuestionIds.size,
+      },
+    });
+  }
+
+  return {
+    ok: failedCount === 0,
+    dryRun,
+    batchKey,
+    total: entries.length,
+    createdCount,
+    deduplicatedCount,
+    updatedCount,
+    failedCount,
+    affectedQuestionIds: Array.from(affectedQuestionIds),
+    results,
   };
 }

@@ -18,6 +18,10 @@ import { extractDocxMedia, extractPdfMedia, extractPptxMedia } from '../../servi
 import { isLocalOcrAvailable, ocrImageFile } from '../../services/ocr.ts';
 import { cleanText } from '../../services/parser.ts';
 import { saveMaterialMediaBuffer, resolveSafeMediaAbsolutePath } from '../../services/questionMedia.service.ts';
+import {
+  assessPageVisualLayoutNeeds,
+  detectPdfVectorTableOrGraphic,
+} from '../../services/questionTableQuality.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -59,6 +63,8 @@ export interface ParsedPageUnit {
   charCount: number;
   mode: 'text' | 'ocr' | 'vision' | 'hybrid';
   needsVision: boolean;
+  hasVectorLayout?: boolean;
+  layoutReasons?: string[];
   imageUrl?: string;
   imageBase64?: string;
   mediaIds: string[];
@@ -420,13 +426,22 @@ export function buildTabularQuestions(
   return results;
 }
 
-function scorePageTextQuality(text: string): { isPoor: boolean; isHybrid: boolean } {
-  const clean = text.trim();
-  if (clean.length < 35) return { isPoor: true, isHybrid: false };
-  const replacementRatio = (clean.match(/[\uFFFD□]/g) || []).length / clean.length;
-  if (replacementRatio > 0.08) return { isPoor: true, isHybrid: false };
-  const hasFigureCue = /(如图所示|如下图|见下图|见图\s*\d|网络拓扑|UML|用例图|类图|状态图|顺序图|时序图)/i.test(clean);
-  return { isPoor: false, isHybrid: hasFigureCue };
+function scorePageTextQuality(
+  text: string,
+  options?: { hasPdfVectorLines?: boolean }
+): {
+  isPoor: boolean;
+  isHybrid: boolean;
+  needsVision: boolean;
+  reasons: string[];
+} {
+  const assessed = assessPageVisualLayoutNeeds(text, options);
+  return {
+    isPoor: assessed.isPoor,
+    isHybrid: assessed.isHybrid,
+    needsVision: assessed.needsVision,
+    reasons: assessed.reasons,
+  };
 }
 
 const OLE2_MAGIC = Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]);
@@ -612,8 +627,8 @@ async function renderPdfPagesIfAvailable(
     for (const p of pageNumbers.slice(0, 30)) {
       const prefix = path.join(tmpDir, `p_${p}`);
       try {
-        await execFileAsync('pdftoppm', ['-png', '-r', '130', '-f', String(p), '-l', String(p), pdfPath, prefix], {
-          timeout: 25000,
+        await execFileAsync('pdftoppm', ['-png', '-r', '200', '-f', String(p), '-l', String(p), pdfPath, prefix], {
+          timeout: 30000,
         });
         const files = await fs.readdir(tmpDir);
         const match = files.find((f) => f.startsWith(`p_${p}-`) && f.endsWith('.png'));
@@ -843,36 +858,57 @@ export async function parseImportFile(params: {
       extractedMedia = [];
     }
 
-    const poorPages: number[] = [];
-    const pageQualities = new Map<number, { isPoor: boolean; isHybrid: boolean }>();
+    const vectorInfo = detectPdfVectorTableOrGraphic(buffer);
+    const pagesNeedingRender: number[] = [];
+    const pageQualities = new Map<
+      number,
+      { isPoor: boolean; isHybrid: boolean; needsVision: boolean; reasons: string[] }
+    >();
     for (const p of selectedPages) {
       const txt = rawPages[p - 1] || '';
-      const q = scorePageTextQuality(txt);
-      pageQualities.set(p, q);
-      if (q.isPoor || q.isHybrid) poorPages.push(p);
+      const q = scorePageTextQuality(txt, { hasPdfVectorLines: vectorInfo.hasVectorLines });
+      const pageHasExtractedRaster = extractedMedia.some((m) => m.pageNumber === p);
+      // If a page has vector layout cues, table cues, figure cues, flattened tables, OR embedded images,
+      // ALWAYS render the page and route through visual/multimodal layout analysis — NEVER skip vision
+      // merely because the text layer has sufficient characters!
+      const shouldRender = q.isPoor || q.isHybrid || q.needsVision || pageHasExtractedRaster;
+      const effectiveQ = {
+        ...q,
+        isHybrid: q.isHybrid || (!q.isPoor && pageHasExtractedRaster),
+        needsVision: q.needsVision || pageHasExtractedRaster,
+        reasons:
+          pageHasExtractedRaster && !q.reasons.includes('页面包含内嵌图片')
+            ? [...q.reasons, '页面包含内嵌图片']
+            : q.reasons,
+      };
+      pageQualities.set(p, effectiveQ);
+      if (shouldRender) pagesNeedingRender.push(p);
     }
 
-    // Render preview PNGs for scanned / hybrid pages (if pdftoppm is installed)
+    // Render high-DPI PNGs for scanned, vector-table, diagram, and hybrid pages (if pdftoppm is installed)
     const renderedPreviews =
-      poorPages.length > 0 ? await renderPdfPagesIfAvailable(filePath, poorPages, courseId, `import:${jobId}`, ownerUserId) : new Map();
+      pagesNeedingRender.length > 0
+        ? await renderPdfPagesIfAvailable(filePath, pagesNeedingRender, courseId, `import:${jobId}`, ownerUserId)
+        : new Map();
 
-    const ocrAvailable = poorPages.length > 0 ? await isLocalOcrAvailable() : false;
+    const ocrAvailable = pagesNeedingRender.length > 0 ? await isLocalOcrAvailable() : false;
     const pages: ParsedPageUnit[] = [];
     const mediaList: MaterialMediaItem[] = [...extractedMedia];
 
     for (const p of selectedPages) {
       let text = rawPages[p - 1] || '';
-      const q = pageQualities.get(p) || { isPoor: false, isHybrid: false };
+      const q = pageQualities.get(p) || { isPoor: false, isHybrid: false, needsVision: false, reasons: [] };
       const preview = renderedPreviews.get(p);
       if (preview) mediaList.push(preview.media);
       const pageMediaIds = extractedMedia.filter((m) => m.pageNumber === p).map((m) => m.id);
       if (preview) pageMediaIds.push(preview.media.id);
 
       let mode: ParsedPageUnit['mode'] = q.isHybrid ? 'hybrid' : 'text';
-      let needsVision = false;
+      let needsVision = q.needsVision;
 
       if (q.isPoor) {
-        mode = 'ocr';
+        mode = 'vision';
+        needsVision = true;
         if (preview && ocrAvailable) {
           try {
             const absPath = path.join(path.dirname(filePath), `ocr_p_${p}.png`);
@@ -881,18 +917,15 @@ export async function parseImportFile(params: {
             const ocrText = await ocrImageFile(absPath);
             await fs.rm(absPath, { force: true }).catch(() => {});
             if (ocrText.trim().length >= 30) text = cleanText(ocrText);
-            else {
-              mode = 'vision';
-              needsVision = true;
-            }
           } catch {
-            mode = 'vision';
-            needsVision = true;
+            // keep vision mode with empty/partial aux text
           }
-        } else {
-          mode = 'vision';
-          needsVision = true;
         }
+      } else if (q.isHybrid) {
+        // Hybrid text + vector-table / diagram page: keep full text layer as auxiliary cross-check
+        // AND route rendered HD page image through multimodal vision so tables/diagrams are never flattened!
+        mode = 'hybrid';
+        needsVision = true;
       }
 
       pages.push({
@@ -901,6 +934,8 @@ export async function parseImportFile(params: {
         charCount: text.length,
         mode,
         needsVision,
+        hasVectorLayout: vectorInfo.hasVectorLines,
+        layoutReasons: q.reasons,
         imageUrl: preview?.media.url,
         imageBase64: preview?.base64,
         mediaIds: pageMediaIds,

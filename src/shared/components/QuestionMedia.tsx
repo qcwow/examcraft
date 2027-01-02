@@ -36,6 +36,7 @@ interface QuestionMediaProps {
 }
 
 const ROLE_BADGE_LABELS: Record<QuestionMediaRole, string> = {
+  shared_material: '公共材料图',
   stem: '题目原图',
   option: '选项图示',
   sub_question: '子问图示',
@@ -716,6 +717,7 @@ export const AdminQuestionMediaManager: React.FC<{
           className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
         >
           <option value="stem">题干原图</option>
+          <option value="shared_material">公共材料图</option>
           <option value="option">选项图片</option>
           <option value="sub_question">子问题图片</option>
           <option value="explanation">解析图片</option>
@@ -757,6 +759,7 @@ export const AdminQuestionMediaManager: React.FC<{
                       title="调整图片用途归属（题干图 / 参考答案图 / 解析图等）"
                     >
                       <option value="stem">题干原图</option>
+                      <option value="shared_material">公共材料图</option>
                       <option value="option">选项图示</option>
                       <option value="sub_question">子问图示</option>
                       <option value="reference_answer">参考答案图</option>

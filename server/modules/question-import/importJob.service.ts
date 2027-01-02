@@ -25,12 +25,16 @@ import type {
   QuestionImportFileItem,
   QuestionImportJob,
   QuestionImportJobDetail,
+  QuestionMediaDisplayPosition,
+  QuestionMediaRole,
   QuestionType,
+  StructuredTableSpec,
 } from '../../../shared/contracts/index.ts';
 import { db, getSetting, nowIso, safeJsonParse, setSetting, UPLOADS_DIR, uid, withDbRetry } from '../../db.ts';
 import { assertCourseAccess, assertMaterialAccessible } from '../../services/coursePermissions.ts';
 import { HttpError } from '../../services/permissions.ts';
 import { assessQuestionImageDependency, resolveMaterialMediaFileForUser } from '../../services/questionMedia.service.ts';
+import { detectFlattenedTableAnomaly, normalizeStructuredTables } from '../../services/questionTableQuality.ts';
 import { getShanghaiDate } from '../../services/time.ts';
 import { analyzeQuestionDuplicate, checkFileHashDuplicate, matchDraftItemKps } from './importDedupe.service.ts';
 import {
@@ -215,6 +219,7 @@ function serializeImportItem(row: Record<string, unknown>): QuestionImportDraftI
     rawNumber: String(row.raw_number || ''),
     sortOrder: Number(row.sort_order || 0),
     type: String(row.type || 'single_choice') as QuestionType,
+    paperSectionLabel: String(row.paper_section_label || row.section_title || ''),
     customTypeLabel: String(row.custom_type_label || ''),
     stem: String(row.stem || ''),
     options: safeJsonParse<string[]>(String(row.options_json || '[]'), []),
@@ -224,6 +229,7 @@ function serializeImportItem(row: Record<string, unknown>): QuestionImportDraftI
     explanation: String(row.explanation || ''),
     scoringRubric: safeJsonParse<string[]>(String(row.scoring_rubric_json || '[]'), []),
     subQuestions: safeJsonParse<ImportSubQuestionItem[]>(String(row.sub_questions_json || '[]'), []),
+    structuredTables: normalizeStructuredTables(safeJsonParse<StructuredTableSpec[]>(String(row.structured_tables_json || '[]'), [])),
     sharedMaterial: String(row.shared_material || ''),
     difficulty: String(row.difficulty || 'medium') as QuestionDifficulty,
     chapterId: row.chapter_id ? String(row.chapter_id) : null,
@@ -295,12 +301,14 @@ export function recomputeJobStats(jobId: string): ImportBatchStats {
       explanation: it.explanation,
       sharedMaterial: it.sharedMaterial,
       subQuestions: it.subQuestions,
+      structuredTables: it.structuredTables,
       scoringRubric: it.scoringRubric,
       needsImage: it.needsImage,
       mediaItems: it.mediaItems,
       answerMediaItems: it.answerMediaItems,
       duplicate: it.duplicate,
       aiVerify: it.aiVerify,
+      extractionMeta: it.extractionMeta,
       status: it.status,
     });
     if (!v.valid) blockedCount += 1;
@@ -449,48 +457,90 @@ async function insertExtractedDraftItems(params: {
   for (const raw of params.rawItems) {
     if (sortOrder >= maxQ) break;
 
-    // 1. Smart media binding:
-    //    - If vision returned a clean `figureBbox` (and NOT unremovable teacher annotations), crop ONLY the figure region!
-    //    - NEVER blindly attach an entire answer-bearing lecture screenshot as a clean stem image!
+    // 1. Smart multi-region media binding:
+    //    - Supports MULTIPLE visualRegions (figures, complex tables, option images, shared_material, cross-page diagrams, answer diagrams)!
+    //    - Separates non-answer media (`matchedMedia`) from answer/explanation media (`matchedAnswerMedia`).
+    //    - NEVER blindly attaches an entire answer-bearing lecture screenshot as a clean stem image!
     const matchedMedia: ImportMediaRef[] = [];
+    const matchedAnswerMedia: ImportMediaRef[] = [];
     const pageCandidates = params.availableMedia.filter(
       (m) => raw.sourcePage && m.pageNumber === raw.sourcePage
     );
     const meta = raw.extractionMeta || {};
-    const figHint = /(如图所示|如下图|见下图|见图\s*\d|如图\s*\d|拓扑|UML|用例图|类图|顺序图|状态图|活动图|电路图|运行截图|下表)/i.test(raw.stem);
+    const normalizedTables = normalizeStructuredTables(raw.structuredTables || []);
+    const figHint = /(如图所示|如下图|见下图|见图\s*\d|如图\s*\d|拓扑|UML|用例图|类图|顺序图|状态图|活动图|电路图|运行截图|下表|填写下[面列]?的?表格|完成下表)/i.test(raw.stem);
     let imageIssueNote = '';
 
+    const regionsToCrop =
+      Array.isArray(meta.visualRegions) && meta.visualRegions.length > 0
+        ? meta.visualRegions
+        : meta.figureBbox
+          ? [
+              {
+                role: 'stem' as QuestionMediaRole,
+                bbox: meta.figureBbox,
+                caption: `第${raw.rawNumber || sortOrder + 1}题配图`,
+                pageNumber: raw.sourcePage,
+              },
+            ]
+          : [];
+
     if (params.fromVisionScreenshot) {
-      const srcMedia = pageCandidates[0] || params.availableMedia[0];
-      if (meta.figureBbox && srcMedia && !meta.figureHasUnremovableAnnotations) {
-        const cropped = await cropFigureRegionFromMaterialMedia({
-          sourceMaterialMediaId: srcMedia.id,
-          bbox: meta.figureBbox,
-          courseId: params.courseId,
-          jobId: params.jobId,
-          ownerUserId: params.contributorUserId,
-          caption: `第${raw.rawNumber || sortOrder + 1}题配图`,
-          pageNumber: raw.sourcePage,
-        });
-        if (cropped) {
-          params.availableMedia.push({
-            id: cropped.id,
-            url: cropped.url,
-            caption: cropped.caption,
-            pageNumber: cropped.pageNumber,
-            contextText: cropped.contextText,
+      if (regionsToCrop.length > 0 && !meta.figureHasUnremovableAnnotations) {
+        for (let ri = 0; ri < regionsToCrop.length; ri++) {
+          const region = regionsToCrop[ri];
+          const targetPage = region.pageNumber ?? raw.sourcePage;
+          const srcMedia =
+            params.availableMedia.find((m) => targetPage && m.pageNumber === targetPage) ||
+            pageCandidates[0] ||
+            params.availableMedia[0];
+          if (!srcMedia) continue;
+
+          const cropped = await cropFigureRegionFromMaterialMedia({
+            sourceMaterialMediaId: srcMedia.id,
+            bbox: region.bbox,
+            courseId: params.courseId,
+            jobId: params.jobId,
+            ownerUserId: params.contributorUserId,
+            caption: region.caption || `第${raw.rawNumber || sortOrder + 1}题${region.isTable ? '原卷表格' : '配图'}${regionsToCrop.length > 1 ? ` ${ri + 1}` : ''}`,
+            pageNumber: targetPage,
           });
-          matchedMedia.push({
-            id: uid(),
-            url: cropped.url,
-            role: 'stem',
-            caption: cropped.caption,
-            pageNumber: cropped.pageNumber,
-            materialMediaId: cropped.id,
-            sourceKind: 'original',
-          });
-        } else {
-          imageIssueNote = '配图自动裁剪未成功，已保留原图供人工裁剪核对（避免将含答案的整张截图直接作为配图）';
+          if (cropped) {
+            params.availableMedia.push({
+              id: cropped.id,
+              url: cropped.url,
+              caption: cropped.caption,
+              pageNumber: cropped.pageNumber,
+              contextText: cropped.contextText,
+            });
+            const mediaRef: ImportMediaRef = {
+              id: uid(),
+              url: cropped.url,
+              role: region.role || 'stem',
+              optionKey: region.optionKey,
+              subQuestionId: region.subQuestionId,
+              sortOrder: ri,
+              caption: cropped.caption,
+              pageNumber: cropped.pageNumber,
+              bbox: region.bbox,
+              materialMediaId: cropped.id,
+              sourceKind: 'original',
+            };
+            if (region.role === 'reference_answer' || region.role === 'explanation') {
+              matchedAnswerMedia.push(mediaRef);
+            } else {
+              matchedMedia.push(mediaRef);
+              if (region.isTable && normalizedTables.length > 0 && !normalizedTables[0].fallbackMediaId) {
+                normalizedTables[0] = {
+                  ...normalizedTables[0],
+                  fallbackMediaId: cropped.id,
+                  fallbackImageUrl: cropped.url,
+                };
+              }
+            }
+          } else {
+            imageIssueNote = '配图自动裁剪未成功，已保留原图供人工裁剪核对（避免将含答案的整张截图直接作为配图）';
+          }
         }
       } else if (meta.figureHasUnremovableAnnotations) {
         imageIssueNote = '题目必要配图存在难以可靠清除的教师批注，已保留原始截图供人工核对或替换配图';
@@ -501,6 +551,7 @@ async function insertExtractedDraftItems(params: {
         id: uid(),
         url: m.url,
         role: 'stem',
+        sortOrder: 0,
         caption: m.caption || '题目原图',
         pageNumber: m.pageNumber,
         materialMediaId: m.id,
@@ -508,13 +559,25 @@ async function insertExtractedDraftItems(params: {
       });
     }
 
+    const flatCheck = detectFlattenedTableAnomaly({
+      stem: raw.stem,
+      type: raw.type,
+      subQuestions: raw.subQuestions,
+      structuredTables: normalizedTables,
+      mediaItems: matchedMedia,
+    });
     const imgAssess = assessQuestionImageDependency({
       stem: raw.stem,
       mediaCount: matchedMedia.length,
     });
     const needsImage =
       matchedMedia.length === 0 &&
-      (imgAssess.needsImage || Boolean(meta.figureBbox) || Boolean(meta.figureHasUnremovableAnnotations));
+      normalizedTables.length === 0 &&
+      (imgAssess.needsImage ||
+        flatCheck.missingTableAsset ||
+        Boolean(meta.figureBbox) ||
+        regionsToCrop.length > 0 ||
+        Boolean(meta.figureHasUnremovableAnnotations));
 
     // 2. Multi-layer dedupe (against public course bank AND earlier items in this SAME batch!)
     const dup = analyzeQuestionDuplicate(params.courseId, {
@@ -547,31 +610,33 @@ async function insertExtractedDraftItems(params: {
       explanation: raw.explanation,
       sharedMaterial: raw.sharedMaterial,
       subQuestions: raw.subQuestions,
+      structuredTables: normalizedTables,
       scoringRubric: raw.scoringRubric,
       needsImage,
       mediaItems: matchedMedia,
-      answerMediaItems: [],
+      answerMediaItems: matchedAnswerMedia,
       dup,
       kps: recKps,
       aiVerify,
+      extractionMeta: meta,
       status: initialStatus,
     });
     const mergedIssues = Array.from(new Set([...baseIssues, ...(raw.issues || [])]));
 
     db.prepare(`
       INSERT INTO question_import_items (
-        id, job_id, course_id, contributor_user_id, status, section_title, raw_number, sort_order,
+        id, job_id, course_id, contributor_user_id, status, section_title, paper_section_label, raw_number, sort_order,
         type, stem, options_json, answer, answer_source, original_answer, explanation,
-        scoring_rubric_json, sub_questions_json, shared_material, difficulty, chapter_id,
+        scoring_rubric_json, sub_questions_json, structured_tables_json, shared_material, difficulty, chapter_id,
         recommended_kps_json, suggested_new_kps_json, media_items_json, answer_media_items_json,
         source_file_id, source_page, exam_year, paper_name, paper_score,
         needs_image, image_issue_note, ai_model, ai_verify_json, extraction_meta_json, duplicate_json, issues_json,
         created_at, updated_at
       ) VALUES (
-        ?, ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?,
-        ?, '[]', ?, '[]',
+        ?, ?, ?, ?, ?, ?,
+        ?, '[]', ?, ?,
         ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?, ?,
         ?, ?
@@ -583,6 +648,7 @@ async function insertExtractedDraftItems(params: {
       params.contributorUserId,
       initialStatus,
       raw.sectionTitle,
+      raw.paperSectionLabel || raw.sectionTitle || '',
       raw.rawNumber,
       sortOrder++,
       raw.type,
@@ -594,18 +660,20 @@ async function insertExtractedDraftItems(params: {
       raw.explanation,
       JSON.stringify(raw.scoringRubric),
       JSON.stringify(raw.subQuestions),
+      JSON.stringify(normalizedTables),
       raw.sharedMaterial,
       raw.difficulty,
       null,
       JSON.stringify(recKps),
       JSON.stringify(matchedMedia),
+      JSON.stringify(matchedAnswerMedia),
       params.sourceFileId,
       raw.sourcePage,
       params.examYear,
       params.paperName,
       raw.paperScore,
       needsImage ? 1 : 0,
-      needsImage ? imageIssueNote || imgAssess.reason || '题干引用图表但尚未关联原图' : '',
+      needsImage ? imageIssueNote || flatCheck.reasons[0] || imgAssess.reason || '题干引用图表但尚未关联原图' : '',
       raw.aiModel,
       JSON.stringify(aiVerify),
       JSON.stringify(meta),
@@ -643,6 +711,7 @@ export async function createImportJobForUser(params: {
   sourceMaterialId?: string;
   manualQuestion?: {
     type?: QuestionType;
+    paperSectionLabel?: string;
     stem: string;
     options?: string[];
     answer?: string;
@@ -651,6 +720,7 @@ export async function createImportJobForUser(params: {
     paperScore?: number | null;
     sharedMaterial?: string;
     subQuestions?: ImportSubQuestionItem[];
+    structuredTables?: StructuredTableSpec[];
     chapterId?: string | null;
     kpIds?: string[];
   };
@@ -755,7 +825,8 @@ export async function createImportJobForUser(params: {
     const mq = params.manualQuestion;
     const raw: ExtractedRawQuestion = {
       rawNumber: '1',
-      sectionTitle: '',
+      sectionTitle: mq.paperSectionLabel || '',
+      paperSectionLabel: mq.paperSectionLabel || '',
       type: mq.type || 'single_choice',
       stem: String(mq.stem || '').trim(),
       options: Array.isArray(mq.options) ? mq.options.map(String).filter(Boolean) : [],
@@ -765,6 +836,7 @@ export async function createImportJobForUser(params: {
       explanation: String(mq.explanation || '').trim(),
       scoringRubric: [],
       subQuestions: Array.isArray(mq.subQuestions) ? mq.subQuestions : [],
+      structuredTables: normalizeStructuredTables(mq.structuredTables || []),
       sharedMaterial: String(mq.sharedMaterial || '').trim(),
       difficulty: mq.difficulty || 'medium',
       paperScore: mq.paperScore ?? null,
@@ -1531,6 +1603,7 @@ export function updateImportItemForUser(
   itemId: string,
   patch: Partial<{
     sectionTitle: string;
+    paperSectionLabel: string;
     rawNumber: string;
     type: QuestionType;
     customTypeLabel: string;
@@ -1541,6 +1614,7 @@ export function updateImportItemForUser(
     explanation: string;
     scoringRubric: string[];
     subQuestions: ImportSubQuestionItem[];
+    structuredTables: StructuredTableSpec[];
     sharedMaterial: string;
     difficulty: QuestionDifficulty;
     chapterId: string | null;
@@ -1630,6 +1704,16 @@ export function updateImportItemForUser(
   const nextOpts = sanitized.options;
   const nextAnswer = sanitized.answer;
   const nextSubQs = sanitized.subQuestions;
+  const nextTables =
+    patch.structuredTables !== undefined
+      ? normalizeStructuredTables(patch.structuredTables)
+      : cur.structuredTables || [];
+  const nextPaperSectionLabel =
+    patch.paperSectionLabel !== undefined
+      ? String(patch.paperSectionLabel).trim()
+      : patch.sectionTitle !== undefined && !cur.paperSectionLabel
+        ? String(patch.sectionTitle).trim()
+        : cur.paperSectionLabel || '';
   const nextSharedMat = sanitized.sharedMaterial;
   const nextRubric = sanitized.scoringRubric;
   const nextExplanation = patch.explanation !== undefined ? patch.explanation : cur.explanation;
@@ -1784,6 +1868,7 @@ export function updateImportItemForUser(
     explanation: nextExplanation,
     sharedMaterial: nextSharedMat,
     subQuestions: nextSubQs,
+    structuredTables: nextTables,
     scoringRubric: nextRubric,
     needsImage: nextNeedsImg,
     mediaItems: nextMedia,
@@ -1791,6 +1876,7 @@ export function updateImportItemForUser(
     dup: nextDup,
     kps: nextKps,
     aiVerify: nextAiVerify,
+    extractionMeta: nextExtractionMeta,
     status: nextStatus,
   });
   if (nextExtractionMeta.typeUncertain && !nextIssues.includes('题型待人工确认')) {
@@ -1812,6 +1898,7 @@ export function updateImportItemForUser(
   // If expectedUpdatedAt is supplied (and not forceOverwrite), WHERE id = ? AND updated_at = ? guarantees zero lost updates!
   const updateParams = [
     patch.sectionTitle ?? cur.sectionTitle,
+    nextPaperSectionLabel,
     patch.rawNumber ?? cur.rawNumber,
     nextType,
     patch.customTypeLabel ?? cur.customTypeLabel ?? '',
@@ -1822,6 +1909,7 @@ export function updateImportItemForUser(
     nextExplanation,
     JSON.stringify(nextRubric),
     JSON.stringify(nextSubQs),
+    JSON.stringify(nextTables),
     nextSharedMat,
     patch.difficulty ?? cur.difficulty,
     nextChapterId,
@@ -1849,9 +1937,9 @@ export function updateImportItemForUser(
 
   const updateRes = db.prepare(`
     UPDATE question_import_items
-    SET section_title = ?, raw_number = ?, type = ?, custom_type_label = ?,
+    SET section_title = ?, paper_section_label = ?, raw_number = ?, type = ?, custom_type_label = ?,
         stem = ?, options_json = ?, answer = ?, answer_source = ?, explanation = ?,
-        scoring_rubric_json = ?, sub_questions_json = ?, shared_material = ?,
+        scoring_rubric_json = ?, sub_questions_json = ?, structured_tables_json = ?, shared_material = ?,
         difficulty = ?, chapter_id = ?, recommended_kps_json = ?, suggested_new_kps_json = ?,
         media_items_json = ?, answer_media_items_json = ?, paper_score = ?,
         needs_image = ?, image_issue_note = ?, ai_verify_json = ?, extraction_meta_json = ?, duplicate_json = ?, issues_json = ?,
@@ -2187,7 +2275,7 @@ export function batchConfirmHighConfidenceItemsForUser(
     if (it.duplicate.kind === 'answer_conflict' && !it.duplicate.decisionConfirmed) reasons.push('存在答案冲突待人工决策');
     if (it.aiVerify.status === 'conflict') reasons.push('双模型复核存在分歧');
 
-    // 2. Full publish quality validation (choice options integrity, answer validity, media existence, missing image)
+    // 2. Full publish quality validation (choice options integrity, answer validity, table/media existence, missing image)
     const v = validateImportItemForPublish({
       courseId: it.courseId,
       type: it.type,
@@ -2198,12 +2286,14 @@ export function batchConfirmHighConfidenceItemsForUser(
       explanation: it.explanation,
       sharedMaterial: it.sharedMaterial,
       subQuestions: it.subQuestions,
+      structuredTables: it.structuredTables,
       scoringRubric: it.scoringRubric,
       needsImage: it.needsImage,
       mediaItems: it.mediaItems,
       answerMediaItems: it.answerMediaItems,
       duplicate: it.duplicate,
       aiVerify: it.aiVerify,
+      extractionMeta: it.extractionMeta,
       status: it.status,
     });
     if (!v.valid) {
@@ -2370,4 +2460,89 @@ export async function saveBase64ScreenshotToImportFile(base64DataUrl: string, na
     mimeType,
     fileSize: buf.length,
   };
+}
+
+/**
+ * Interactive Admin/Contributor region crop on any source page image in an import job.
+ * Crops `[x, y, w, h]` (normalized 0..1000), persists clean `material_media`, and attaches it
+ * directly onto the draft item with exact role, optionKey, subQuestionId, sortOrder, and bbox!
+ */
+export async function cropAndAttachImportItemMediaForUser(
+  user: AuthUser,
+  itemId: string,
+  payload: {
+    sourceMaterialMediaId: string;
+    bbox: [number, number, number, number];
+    role?: QuestionMediaRole;
+    optionKey?: string;
+    subQuestionId?: string;
+    displayPosition?: QuestionMediaDisplayPosition;
+    caption?: string;
+    pageNumber?: number | null;
+    replaceMediaRefId?: string;
+  }
+): Promise<{ item: QuestionImportDraftItem; mediaRef: ImportMediaRef }> {
+  const row = db.prepare('SELECT * FROM question_import_items WHERE id = ?').get(itemId) as Record<string, unknown> | undefined;
+  if (!row) throw new HttpError(404, '待审题目不存在', 'NOT_FOUND');
+  assertImportJobAccess(user, String(row.job_id));
+  const cur = serializeImportItem(row);
+  if (cur.status === 'published' && user.role !== 'admin') {
+    throw new HttpError(400, '已发布题目不能由普通学生直接修改', 'ALREADY_PUBLISHED');
+  }
+
+  const resolvedSource = resolveMaterialMediaFileForUser(user, payload.sourceMaterialMediaId);
+  if (resolvedSource.item.courseId !== cur.courseId) {
+    throw new HttpError(403, '无权裁剪其他课程的原图资源', 'FORBIDDEN');
+  }
+
+  const cropped = await cropFigureRegionFromMaterialMedia({
+    sourceMaterialMediaId: payload.sourceMaterialMediaId,
+    bbox: payload.bbox,
+    courseId: cur.courseId,
+    jobId: cur.jobId,
+    ownerUserId: user.id,
+    caption: payload.caption || `第${cur.rawNumber || '#'}题裁剪图`,
+    pageNumber: payload.pageNumber ?? resolvedSource.item.pageNumber ?? cur.sourcePage,
+  });
+  if (!cropped) {
+    throw new HttpError(400, '图片裁剪失败，请确认裁剪区域有效且尺寸不小于 30×30', 'CROP_FAILED');
+  }
+
+  const role: QuestionMediaRole = payload.role || 'stem';
+  const isAnswerRole = role === 'reference_answer' || role === 'explanation';
+  const newRef: ImportMediaRef = {
+    id: uid(),
+    url: cropped.url,
+    role,
+    optionKey: payload.optionKey ? payload.optionKey.trim().toUpperCase() : undefined,
+    subQuestionId: payload.subQuestionId ? payload.subQuestionId.trim() : undefined,
+    sortOrder: isAnswerRole ? cur.answerMediaItems.length : cur.mediaItems.length,
+    displayPosition: payload.displayPosition,
+    caption: cropped.caption,
+    pageNumber: cropped.pageNumber,
+    bbox: payload.bbox,
+    materialMediaId: cropped.id,
+    sourceKind: 'original',
+  };
+
+  let nextMedia = [...cur.mediaItems];
+  let nextAnswerMedia = [...cur.answerMediaItems];
+  if (payload.replaceMediaRefId) {
+    nextMedia = nextMedia.filter((m) => m.id !== payload.replaceMediaRefId);
+    nextAnswerMedia = nextAnswerMedia.filter((m) => m.id !== payload.replaceMediaRefId);
+  }
+  if (isAnswerRole) {
+    nextAnswerMedia.push(newRef);
+  } else {
+    nextMedia.push(newRef);
+  }
+
+  const updated = updateImportItemForUser(user, itemId, {
+    mediaItems: nextMedia,
+    answerMediaItems: nextAnswerMedia,
+    needsImage: isAnswerRole ? cur.needsImage : false,
+    saveMode: 'manual',
+  });
+
+  return { item: updated, mediaRef: newRef };
 }

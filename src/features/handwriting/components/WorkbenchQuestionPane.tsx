@@ -28,6 +28,7 @@ import type { QuestionHintBundle } from '../../drill/useSkimMode';
 import { QuestionAnswerReviewPanel } from '../../drill/components/QuestionAnswerReviewPanel';
 import { RichContent } from '../../../components/RichContent';
 import { QuestionMedia } from '../../../shared/components/QuestionMedia';
+import { StructuredTableRenderer } from '../../../shared/components/StructuredTableRenderer';
 
 export type WorkbenchStudyMode =
   | 'drill'
@@ -254,16 +255,21 @@ export const WorkbenchQuestionPane: React.FC<WorkbenchQuestionPaneProps> = ({
       {/* Stem */}
       <div className="text-[15px] leading-[1.65]">
         <RichContent content={question.stem} />
+        <StructuredTableRenderer tables={question.structuredTables} readOnly showAnswers={revealFeedback} compact />
       </div>
 
       {/* Question Media + Annotate on Original Diagram */}
       {question.media && question.media.length > 0 && (
         <div className="space-y-1.5">
-          <QuestionMedia media={question.media} role={['stem', 'sub_question']} hideAnswerMedia={!revealFeedback} />
+          <QuestionMedia
+            media={question.media}
+            role={['shared_material', 'stem', 'sub_question']}
+            hideAnswerMedia={!revealFeedback}
+          />
           {allowFormalAnswer && onAnnotateMedia && (
             <div className="flex flex-wrap gap-1.5">
               {question.media
-                .filter((m) => !m.role || m.role === 'stem' || m.role === 'sub_question')
+                .filter((m) => !m.role || m.role === 'stem' || m.role === 'sub_question' || m.role === 'shared_material')
                 .map((m, idx) => (
                   <button
                     key={m.id}

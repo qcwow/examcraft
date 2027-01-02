@@ -32,6 +32,7 @@ import {
 } from '../types';
 import { RichContent } from './RichContent';
 import { MissingImageNotice, QuestionMedia } from '../shared/components/QuestionMedia';
+import { StructuredTableRenderer } from '../shared/components/StructuredTableRenderer';
 import { QuestionVerifyBar } from './QuestionVerifyBar';
 import { MaterialSubScoresView, parseMaterialAnswers } from './MaterialAnalysisSection';
 
@@ -341,9 +342,16 @@ export const MistakesView: React.FC<MistakesViewProps> = ({
 
                 {/* Stem */}
                 <RichContent content={m.question.stem} />
-                <QuestionMedia media={m.question.media} role={['stem', 'option', 'sub_question']} compact />
+                <StructuredTableRenderer tables={m.question.structuredTables} readOnly compact />
+                <QuestionMedia media={m.question.media} role={['shared_material', 'stem', 'option', 'sub_question']} compact />
                 {m.question.needsImage &&
-                  !(m.question.media || []).some((x) => x.role === 'stem' || x.role === 'option' || x.role === 'sub_question') && (
+                  !(m.question.media || []).some(
+                    (x) =>
+                      x.role === 'stem' ||
+                      x.role === 'option' ||
+                      x.role === 'sub_question' ||
+                      x.role === 'shared_material'
+                  ) && (
                     <MissingImageNotice reason={m.question.missingImageReason} />
                   )}
 

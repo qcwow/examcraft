@@ -29,7 +29,7 @@ export function queryMistakeRowsForUser(params: {
     .prepare(`
       SELECT mr.*, q.type, q.difficulty, q.stem, q.options_json, q.answer, q.explanation,
              q.knowledge_points_json, q.chapter_id, q.verified_status, q.verify_note, q.textbook_ref AS q_textbook_ref,
-             q.sub_questions_json, COALESCE(q.needs_image, 0) AS needs_image,
+             q.sub_questions_json, q.structured_tables_json, COALESCE(q.paper_section_label, '') AS paper_section_label, COALESCE(q.needs_image, 0) AS needs_image,
              c.title AS chapter_title,
              ei.user_answer, ei.earned_score, ei.max_score, ei.ai_feedback_markdown, ei.knowledge_review_markdown
       FROM mistake_records mr

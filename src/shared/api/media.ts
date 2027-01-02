@@ -1,4 +1,13 @@
-import type { QuestionMediaItem, QuestionMediaRole } from '../../../shared/contracts/index';
+import type {
+  BatchMediaImportResult,
+  BatchMediaManifestEntry,
+  QuestionLocatorMatch,
+  QuestionLocatorQuery,
+  QuestionMediaDisplayPosition,
+  QuestionMediaItem,
+  QuestionMediaRole,
+  QuestionMediaVerifyResult,
+} from '../../../shared/contracts/index';
 import { api } from './client';
 
 export const mediaApi = {
@@ -81,4 +90,29 @@ export const mediaApi = {
       '/api/media/missing-image-governance',
       payload
     ),
+
+  locateQuestions: (query: QuestionLocatorQuery) =>
+    api.post<{ count: number; items: QuestionLocatorMatch[] }>('/api/media/questions/locate', query),
+
+  reorderQuestionMedia: (
+    questionId: string,
+    items: Array<{
+      mediaId: string;
+      sortOrder: number;
+      role?: QuestionMediaRole;
+      displayPosition?: QuestionMediaDisplayPosition;
+      optionKey?: string;
+      subQuestionId?: string;
+    }>
+  ) => api.put<{ ok: boolean; items: QuestionMediaItem[] }>(`/api/media/questions/${questionId}/reorder`, { items }),
+
+  verifyQuestionMedia: (questionId: string) =>
+    api.get<QuestionMediaVerifyResult>(`/api/media/question/${questionId}/verify`),
+
+  batchImportManifest: (payload: {
+    batchKey?: string;
+    dryRun?: boolean;
+    replaceExistingForRole?: boolean;
+    entries: BatchMediaManifestEntry[];
+  }) => api.post<BatchMediaImportResult>('/api/media/batch-import', payload),
 };
