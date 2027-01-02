@@ -61,6 +61,18 @@ export const questionImportApi = {
     jobId: string,
     payload?: { useAiExtraction?: boolean; excelMapping?: ImportExcelColumnMapping }
   ) => api.post<{ job: QuestionImportJob }>(`/api/question-import/jobs/${jobId}/resume`, payload || {}),
+  reRecognizeJob: (
+    jobId: string,
+    payload?: { pageNo?: number; missingNumbers?: string[]; onlyAnomalous?: boolean; useAi?: boolean; previewOnly?: boolean }
+  ) =>
+    api.post<{
+      previewOnly: boolean;
+      addedCount: number;
+      updatedCount: number;
+      preservedHumanCount: number;
+      diffs: Array<{ action: 'add' | 'update' | 'preserve_human'; sectionTitle: string; rawNumber: string; summary: string }>;
+      job: QuestionImportJob;
+    }>(`/api/question-import/jobs/${jobId}/re-recognize`, payload || {}),
   submitForReview: (jobId: string) =>
     api.post<{ job: QuestionImportJob }>(`/api/question-import/jobs/${jobId}/submit`),
   confirmHighConfidence: (jobId: string, minConfidence = 0.85) =>
@@ -97,6 +109,10 @@ export const questionImportApi = {
     api.post<{ item: QuestionImportDraftItem }>(`/api/question-import/items/${itemId}/ai-complete`),
   dualVerifyItem: (itemId: string) =>
     api.post<{ item: QuestionImportDraftItem }>(`/api/question-import/items/${itemId}/dual-verify`),
+  resplitOptions: (itemId: string) =>
+    api.post<{ item: QuestionImportDraftItem; changed: boolean; notes: string[] }>(
+      `/api/question-import/items/${itemId}/resplit-options`
+    ),
   cropItemMedia: (
     itemId: string,
     payload: {

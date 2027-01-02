@@ -22,6 +22,13 @@ import {
   assessPageVisualLayoutNeeds,
   detectPdfVectorTableOrGraphic,
 } from '../../services/questionTableQuality.ts';
+import { cropPngBuffer } from './importImageUtil.ts';
+import {
+  extractPdfGeometryPages,
+  type PdfEmbeddedImagePlacement,
+  type PdfPageLayoutInfo,
+  type PdfPositionedLine,
+} from './importPdfGeometry.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -65,6 +72,9 @@ export interface ParsedPageUnit {
   needsVision: boolean;
   hasVectorLayout?: boolean;
   layoutReasons?: string[];
+  layoutInfo?: PdfPageLayoutInfo;
+  positionedLines?: PdfPositionedLine[];
+  embeddedImages?: PdfEmbeddedImagePlacement[];
   imageUrl?: string;
   imageBase64?: string;
   mediaIds: string[];
@@ -831,14 +841,26 @@ export async function parseImportFile(params: {
     };
   }
 
-  // 2. PDF (text / scanned / hybrid per-page routing!)
+  // 2. PDF (Stage-1 geometry + native text + embedded image bboxes + HD page render!)
   if (ext === '.pdf') {
     let rawPages: string[] = [];
     let totalPages = 0;
+    let geometryPages = new Map<number, {
+      text: string;
+      lines: PdfPositionedLine[];
+      layout: PdfPageLayoutInfo;
+      embeddedImages: PdfEmbeddedImagePlacement[];
+    }>();
+    let extractedMedia: MaterialMediaItem[] = [];
+
+    // Stage 1A: Pure-Node PDF geometry extraction (column detection, reading order, chrome filtering, embedded raster bboxes)
     try {
-      const result = await extractText(new Uint8Array(buffer), { mergePages: false });
-      rawPages = Array.isArray(result.text) ? result.text.map((p) => cleanText(String(p || ''))) : [cleanText(String(result.text || ''))];
-      totalPages = result.totalPages || rawPages.length || 1;
+      const prelimRes = await extractText(new Uint8Array(buffer), { mergePages: false });
+      const prelimPages = Array.isArray(prelimRes.text)
+        ? prelimRes.text.map((p) => cleanText(String(p || '')))
+        : [cleanText(String(prelimRes.text || ''))];
+      totalPages = prelimRes.totalPages || prelimPages.length || 1;
+      rawPages = prelimPages;
     } catch {
       rawPages = [];
       totalPages = 1;
@@ -850,12 +872,39 @@ export async function parseImportFile(params: {
       warnings.push(`PDF 共 ${totalPages} 页，超出单次上限 ${maxPages} 页，已截取前 ${maxPages} 页（可通过页码范围分段导入）。`);
     }
 
-    // Extract embedded images & figure pages if system tools exist
-    let extractedMedia: MaterialMediaItem[] = [];
     try {
-      extractedMedia = await extractPdfMedia({ pdfPath: filePath, pagesText: rawPages, ctx: mediaCtx, maxImages: 60 });
+      const geo = await extractPdfGeometryPages({
+        pdfBuffer: buffer,
+        selectedPages,
+        courseId,
+        materialId: `import:${jobId}`,
+        ownerUserId,
+        maxImages: 60,
+      });
+      if (geo.totalPages > totalPages) totalPages = geo.totalPages;
+      for (const gp of geo.pages) {
+        geometryPages.set(gp.pageNo, {
+          text: gp.text,
+          lines: gp.lines,
+          layout: gp.layout,
+          embeddedImages: gp.embeddedImages,
+        });
+        if (gp.text.trim().length > 0) {
+          rawPages[gp.pageNo - 1] = gp.text;
+        }
+      }
+      extractedMedia = [...geo.extractedMedia];
     } catch {
-      extractedMedia = [];
+      // Fallback gracefully to system `extractPdfMedia` if unpdf geometry probe fails on malformed PDF
+    }
+
+    // Fallback to `pdfimages` only if unpdf found 0 embedded raster images
+    if (extractedMedia.length === 0) {
+      try {
+        extractedMedia = await extractPdfMedia({ pdfPath: filePath, pagesText: rawPages, ctx: mediaCtx, maxImages: 60 });
+      } catch {
+        extractedMedia = [];
+      }
     }
 
     const vectorInfo = detectPdfVectorTableOrGraphic(buffer);
@@ -865,13 +914,14 @@ export async function parseImportFile(params: {
       { isPoor: boolean; isHybrid: boolean; needsVision: boolean; reasons: string[] }
     >();
     for (const p of selectedPages) {
-      const txt = rawPages[p - 1] || '';
+      const gp = geometryPages.get(p);
+      const txt = gp?.text || rawPages[p - 1] || '';
       const q = scorePageTextQuality(txt, { hasPdfVectorLines: vectorInfo.hasVectorLines });
-      const pageHasExtractedRaster = extractedMedia.some((m) => m.pageNumber === p);
-      // If a page has vector layout cues, table cues, figure cues, flattened tables, OR embedded images,
-      // ALWAYS render the page and route through visual/multimodal layout analysis — NEVER skip vision
-      // merely because the text layer has sufficient characters!
-      const shouldRender = q.isPoor || q.isHybrid || q.needsVision || pageHasExtractedRaster;
+      const pageHasExtractedRaster =
+        (gp && gp.embeddedImages.length > 0) || extractedMedia.some((m) => m.pageNumber === p);
+      // Always render page previews for visual layout verification, cropping, and left-pane source comparison
+      const shouldRender =
+        q.isPoor || q.isHybrid || q.needsVision || pageHasExtractedRaster || selectedPages.length <= 20;
       const effectiveQ = {
         ...q,
         isHybrid: q.isHybrid || (!q.isPoor && pageHasExtractedRaster),
@@ -896,7 +946,8 @@ export async function parseImportFile(params: {
     const mediaList: MaterialMediaItem[] = [...extractedMedia];
 
     for (const p of selectedPages) {
-      let text = rawPages[p - 1] || '';
+      const gp = geometryPages.get(p);
+      let text = gp?.text || rawPages[p - 1] || '';
       const q = pageQualities.get(p) || { isPoor: false, isHybrid: false, needsVision: false, reasons: [] };
       const preview = renderedPreviews.get(p);
       if (preview) mediaList.push(preview.media);
@@ -922,8 +973,6 @@ export async function parseImportFile(params: {
           }
         }
       } else if (q.isHybrid) {
-        // Hybrid text + vector-table / diagram page: keep full text layer as auxiliary cross-check
-        // AND route rendered HD page image through multimodal vision so tables/diagrams are never flattened!
         mode = 'hybrid';
         needsVision = true;
       }
@@ -936,6 +985,9 @@ export async function parseImportFile(params: {
         needsVision,
         hasVectorLayout: vectorInfo.hasVectorLines,
         layoutReasons: q.reasons,
+        layoutInfo: gp?.layout,
+        positionedLines: gp?.lines,
+        embeddedImages: gp?.embeddedImages,
         imageUrl: preview?.media.url,
         imageBase64: preview?.base64,
         mediaIds: pageMediaIds,
@@ -1619,20 +1671,42 @@ export async function cropFigureRegionFromMaterialMedia(params: {
 
   const tmpOut = path.join(os.tmpdir(), `ec_crop_${Date.now()}_${Math.random().toString(36).slice(2)}.png`);
   try {
-    if (process.platform === 'darwin') {
-      // macOS sips uses --cropOffset <y> <x> -c <h> <w>
-      await execFileAsync(
-        'sips',
-        ['-s', 'format', 'png', '--cropOffset', String(py), String(px), '-c', String(ph), String(pw), srcAbs, '--out', tmpOut],
-        { timeout: 15000 }
-      );
-    } else {
-      // Portable Python Pillow crop on Linux/Docker if Pillow is installed
-      const pyScript = `from PIL import Image\nim=Image.open(${JSON.stringify(srcAbs)})\nim.crop((${px},${py},${px + pw},${py + ph})).save(${JSON.stringify(tmpOut)}, format='PNG')`;
-      await execFileAsync('python3', ['-c', pyScript], { timeout: 15000 });
+    let croppedBuf: Buffer | null = null;
+    // 1. Primary cross-platform pure Node.js lossless PNG cropper (works on Alpine Docker, Linux, macOS, Windows!)
+    const srcBuf = await fs.readFile(srcAbs);
+    croppedBuf = cropPngBuffer(srcBuf, px, py, pw, ph);
+
+    // 2. Fallback for non-PNG sources (JPEG/WebP/etc.): macOS sips -> Linux ImageMagick/python3 Pillow
+    if (!croppedBuf) {
+      if (process.platform === 'darwin') {
+        await execFileAsync(
+          'sips',
+          ['-s', 'format', 'png', '--cropOffset', String(py), String(px), '-c', String(ph), String(pw), srcAbs, '--out', tmpOut],
+          { timeout: 15000 }
+        );
+        croppedBuf = await fs.readFile(tmpOut);
+      } else {
+        try {
+          const pyScript = `from PIL import Image\nim=Image.open(${JSON.stringify(srcAbs)})\nim.crop((${px},${py},${px + pw},${py + ph})).save(${JSON.stringify(tmpOut)}, format='PNG')`;
+          await execFileAsync('python3', ['-c', pyScript], { timeout: 15000 });
+          croppedBuf = await fs.readFile(tmpOut);
+        } catch {
+          // Try ffmpeg or magick/convert if available in container
+          try {
+            await execFileAsync(
+              'convert',
+              [srcAbs, '-crop', `${pw}x${ph}+${px}+${py}`, '+repage', `png:${tmpOut}`],
+              { timeout: 15000 }
+            );
+            croppedBuf = await fs.readFile(tmpOut);
+          } catch {
+            croppedBuf = null;
+          }
+        }
+      }
     }
-    const croppedBuf = await fs.readFile(tmpOut);
-    if (croppedBuf.length < 64) return null;
+
+    if (!croppedBuf || croppedBuf.length < 64) return null;
     return saveMaterialMediaBuffer({
       materialId: row.material_id || `import:${params.jobId}`,
       courseId: params.courseId,
@@ -1647,7 +1721,8 @@ export async function cropFigureRegionFromMaterialMedia(params: {
       visibility: 'private',
       ownerUserId: params.ownerUserId,
     });
-  } catch {
+  } catch (err) {
+    console.warn(`[QuestionImport] cropFigureRegionFromMaterialMedia failed for ${params.sourceMaterialMediaId}:`, (err as Error).message);
     return null;
   } finally {
     await fs.rm(tmpOut, { force: true }).catch(() => {});

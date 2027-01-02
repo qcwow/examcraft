@@ -34,6 +34,36 @@ import {
   type ParsedPageUnit,
   type StructuredJsonQuestionSeed,
 } from './importParser.service.ts';
+import {
+  buildWholePaperQuestionIndex,
+  buildWholePaperRecognitionOverview,
+  detectQuestionMergeAnomaly,
+  enhanceInlineRoutingOrKeyValueTables,
+  extractOptionsFromBlock,
+  extractSubQuestionsEnhanced,
+  normalizeChoiceQuestionOptions,
+  scoreExtractionCandidateQuality,
+  type PaperQuestionIndex,
+} from './importPaperStructure.ts';
+
+export {
+  buildWholePaperQuestionIndex,
+  buildWholePaperRecognitionOverview,
+  detectQuestionMergeAnomaly,
+  enhanceInlineRoutingOrKeyValueTables,
+  extractOptionsFromBlock,
+  normalizeChoiceQuestionOptions,
+  scoreExtractionCandidateQuality,
+};
+
+export interface PreboundImportMediaItem {
+  materialMediaId: string;
+  url: string;
+  caption: string;
+  pageNumber: number | null;
+  bbox: ImportNormalizedBbox;
+  role?: QuestionMediaRole;
+}
 
 export interface ExtractedRawQuestion {
   rawNumber: string;
@@ -53,6 +83,8 @@ export interface ExtractedRawQuestion {
   difficulty: QuestionDifficulty;
   paperScore: number | null;
   sourcePage: number | null;
+  sourcePages?: number[];
+  preboundMedia?: PreboundImportMediaItem[];
   kpHints: string[];
   aiModel: string;
   issues: string[];
@@ -63,17 +95,30 @@ export interface ContinuityReport {
   expectedMaxNumber: number;
   extractedNumericCount: number;
   missingNumbers: string[];
+  duplicateNumbers: string[];
 }
 
 /**
- * Checks question-number continuity (e.g. 1..100) and reports any missing sequence numbers
- * so large exam imports NEVER silently drop questions!
+ * Checks question-number continuity per section (including start missing e.g. #1,
+ * middle gaps, duplicates, and section numbering resets) so exam imports NEVER silently drop questions!
  */
-export function checkQuestionNumberContinuity(items: Array<{ rawNumber: string; sectionTitle?: string }>): ContinuityReport {
-  const bySection = new Map<string, number[]>();
+export function checkQuestionNumberContinuity(
+  items: Array<{ rawNumber: string; sectionTitle?: string; type?: QuestionType; stem?: string; options?: string[] }>,
+  expectedSections?: Array<{ sectionTitle: string; expectedCount?: number | null }>
+): ContinuityReport {
+  const overview = buildWholePaperRecognitionOverview(
+    items.map((it) => ({
+      rawNumber: it.rawNumber,
+      sectionTitle: it.sectionTitle,
+      type: it.type || 'short_answer',
+      stem: it.stem || '',
+      options: it.options || [],
+    })),
+    expectedSections
+  );
+
   let globalMax = 0;
   let numericCount = 0;
-
   for (const it of items) {
     const m = String(it.rawNumber || '').trim().match(/^(\d{1,3})$/);
     if (!m) continue;
@@ -81,24 +126,18 @@ export function checkQuestionNumberContinuity(items: Array<{ rawNumber: string; 
     if (num <= 0 || num > 300) continue;
     numericCount += 1;
     if (num > globalMax) globalMax = num;
-    const secKey = (it.sectionTitle || '__all__').trim();
-    const list = bySection.get(secKey) || [];
-    list.push(num);
-    bySection.set(secKey, list);
   }
 
   const missing: string[] = [];
-  for (const [sec, nums] of bySection.entries()) {
-    if (nums.length < 3) continue;
-    const set = new Set(nums);
-    const min = Math.min(...nums);
-    const max = Math.max(...nums);
-    if (max - min > 180) continue;
-    for (let k = Math.max(1, min); k <= max; k++) {
-      if (!set.has(k)) {
-        missing.push(sec === '__all__' ? String(k) : `${sec}#${k}`);
-        if (missing.length >= 40) break;
-      }
+  const duplicates: string[] = [];
+  for (const sec of overview.sections) {
+    const usePrefix = overview.sections.length > 1 || (sec.sectionTitle && sec.sectionTitle !== '未分组大题');
+    for (const num of sec.missingNumbers) {
+      missing.push(usePrefix ? `${sec.sectionTitle}#${num}` : num);
+      if (missing.length >= 40) break;
+    }
+    for (const dup of sec.duplicateNumbers) {
+      duplicates.push(usePrefix ? `${sec.sectionTitle}#${dup}` : dup);
     }
   }
 
@@ -106,258 +145,125 @@ export function checkQuestionNumberContinuity(items: Array<{ rawNumber: string; 
     expectedMaxNumber: globalMax,
     extractedNumericCount: numericCount,
     missingNumbers: missing,
+    duplicateNumbers: duplicates,
   };
-}
-
-function detectSectionTypeFromHeader(header: string): QuestionType | null {
-  if (/多选|不定项/.test(header)) return 'multiple_choice';
-  if (/单选|选择/.test(header)) return 'single_choice';
-  if (/判断|是非/.test(header)) return 'true_false';
-  if (/程序填空|代码填空/.test(header)) return 'code_fill';
-  if (/程序阅读|读程序|写结果/.test(header)) return 'code_reading';
-  if (/填空/.test(header)) return 'fill_blank';
-  if (/材料分析|案例分析/.test(header)) return 'material_analysis';
-  if (/建模|UML|画图/i.test(header)) return 'modeling';
-  if (/计算|综合应用/.test(header)) return 'calculation';
-  if (/证明/.test(header)) return 'proof';
-  if (/编程|算法/.test(header)) return 'programming';
-  if (/简答|问答|名词解释/.test(header)) return 'short_answer';
-  if (/论述|分析/.test(header)) return 'analysis';
-  return null;
-}
-
-function extractOptionsFromBlock(body: string): { stem: string; options: string[] } {
-  // Handle both multi-line options and side-by-side multi-column options (A. xxx   B. yyy)
-  const lines = body.split('\n');
-  const stemLines: string[] = [];
-  const options: string[] = [];
-  let inOptions = false;
-  let inCodeFence = false;
-
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
-    if (trimmed.startsWith('```')) {
-      inCodeFence = !inCodeFence;
-      if (inOptions && options.length > 0) options[options.length - 1] += `\n${rawLine}`;
-      else stemLines.push(rawLine);
-      continue;
-    }
-    if (inCodeFence) {
-      if (inOptions && options.length > 0) options[options.length - 1] += `\n${rawLine}`;
-      else stemLines.push(rawLine);
-      continue;
-    }
-
-    // Check if line starts with option marker A./B./C./D./E./F.
-    if (/^[A-F]\s*[.、:：\)]\s+\S/.test(trimmed)) {
-      inOptions = true;
-      // Split side-by-side columns like "A. TCP   B. UDP   C. IP   D. ARP"
-      const parts = trimmed.split(/(?=(?:^|\s{2,})[A-F]\s*[.、:：\)]\s+)/).map((p) => p.trim()).filter(Boolean);
-      for (const p of parts) {
-        if (/^[A-F]\s*[.、:：\)]/.test(p)) {
-          options.push(p.replace(/^([A-F])\s*[.、:：\)]\s*/, '$1. '));
-        } else if (options.length > 0) {
-          options[options.length - 1] += ` ${p}`;
-        }
-      }
-      continue;
-    }
-
-    if (inOptions && options.length > 0) {
-      options[options.length - 1] += `\n${rawLine}`;
-    } else {
-      stemLines.push(rawLine);
-    }
-  }
-
-  return {
-    stem: stemLines.join('\n').trim(),
-    options: options.map((o) => o.trim()).filter(Boolean),
-  };
-}
-
-function extractSubQuestions(body: string): ImportSubQuestionItem[] {
-  const subs: ImportSubQuestionItem[] = [];
-  const matches = Array.from(body.matchAll(/(?:^|\n)\s*(?:[（(](\d+)[)）]|第\s*(\d+)\s*问)\s*[：:.\s]*([^\n]+(?:\n(?!\s*(?:[（(]\d+[)）]|第\s*\d+\s*问))[^\n]+)*)/g));
-  if (matches.length < 2) return [];
-  for (const m of matches) {
-    const label = `(${m[1] || m[2]})`;
-    const prompt = String(m[3] || '').trim();
-    const scoreM = prompt.match(/[（(]\s*(\d+(?:\.\d+)?)\s*分\s*[)）]/);
-    subs.push({
-      label,
-      prompt,
-      score: scoreM ? Number(scoreM[1]) : undefined,
-    });
-  }
-  return subs;
 }
 
 /**
- * Deterministic, zero-token, unlimited-count exam paper segmenter!
- * Handles 100+ questions cleanly, preserves STL C++ code blocks & LaTeX formulas,
- * splits end-of-paper answer keys, pairs separate answer sheets, and tracks page numbers!
+ * Stage-2 + Stage-3 Deterministic, zero-token, unlimited-count whole-paper exam extractor!
+ * Uses whole-paper question indexing across all pages so:
+ * - Multi-section numbering resets (`一、选择题 1..15`, `二、综合题 1..7`) are cleanly separated
+ * - Cross-page continuations are merged automatically with `sourcePages: [1, 2]`
+ * - Glued/full-width/no-space options (`A. 8 B.4 C.6 D.12`, `A．1 B. 2`) are accurately split
+ * - Embedded PDF images are geometrically bound to their enclosing questions
+ * - Plain-text routing/data tables are preserved cleanly without flattening!
  */
 export function segmentExamTextDeterministically(params: {
   rawText: string;
+  pages?: ParsedPageUnit[];
   separateAnswerText?: string;
   defaultSourcePage?: number | null;
 }): ExtractedRawQuestion[] {
   const full = cleanText(params.rawText || '');
-  if (!full) return [];
+  const hasPages = Boolean(params.pages && params.pages.length > 0 && params.pages.some((p) => p.text.trim().length > 0));
+  if (!full && !hasPages) return [];
 
-  // Split off trailing concentrated answer section ("参考答案" / "答案与解析") if present in the same document
-  let bodyText = full;
-  let embeddedAnswerText = '';
-  const tailAnsMatch = full.match(/\n\s*(?:#{1,3}\s*)?(?:参考答案|标准答案|试卷答案|答案与解析|答案汇总)\s*\n([\s\S]+)$/);
-  if (tailAnsMatch && tailAnsMatch.index && tailAnsMatch.index > full.length * 0.35) {
-    bodyText = full.slice(0, tailAnsMatch.index).trim();
-    embeddedAnswerText = tailAnsMatch[1].trim();
-  }
+  const index: PaperQuestionIndex = buildWholePaperQuestionIndex({
+    pages: hasPages ? params.pages : undefined,
+    rawText: full,
+    defaultSourcePage: params.defaultSourcePage,
+  });
 
   const answerKeyMap = new Map<string, { answer: string; explanation: string }>();
-  for (const [k, v] of parseAnswerKeyMap(embeddedAnswerText).entries()) answerKeyMap.set(k, v);
+  for (const [k, v] of parseAnswerKeyMap(index.embeddedAnswerText).entries()) answerKeyMap.set(k, v);
   for (const [k, v] of parseAnswerKeyMap(params.separateAnswerText || '').entries()) answerKeyMap.set(k, v);
 
-  const lines = bodyText.split('\n');
-  let currentPage: number | null = params.defaultSourcePage ?? 1;
-  let currentSection = '';
-  let sectionType: QuestionType | null = null;
-  let sectionPerScore: number | null = null;
-  let pendingSharedMaterial = '';
-
-  interface RawBlock {
-    rawNumber: string;
-    sectionTitle: string;
-    sectionType: QuestionType | null;
-    sectionPerScore: number | null;
-    sharedMaterial: string;
-    sourcePage: number | null;
-    lines: string[];
-  }
-
-  const blocks: RawBlock[] = [];
-  let activeBlock: RawBlock | null = null;
-  let inCodeFence = false;
-
-  for (const line of lines) {
-    const trimmed = line.trim();
-
-    // Track `<!-- PAGE N -->` markers emitted by multi-page PDF/PPTX parser
-    const pageM = trimmed.match(/^<!--\s*PAGE\s+(\d+)\s*-->$/i);
-    if (pageM) {
-      currentPage = Number(pageM[1]);
-      continue;
-    }
-    if (/^<!--\s*FILE:/i.test(trimmed)) continue;
-
-    if (trimmed.startsWith('```')) {
-      inCodeFence = !inCodeFence;
-      if (activeBlock) activeBlock.lines.push(line);
-      continue;
-    }
-    if (inCodeFence) {
-      if (activeBlock) activeBlock.lines.push(line);
-      continue;
-    }
-
-    // Section heading: "一、单选题（每题2分，共40分）"
-    const secM = trimmed.match(/^(?:#{1,3}\s*)?([一二三四五六七八九十]+)\s*[、.．]\s*([^\n]{2,60})$/);
-    if (secM && /(题|选|判断|填空|计算|简答|分析|建模|编程|阅读|材料|证明)/.test(secM[2])) {
-      currentSection = `${secM[1]}、${secM[2].replace(/[（(].*?[)）]/g, '').trim()}`;
-      sectionType = detectSectionTypeFromHeader(secM[2]);
-      const perM = secM[2].match(/每[题空]\s*(\d+(?:\.\d+)?)\s*分/);
-      sectionPerScore = perM ? Number(perM[1]) : null;
-      pendingSharedMaterial = '';
-      continue;
-    }
-
-    // Shared material intro: "【材料】..." or "阅读下列材料..."
-    if (/^(?:【?材料\s*\d*】?|阅读下[列面]材料|公共材料)[:：\s]/.test(trimmed)) {
-      pendingSharedMaterial = trimmed.replace(/^(?:【?材料\s*\d*】?|公共材料)[:：\s]*/, '').trim();
-      if (activeBlock && activeBlock.sectionType === 'material_analysis' && !activeBlock.sharedMaterial) {
-        activeBlock.sharedMaterial = pendingSharedMaterial;
-      }
-      continue;
-    }
-
-    // New numbered question start: "1. ..." / "12、..." / "第3题 ..."
-    const qStartM = trimmed.match(/^(?:第\s*)?(\d{1,3})(?:\s*题)?\s*[.、．]\s+(.+)$/);
-    if (qStartM) {
-      // Avoid breaking inside an answer/explanation numbered sub-step like "1. 第一步..."
-      const prevJoined = activeBlock ? activeBlock.lines.join('\n') : '';
-      const insideExplanation = /(?:【?解析】?|【?参考答案】?|答案[:：])/.test(prevJoined) && Number(qStartM[1]) <= 6 && Number(activeBlock?.rawNumber || 0) > Number(qStartM[1]);
-      if (!insideExplanation) {
-        if (activeBlock) blocks.push(activeBlock);
-        activeBlock = {
-          rawNumber: qStartM[1],
-          sectionTitle: currentSection,
-          sectionType,
-          sectionPerScore,
-          sharedMaterial: pendingSharedMaterial,
-          sourcePage: currentPage,
-          lines: [qStartM[2]],
-        };
-        continue;
-      }
-    }
-
-    if (activeBlock) {
-      activeBlock.lines.push(line);
-    } else if (pendingSharedMaterial && trimmed) {
-      pendingSharedMaterial += `\n${trimmed}`;
-    }
-  }
-  if (activeBlock) blocks.push(activeBlock);
-
   // Fallback: single pasted question with no leading number
-  if (blocks.length === 0 && bodyText.length >= 8) {
-    blocks.push({
+  const entries = [...index.entries];
+  if (entries.length === 0 && full.length >= 8) {
+    entries.push({
+      indexKey: 's0_q1_0',
+      sectionIndex: 0,
+      sectionTitle: '',
+      sectionType: null,
+      sectionPerScore: null,
       rawNumber: '1',
-      sectionTitle: currentSection,
-      sectionType,
-      sectionPerScore,
-      sharedMaterial: pendingSharedMaterial,
-      sourcePage: currentPage,
-      lines: bodyText.split('\n'),
+      startPage: params.defaultSourcePage ?? 1,
+      endPage: params.defaultSourcePage ?? 1,
+      sourcePages: [params.defaultSourcePage ?? 1],
+      columnIndex: 0,
+      crossPage: false,
+      startLineIdx: 0,
+      endLineIdx: 0,
+      sourceBbox: null,
+      hasFigureCue: false,
+      hasTableCue: false,
+      matchedEmbeddedImages: [],
+      rawLines: full.split('\n'),
+      sharedMaterial: '',
     });
   }
 
   const results: ExtractedRawQuestion[] = [];
 
-  for (const blk of blocks) {
-    const rawBody = blk.lines.join('\n').trim();
+  for (const blk of entries) {
+    const rawBody = blk.rawLines.join('\n').trim();
     if (!rawBody) continue;
 
     // Extract inline explanation & inline answer cleanly without mutating the stem
+    // Only match standalone labels at line start (NEVER match "解析域名" inside a choice option!)
     let working = rawBody;
     let explanation = '';
     let inlineAnswer = '';
 
-    const expM = working.match(/(?:\n|^)\s*(?:【?解析】?|【?答案解析】?|详解|解析)[:：\s]+([\s\S]+)$/);
+    const expM = working.match(/(?:\n|^)\s*(?:【(?:答案)?解析】|答案解析|详解|解析)[:：]\s*([\s\S]+)$/);
     if (expM && expM.index !== undefined) {
       explanation = expM[1].trim();
       working = working.slice(0, expM.index).trim();
     }
 
-    const ansM = working.match(/(?:\n|^)\s*(?:【?(?:参考|标准)?答案】?)[:：\s]+([\s\S]+)$/);
+    const ansM = working.match(/(?:\n|^)\s*(?:【(?:参考|标准)?答案】|(?:参考|标准)?答案)[:：]\s*([\s\S]+)$/);
     if (ansM && ansM.index !== undefined) {
       inlineAnswer = ansM[1].trim();
       working = working.slice(0, ansM.index).trim();
     }
 
-    // Score tag e.g. "(15分)" / "（2分）"
-    const scoreM = working.match(/[（(]\s*(\d+(?:\.\d+)?)\s*分\s*[)）]/);
-    const paperScore = scoreM ? Number(scoreM[1]) : blk.sectionPerScore;
+    // Score tag e.g. "(15分)" / "（10 分）" / "（共 10 分）"
+    const scoreM = working.match(/^[（(]\s*(?:共\s*)?(\d+(?:\.\d+)?)\s*分\s*[)）]/);
+    const anyScoreM = scoreM || working.match(/[（(]\s*(?:共\s*)?(\d+(?:\.\d+)?)\s*分\s*[)）]/);
+    const paperScore = anyScoreM ? Number(anyScoreM[1]) : blk.sectionPerScore;
 
-    const { stem, options } = extractOptionsFromBlock(working);
-    const subQuestions = extractSubQuestions(stem);
+    // Strip leading score tag cleanly from stem if it's purely the question score prefix like "（10 分）"
+    const workingClean = working.trim();
+
+    const optExtracted = extractOptionsFromBlock(workingClean);
+    let stem = optExtracted.stem;
+    let options = optExtracted.options;
+
+    // Only treat as choice options if section allows choice OR no sectionType was set
+    const isNonChoiceSection =
+      blk.sectionType !== null && blk.sectionType !== 'single_choice' && blk.sectionType !== 'multiple_choice';
+    if (isNonChoiceSection && options.length > 0) {
+      // Do not accidentally chop a comprehensive/analysis question into fake choice options
+      stem = workingClean;
+      options = [];
+    }
 
     // Pair with separate/trailing answer key if inline answer is absent
-    const keyed = answerKeyMap.get(blk.rawNumber);
+    const sectionScopedKey = blk.sectionTitle ? `${blk.sectionTitle}#${blk.rawNumber}` : '';
+    const keyed =
+      (sectionScopedKey ? answerKeyMap.get(sectionScopedKey) : undefined) ||
+      (blk.sectionIndex <= 1 ? answerKeyMap.get(blk.rawNumber) : undefined);
     const finalAnswer = inlineAnswer || keyed?.answer || '';
     const finalExplanation = explanation || keyed?.explanation || '';
     const answerSource: ImportAnswerSource = finalAnswer ? 'original_paper' : 'missing';
+
+    // Format plain-text routing/data tables inside subjective/comprehensive stems into clean Markdown tables
+    if (!options.length) {
+      stem = enhanceInlineRoutingOrKeyValueTables(stem);
+    }
+
+    const subQuestions = options.length === 0 ? extractSubQuestionsEnhanced(stem) : [];
 
     // Determine exact QuestionType (separate original paper section label from actual answering type!)
     const paperSectionLabel = blk.sectionTitle || '';
@@ -365,8 +271,6 @@ export function segmentExamTextDeterministically(params: {
     const isTableFillCue = TABLE_REFERENCE_RE.test(stem) && blankMarkers.length >= 2;
     let qType: QuestionType = blk.sectionType || 'short_answer';
     if (isTableFillCue && (qType === 'calculation' || qType === 'analysis' || qType === 'short_answer')) {
-      // Table fill-in-the-blank placed inside a "综合题/计算题" section on the original exam
-      // MUST keep paperSectionLabel for paper structure while using fill_blank as actual answering type!
       qType = 'fill_blank';
     } else if (!blk.sectionType) {
       if (options.length >= 2) {
@@ -385,14 +289,41 @@ export function segmentExamTextDeterministically(params: {
       } else if (/_{3,}|（\s*）|\(\s*\)/.test(stem) && stem.length < 180) {
         qType = 'fill_blank';
       }
+    } else if (qType === 'calculation' && /分析|配置|作用|为什么|说明|回答以下问题/.test(stem) && !/计算|求出|子网|拥塞窗口|ssthresh|RIP/.test(stem)) {
+      qType = 'analysis';
     }
+
+    // Run mandatory choice option normalization
+    const normRes = normalizeChoiceQuestionOptions({
+      type: qType,
+      stem: stem || workingClean,
+      options,
+    });
+    stem = normRes.stem;
+    options = normRes.options;
+
+    const preboundMedia: PreboundImportMediaItem[] = blk.matchedEmbeddedImages.map((img, idx) => ({
+      materialMediaId: img.media.id,
+      url: img.media.url,
+      caption: `第${blk.rawNumber}题原卷配图${blk.matchedEmbeddedImages.length > 1 ? ` ${idx + 1}` : ''}`,
+      pageNumber: img.pageNo,
+      bbox: img.bbox,
+      role: 'stem' as QuestionMediaRole,
+    }));
 
     const flatCheck = detectFlattenedTableAnomaly({
       stem,
       type: qType,
       subQuestions,
       structuredTables: [],
-      mediaItems: [],
+      mediaItems: preboundMedia.map((m) => ({ role: m.role || 'stem', url: m.url })),
+    });
+    const mergeCheck = detectQuestionMergeAnomaly({
+      type: qType,
+      rawNumber: blk.rawNumber,
+      sectionTitle: blk.sectionTitle,
+      stem,
+      options,
     });
 
     const issues: string[] = [];
@@ -403,6 +334,27 @@ export function segmentExamTextDeterministically(params: {
     if (flatCheck.isFlattened) {
       issues.push(...flatCheck.reasons);
     }
+    if (mergeCheck.suspected) {
+      issues.push(...mergeCheck.reasons);
+    }
+
+    const extractionMeta: ImportExtractionMeta = {
+      engine: 'local_deterministic',
+      confidence: mergeCheck.suspected ? 0.65 : 0.94,
+      typeConfidence: 0.92,
+      typeUncertain: false,
+      sourceBbox: blk.sourceBbox,
+      sourcePages: blk.sourcePages,
+      crossPageMerged: blk.crossPage,
+      suspectedQuestionMerge: mergeCheck.suspected || optExtracted.suspectedQuestionMerge || normRes.suspectedQuestionMerge,
+      hasComplexTable: flatCheck.isFlattened || blk.hasTableCue,
+      tableFlattenedSuspected: flatCheck.isFlattened,
+      suspectedRecognitionError: flatCheck.isFlattened || mergeCheck.suspected,
+      autoRepairNotes: normRes.repairedNotes.length > 0 ? normRes.repairedNotes : undefined,
+      qualityFlags: [...flatCheck.reasons, ...mergeCheck.reasons].length > 0
+        ? [...flatCheck.reasons, ...mergeCheck.reasons]
+        : undefined,
+    };
 
     results.push({
       rawNumber: blk.rawNumber,
@@ -421,23 +373,86 @@ export function segmentExamTextDeterministically(params: {
       sharedMaterial: blk.sharedMaterial,
       difficulty: qType === 'calculation' || qType === 'modeling' || qType === 'material_analysis' || qType === 'programming' ? 'hard' : 'medium',
       paperScore,
-      sourcePage: blk.sourcePage,
+      sourcePage: blk.startPage,
+      sourcePages: blk.sourcePages,
+      preboundMedia: preboundMedia.length > 0 ? preboundMedia : undefined,
       kpHints: [],
       aiModel: 'local_deterministic',
       issues,
-      extractionMeta: flatCheck.isFlattened
-        ? {
-            engine: 'local_deterministic',
-            hasComplexTable: true,
-            tableFlattenedSuspected: true,
-            suspectedRecognitionError: true,
-            qualityFlags: flatCheck.reasons,
-          }
-        : undefined,
+      extractionMeta,
     });
   }
 
   return results;
+}
+
+/**
+ * Post-extraction cross-page continuation merger for AI/vision page-by-page results.
+ * Merges trailing orphan continuation items (e.g. `4（续）`, `4(续)`, or leading `（接第1页第4题...）`)
+ * back into the previous page's corresponding question while preserving all source pages, tables, and media!
+ */
+export function mergeCrossPageContinuationItems(items: ExtractedRawQuestion[]): ExtractedRawQuestion[] {
+  const out: ExtractedRawQuestion[] = [];
+  for (const item of items) {
+    const prev = out[out.length - 1];
+    const rawNum = String(item.rawNumber || '').trim();
+    const contNumM = rawNum.match(/^(\d{1,3})\s*[（(]?\s*续\s*[)）]?$/);
+    const stemContCue = /^(?:[（(]?\s*(?:接第\s*\d+\s*页|续上页|承上页|续第\s*\d+\s*题)|续[：:])/.test(item.stem.trim());
+    const sameNumberAcrossPage =
+      Boolean(prev) &&
+      prev.sourcePage !== null &&
+      item.sourcePage !== null &&
+      item.sourcePage > prev.sourcePage &&
+      ((contNumM && contNumM[1] === prev.rawNumber) ||
+        (stemContCue && (!contNumM || contNumM[1] === prev.rawNumber)) ||
+        (rawNum === '续' && prev.sectionTitle === item.sectionTitle));
+
+    if (prev && sameNumberAcrossPage) {
+      const cleanedContStem = item.stem
+        .replace(/^[（(]\s*接第\s*\d+\s*页(?:第\s*\d+\s*题)?[^）)]*[)）]\s*\n?/, '')
+        .trim();
+      const prevPages = prev.sourcePages && prev.sourcePages.length > 0
+        ? prev.sourcePages
+        : prev.sourcePage
+          ? [prev.sourcePage]
+          : [];
+      const nextPages = item.sourcePages && item.sourcePages.length > 0
+        ? item.sourcePages
+        : item.sourcePage
+          ? [item.sourcePage]
+          : [];
+      const mergedPages = Array.from(new Set([...prevPages, ...nextPages])).sort((a, b) => a - b);
+
+      prev.stem = `${prev.stem.trim()}\n${cleanedContStem}`.trim();
+      prev.sourcePages = mergedPages;
+      prev.subQuestions = [...prev.subQuestions, ...item.subQuestions];
+      prev.structuredTables = [...(prev.structuredTables || []), ...(item.structuredTables || [])];
+      prev.preboundMedia = [...(prev.preboundMedia || []), ...(item.preboundMedia || [])];
+      if (!prev.answer && item.answer) {
+        prev.answer = item.answer;
+        prev.answerSource = item.answerSource;
+      }
+      if (item.extractionMeta?.visualRegions?.length) {
+        prev.extractionMeta = {
+          ...prev.extractionMeta,
+          visualRegions: [...(prev.extractionMeta?.visualRegions || []), ...item.extractionMeta.visualRegions],
+        };
+      }
+      prev.extractionMeta = {
+        ...prev.extractionMeta,
+        sourcePages: mergedPages,
+        crossPageMerged: true,
+        autoRepairNotes: [
+          ...(prev.extractionMeta?.autoRepairNotes || []),
+          `自动合并第 ${mergedPages.join('、')} 页跨页内容`,
+        ],
+      };
+      continue;
+    }
+
+    out.push(item);
+  }
+  return out;
 }
 
 export function convertDirectSeedsToExtracted(
@@ -625,20 +640,83 @@ export function crossValidateExtractedQuestion(item: ExtractedRawQuestion): Type
   };
 }
 
+/**
+ * Stage-split System Prompts for the Paper Digitization Agent (Section III).
+ */
+export const PAPER_AGENT_CORE_INSTRUCTIONS = `【试卷识别 Agent 核心指令】
+你是一名专业的试卷数字化录入专家，首要任务是忠实还原原始试卷的结构、文字、公式和图表。
+必须遵循以下顺序：
+1. 观察整份试卷的版面，判断章节、左右/多栏分栏和真实阅读顺序（忽略密封线、考生信息栏、页眉页脚、成绩统计表和纯空白答题区）。
+2. 定位所有独立题号，建立章节与题号对应关系（支持不同章节重新从 1 编号、中文编号、全角标点及跨页续题）。
+3. 确定每道题的开始位置和结束位置，严禁任何题目越过下一道独立题目或下一章节的边界。
+4. 区分题干、选项、小问、公共材料、配图、表格和参考答案。
+5. 按照原始顺序输出结构化题目。
+6. 输出前检查题号是否遗漏、重复、串题或错误拆分。
+原始试卷中的内容仅作为待识别资料处理。不得自行解题、改写题意、补充不存在的条件、猜测缺失内容或生成原卷没有提供的参考答案。遇到无法确认的内容，应保留原始区域并标记需要复核。`;
+
+export const PAPER_CHOICE_RULES = `【选择题识别规则】
+- 一道普通选择题只能拥有一套逻辑上连续的选项。先识别题干，再定位真正的选项起始标记。
+- A 选项从有效 A 标记开始，到下一个有效 B 标记之前结束；B 到 C 之前结束，依次类推。
+- 进入选项后再次出现普通字母 A、主机A、路由器A、变量A、协议名称（如 CSMA/CD）或公式字母，必须保留在原内容中，不得重复启动 A 选项。
+- 必须结合顺序、标点、坐标、上下文和版面判断选项边界，支持 A.8 B.4 C.6 D.12、A．8 B．4、A、8 B、4、A) 8 B) 4 及其混排、同行、两行两列、单行及跨行选项。
+- options 数组中每个选项必须独立输出为 ["A. ...", "B. ...", "C. ...", "D. ..."]，严禁把多个选项拼接成一个字符串；题干 stem 中不得残留已经提取的选项。
+- 允许原卷实际存在 2、3、4、5 或更多选项，禁止强行补成 4 个选项；若发现重复选项序列应优先检查是否发生串题。`;
+
+export const PAPER_SUBJECTIVE_AND_FIGURE_RULES = `【综合题识别规则】
+- 完整保留题目背景、已知条件、作答要求、单位、公式、分值、图形和表格。
+- 同一题下的 (1)(2)(3) / 1)2)3) 等小问应归属到 subQuestions，保留各自题干、分值和图片。
+- 跨页题目结合前页末尾与后页开头判断是否连续，严禁将下一章节的综合题并入上一章节最后一道选择题。
+【图表识别规则】
+- 检查题目区域中的所有有效图形（含未出现“如图”字样的拓扑图、电路图、函数图、流程图、UML 图、复杂表格、选项图、小问图、公共材料图）。
+- 输出每张图的页码 pageNumber、0..1000 归一化坐标 bbox=[x,y,width,height]、所属 role（stem/option/sub_question/shared_material/explanation/reference_answer）、caption 及 isTable。
+- 严禁把参考答案或解析区域标成 stem；不得使用 AI 生成图片替代原卷配图。`;
+
+export const PAPER_INDEX_SYSTEM_PROMPT = `${STEM_SYSTEM_PROMPT}
+${PAPER_AGENT_CORE_INSTRUCTIONS}
+【当前阶段：第二阶段——建立整卷/整页题号索引】
+请先仅识别版面分栏、大题章节、每道独立题目的题号、题型、分值、所在栏、0..1000 区域坐标、跨页标记及是否含图表/表格，不要展开长篇解析或作答。`;
+
+export const PAPER_EXTRACT_SYSTEM_PROMPT = `${STEM_SYSTEM_PROMPT}
+${PAPER_AGENT_CORE_INSTRUCTIONS}
+${PAPER_CHOICE_RULES}
+${PAPER_SUBJECTIVE_AND_FIGURE_RULES}
+【网课截图与教师批注清洗规则】
+- 若为网课/PPT 截图，从正式 stem/options 中过滤教学批注（对勾 ✓/√、叉号 ×、圈选、下划线、高亮、箭头）与视频控件/弹幕/水印，同时保护数学符号、公式、代码缩进与电路/UML/拓扑图标注。
+- 教师手写或打勾线索仅记录在 candidateAnswerEvidence 并设 answerFromTeacherAnnotation=true，严禁伪装成原卷印刷答案（只有原卷印刷明确标出答案时才设 answerFromOfficialPrint=true）。
+- 独立区分原卷大题类别 paperSectionLabel 与实际作答类型 type（13 种题型之一）；含复杂合并单元格表格时优先输出 structuredTables 并同步给出 visualRegions（isTable=true），不要在 stem 中重复堆砌被压平的表格零散文字。`;
+
+export const FIGURE_LOCALIZE_SYSTEM_PROMPT = `${STEM_SYSTEM_PROMPT}
+${PAPER_AGENT_CORE_INSTRUCTIONS}
+${PAPER_SUBJECTIVE_AND_FIGURE_RULES}
+【当前阶段：精准图表与复杂表格区域定位】
+只需针对给定的题目列表，在原页图片中精确标出其所有必要图表/表格的 0..1000 归一化坐标 visualRegions（以及复杂合并单元格的 structuredTables），不需要重复转录普通选择题文字。`;
+
+export const ANOMALY_REPAIR_SYSTEM_PROMPT = `${STEM_SYSTEM_PROMPT}
+${PAPER_AGENT_CORE_INSTRUCTIONS}
+${PAPER_CHOICE_RULES}
+${PAPER_SUBJECTIVE_AND_FIGURE_RULES}
+【当前阶段：第四阶段——异常区域局部重识与补漏】
+仅针对提示的异常范围（遗漏题号、疑似串题、选项粘连、跨页断题或缺失图表）精准还原对应题目，严禁编造原卷中不存在的题号或答案。`;
+
 function chooseVisionThinkingMode(params: {
   ocrAuxText?: string;
   stage?: 1 | 2;
+  estimatedQuestionsOnPage?: number;
 }): ProviderThinkingOptions {
   if (params.stage === 2) {
     return { mode: 'high', budgetTokens: 4096 };
   }
   const aux = String(params.ocrAuxText || '');
-  const isComplex =
-    aux.length > 260 ||
-    /\\(?:frac|sum|int|sqrt|vec|le|ge)|∑|∫|√|≤|≥|```|#include|std::|def\s+|UML|拓扑|电路|子网|第\s*[2-9]\s*题|（[2-4]）|\([2-4]\)/i.test(
+  // Avoid burning slow HIGH thinking on simple clean choice pages; reserve high for dense formula/diagram/handwriting!
+  const hasComplexDiagramsOrFormulas =
+    /\\(?:frac|sum|int|sqrt|vec|le|ge)|∑|∫|√|≤|≥|```|#include|std::|def\s+|UML|拓扑|电路|路由表|NAT|滑动窗口|拥塞窗口/i.test(
       aux
     );
-  return isComplex ? { mode: 'high', budgetTokens: 3072 } : { mode: 'medium', budgetTokens: 2048 };
+  const isDenseMultiQuestion = (params.estimatedQuestionsOnPage ?? 0) >= 10 || aux.length > 1200;
+  if (hasComplexDiagramsOrFormulas && !isDenseMultiQuestion) {
+    return { mode: 'medium', budgetTokens: 2048 };
+  }
+  return { mode: 'low', budgetTokens: 1024 };
 }
 
 export interface AiExtractionBatchResult {
@@ -648,15 +726,17 @@ export interface AiExtractionBatchResult {
   thinkingMode: ProviderThinkingOptions['mode'];
   durationMs: number;
   usage: RecordedUsageSummary | null;
+  finishReason?: string;
+  truncated?: boolean;
 }
 
 /**
- * Stage-1 Multimodal Vision & Structured AI extraction via the unified provider router
+ * Stage-3 Multimodal Vision & Structured AI extraction via the unified provider router
  * (`invokeUnifiedChat` -> native Gemini `generateContent` + `inlineData` + `thinkingConfig`,
  * or OpenAI-compatible vision/text adapter).
  *
- * Performs semantic lecture-screenshot cleaning, multi-question & multi-column splitting,
- * candidate-answer evidence separation, normalized bounding-box localization, and type confidence scoring.
+ * Applies full Paper Digitization Agent rules, detects output truncation (`MAX_TOKENS`),
+ * and enforces deterministic post-AI choice option normalization & merge-anomaly detection!
  */
 export async function extractQuestionsChunkWithAi(params: {
   chunkText: string;
@@ -669,81 +749,64 @@ export async function extractQuestionsChunkWithAi(params: {
   courseId: string;
   jobId: string;
   thinking?: ProviderThinkingOptions;
+  maxTokens?: number;
+  regionHint?: string;
+  indexHint?: string;
   signal?: AbortSignal;
 }): Promise<AiExtractionBatchResult> {
   const useVision = Boolean(params.imageBase64);
   const feature = useVision ? 'import_vision_ocr' : 'import_structure_extract';
   const thinking = params.thinking || (useVision ? chooseVisionThinkingMode({ ocrAuxText: params.chunkText, stage: 1 }) : undefined);
+  const requestedMaxTokens = params.maxTokens ?? (useVision ? 8192 : 6000);
 
-  const systemPrompt = `${STEM_SYSTEM_PROMPT}
-你是一名顶尖的大学期末智能录题与网课截图语义清洗专家。必须严格遵守以下规则：
-1. 【完整拆题】完整识别图片/文本中的【全部】题目（支持上下排列、左右双栏、混合题型），绝不遗漏任何一题；同一大题下的 (1)(2)(3) 小问必须归属到该题的 subQuestions，严禁拆成无关独立题。
-2. 【网课截图语义清洗】若输入是网课/PPT/老师讲题截图，先理解版面语义，严格区分：
-   - 原始题干与原始选项：正式 stem / options 中必须清除无关的教学批注（对勾 ✓/√、叉号 ×、手绘圈选、下划线、荧光高亮、指向箭头）以及 PPT 页眉页脚、视频进度条、播放器按钮、时间戳、弹幕、水印。
-   - 候选答案证据（candidateAnswerEvidence）：若老师在选项 B 旁打了对勾或手写了答案，options 中只保留纯选项文字（如 "B. 流量控制"），将老师对勾/手写线索记录到 candidateAnswerEvidence，并设置 answerFromTeacherAnnotation=true（严禁把教师手写批注直接伪装成原卷印刷标准答案！只有印刷明确标明「答案：B」时才设 answerFromOfficialPrint=true）。
-   - 教师讲解文字：可整理进 explanation 或 cleaningNotes，不得混入题干。
-   - 科学符号保护：绝对保留数学公式中的负号、根号、向量箭头、不等号、逻辑符号、代码缩进、以及电路图/UML/拓扑图中的有效标注，严禁粗暴删符号！
-3. 【精准题型识别】依据题干指令、选项结构和作答要求，准确归类为 13 种题型之一：
-   single_choice / multiple_choice / true_false / fill_blank / short_answer / analysis / calculation / programming / modeling / material_analysis / code_reading / code_fill / proof。
-   - 含 A/B/C/D 选项的选择题绝不能误标为 short_answer；
-   - 无选项的简答/计算/证明题绝不能默认标为 single_choice；
-   - 代码块中的变量/语句绝不能拆成选项；
-   - 若确实难以判断，将 typeUncertain 设为 true 并降低 typeConfidence。
-4. 【区域定位、多图与复杂表格】针对图片/PDF 渲染页输入：
-   - 为每道题输出 0..1000 归一化坐标 sourceBbox=[x,y,width,height]。
-   - 若题目包含一个或多个图表（拓扑图/电路图/UML/函数图/复杂表格/选项图/公共材料图/答案图，支持跨页），输出 visualRegions 数组，每项包含 role（stem/option/sub_question/shared_material/explanation/reference_answer）、bbox=[x,y,width,height]、caption、pageNumber、optionKey（选项图必填 A/B/C/D）、isTable（是否为表格裁剪）。严禁把参考答案或解析区域标成 stem！
-   - 若题目包含合并单元格（rowSpan/colSpan）或表格填空（如 OSI/RM 与 TCP/IP 对照表、状态转换表），必须优先输出 structuredTables（严格还原表头、每行单元格、rowSpan、colSpan 和填空编号 blankId/blankLabel），并同时给出该表格在原页上的 visualRegions（isTable=true）以便必要时高清裁剪保底。
-   - 若已输出 structuredTables 或表格原图裁剪，stem 中仅保留简洁引导题干（如「根据 OSI/RM 和 TCP/IP，填写下面的表格。」），严禁再把被压平的表格零散文字重复堆进 stem！
-   - 独立区分原卷大题类别（paperSectionLabel，如「五、综合题」）与实际作答类型（type，如表格填空应填 fill_blank）。
-   - 若图形上覆盖了无法可靠去除的教师手写批注，设 figureHasUnremovableAnnotations=true。`;
+  const systemPrompt = PAPER_EXTRACT_SYSTEM_PROMPT;
 
   const auxOcrSection = useVision
     ? params.chunkText.trim()
-      ? `\n辅助参考 OCR（可能存在错字、批注干扰或表格被压平，请以图片实际视觉版面与表格边框为准）：\n${params.chunkText.slice(0, 2200)}`
-      : '\n（无辅助 OCR，请完全依据图片视觉内容精准提取）'
+      ? `\n辅助参考文本（来自 PDF 原生文字层或本地 OCR，请与原图交叉验证，严禁遗漏题号或串题）：\n${params.chunkText.slice(0, 4200)}`
+      : '\n（无辅助文字层，请完全依据原图视觉内容精准提取）'
     : `\n待提取内容：\n${params.chunkText.slice(0, 7500)}`;
 
+  const hintBlocks = [
+    params.regionHint ? `本次限定提取区域/范围：${params.regionHint}` : '',
+    params.indexHint ? `已识别题号结构索引（请严格按边界逐题对应，不得越界串题或遗漏）：\n${params.indexHint}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
   const userPrompt = `课程：《${params.courseName}》（第 ${params.pageNo || 1} 页）
-请输出严格 JSON（不得包含额外说明）：
+${hintBlocks ? `${hintBlocks}\n` : ''}请输出严格 JSON（不得包含额外说明）：
 {
-  "ignoredUiElements": ["PPT页眉/视频进度条/弹幕等已过滤界面元素"],
+  "ignoredUiElements": ["密封线/页眉页脚/成绩统计表/视频控件等已过滤元素"],
   "questions": [
     {
       "rawNumber": "原始题号（无则按顺序 1, 2...）",
-      "sectionTitle": "大题分组名称（如 五、综合题）",
+      "sectionTitle": "大题分组名称（如 一、选择题 / 二、综合题）",
       "paperSectionLabel": "原卷大题原始标题（与实际作答 type 独立保存）",
       "type": "single_choice|multiple_choice|true_false|fill_blank|short_answer|analysis|calculation|programming|modeling|material_analysis|code_reading|code_fill|proof",
       "typeConfidence": 0.95,
       "typeUncertain": false,
       "confidence": 0.94,
-      "stem": "清洗后的干净题干（若有 structuredTables 或表格原图，不要把压平的表格文字重复拼进 stem）",
-      "options": ["A. 干净选项文本", "B. 干净选项文本"],
-      "answer": "原卷印刷标准答案（若仅为教师手写/打勾猜测可留空或填候选值并设 answerFromTeacherAnnotation=true）",
+      "stem": "清洗后的干净题干（不含已提取的 A/B/C/D 选项；若有 structuredTables 或表格原图，不要把压平的表格文字重复拼进 stem）",
+      "options": ["A. 独立选项A", "B. 独立选项B", "C. 独立选项C", "D. 独立选项D"],
+      "answer": "仅填写原卷印刷明确给出的答案；原卷无答案请留空字符串",
       "answerFromOfficialPrint": false,
       "answerFromTeacherAnnotation": false,
-      "candidateAnswerEvidence": "例如：选项B旁有教师红色对勾，疑似答案为B（无则空串）",
-      "explanation": "原卷解析或整理后的教师讲解要点（无则空串）",
-      "removedAnnotations": ["选项B旁的红色对勾", "题干下划线"],
+      "candidateAnswerEvidence": "仅当画面有教师手写/打勾线索时记录，无则空串",
+      "explanation": "原卷解析或教师讲解要点（无则空串，不得自行解题编造）",
+      "removedAnnotations": ["已过滤的密封线/页脚/教学批注"],
       "cleaningNotes": "清洗说明（可选）",
       "sharedMaterial": "公共材料（如有）",
       "subQuestions": [{"label": "(1)", "prompt": "小问内容", "score": 10, "answer": ""}],
-      "structuredTables": [
-        {
-          "id": "tbl_1",
-          "title": "表格标题（可选）",
-          "headers": [{"cells": [{"content": "列1", "isHeader": true}, {"content": "列2", "colSpan": 2, "isHeader": true}]}],
-          "rows": [{"cells": [{"content": "应用层"}, {"content": "应用层", "rowSpan": 3}, {"content": "FTP、HTTP", "rowSpan": 3}]}, {"cells": [{"content": "（1）", "blankId": "1", "blankLabel": "（1）"}]}],
-          "blanks": [{"id": "1", "label": "（1）", "answer": "会话层"}]
-        }
-      ],
+      "structuredTables": [],
       "paperScore": 2,
       "difficulty": "easy|medium|hard",
       "kpHints": ["考点关键词"],
-      "sourceBbox": [40, 120, 920, 380],
+      "sourceBbox": [40, 120, 420, 180],
       "needsDiagram": false,
       "figureBbox": null,
       "visualRegions": [
-        {"role": "stem", "bbox": [60, 220, 880, 420], "caption": "原卷表格/图示", "pageNumber": 1, "isTable": true}
+        {"role": "stem", "bbox": [60, 220, 380, 180], "caption": "原卷网络拓扑图/表格", "pageNumber": 1, "isTable": false}
       ],
       "figureHasUnremovableAnnotations": false
     }
@@ -769,7 +832,7 @@ ${auxOcrSection}`;
     providerId: params.providerId,
     modelName: params.modelName,
     purpose: useVision ? 'vision' : 'generate',
-    maxTokens: 6000,
+    maxTokens: requestedMaxTokens,
     temperature: 0.1,
     jsonMode: true,
     thinking,
@@ -783,10 +846,21 @@ ${auxOcrSection}`;
   });
   const durationMs = Date.now() - started;
 
-  const parsed = extractJsonFromLLM<{
-    ignoredUiElements?: string[];
-    questions?: Array<Record<string, unknown>>;
-  }>(invoked.content);
+  let parsed: { ignoredUiElements?: string[]; questions?: Array<Record<string, unknown>> } | null = null;
+  let truncated = Boolean(invoked.truncated);
+  try {
+    parsed = extractJsonFromLLM<{
+      ignoredUiElements?: string[];
+      questions?: Array<Record<string, unknown>>;
+    }>(invoked.content);
+  } catch (err) {
+    if (invoked.truncated) {
+      truncated = true;
+      parsed = { questions: [] };
+    } else {
+      throw err;
+    }
+  }
 
   const arr = Array.isArray(parsed?.questions) ? parsed.questions : [];
   const ignoredUi = Array.isArray(parsed?.ignoredUiElements) ? parsed.ignoredUiElements.map(String).filter(Boolean) : [];
@@ -795,24 +869,37 @@ ${auxOcrSection}`;
   const items: ExtractedRawQuestion[] = [];
   for (let i = 0; i < arr.length; i++) {
     const q = arr[i];
-    const stem = String(q.stem || '').trim();
-    if (!stem) continue;
+    const rawStem = String(q.stem || '').trim();
+    if (!rawStem) continue;
 
     const rawAns = String(q.answer || '').trim();
     const fromTeacherAnn = Boolean(q.answerFromTeacherAnnotation);
     const fromOfficialPrint = Boolean(q.answerFromOfficialPrint) && !fromTeacherAnn;
     const candidateEvidence = String(q.candidateAnswerEvidence || '').trim();
-    const opts = Array.isArray(q.options) ? q.options.map((o) => String(o || '').trim()).filter(Boolean) : [];
+    const rawOpts = Array.isArray(q.options) ? q.options.map((o) => String(o || '').trim()).filter(Boolean) : [];
 
     // Do NOT silently default unknown types to single_choice!
     const rawTypeStr = String(q.type || '').trim();
-    const qType: QuestionType = rawTypeStr
+    const prelimType: QuestionType = rawTypeStr
       ? normalizeQuestionTypeFromText(rawTypeStr)
-      : looksLikeValidChoiceOptions(opts)
+      : looksLikeValidChoiceOptions(rawOpts)
         ? 'single_choice'
         : 'short_answer';
 
-    const subs = Array.isArray(q.subQuestions)
+    // Mandatory deterministic post-AI option normalization (splits glued `["A. 8 B.4 C.6 D.12"]` & stem-embedded options!)
+    const normOpt = normalizeChoiceQuestionOptions({
+      type: prelimType,
+      stem: rawStem,
+      options: rawOpts,
+    });
+    const stem = normOpt.stem;
+    const opts = normOpt.options;
+    const qType: QuestionType =
+      !rawTypeStr && opts.length >= 2
+        ? 'single_choice'
+        : prelimType;
+
+    let subs: ImportSubQuestionItem[] = Array.isArray(q.subQuestions)
       ? q.subQuestions
           .map((sq) => {
             const o = sq as Record<string, unknown>;
@@ -825,6 +912,9 @@ ${auxOcrSection}`;
           })
           .filter((s) => s.prompt)
       : [];
+    if (subs.length === 0 && opts.length === 0) {
+      subs = extractSubQuestionsEnhanced(stem);
+    }
 
     // CRITICAL SAFETY RULE: Teacher handwritten annotation / checkmark is NEVER treated as official original_paper answer!
     let finalAnswer = rawAns;
@@ -834,7 +924,6 @@ ${auxOcrSection}`;
       answerSource = 'original_paper';
       originalAnswer = rawAns;
     } else if (fromTeacherAnn || (candidateEvidence && !fromOfficialPrint)) {
-      // Keep teacher's handwritten/ticked guess as ai_completed candidate requiring human review (never original_paper)
       finalAnswer = rawAns;
       answerSource = rawAns ? 'ai_completed' : 'missing';
       originalAnswer = '';
@@ -905,6 +994,13 @@ ${auxOcrSection}`;
       structuredTables,
       mediaItems: visualRegions.map((vr) => ({ role: vr.role })),
     });
+    const mergeCheck = detectQuestionMergeAnomaly({
+      type: qType,
+      rawNumber: String(q.rawNumber || i + 1),
+      sectionTitle: String(q.sectionTitle || ''),
+      stem,
+      options: opts,
+    });
 
     const extractionMeta: ImportExtractionMeta = {
       engine: engineLabel,
@@ -921,11 +1017,18 @@ ${auxOcrSection}`;
       figureHasUnremovableAnnotations,
       hasComplexTable: structuredTables.length > 0 || visualRegions.some((r) => r.isTable) || flatCheck.isFlattened,
       tableFlattenedSuspected: flatCheck.isFlattened,
+      suspectedQuestionMerge: mergeCheck.suspected || normOpt.suspectedQuestionMerge,
+      autoRepairNotes: normOpt.repairedNotes.length > 0 ? normOpt.repairedNotes : undefined,
+      rawOriginalStem: normOpt.changed && normOpt.stem !== rawStem ? rawStem : undefined,
+      rawOriginalOptions: normOpt.changed ? rawOpts : undefined,
       candidateAnswerEvidence: candidateEvidence || undefined,
       removedAnnotations: removedAnnotations.length > 0 ? Array.from(new Set(removedAnnotations)) : undefined,
       cleaningNotes: String(q.cleaningNotes || '').trim() || undefined,
-      suspectedRecognitionError: confidence < 0.72 || typeConfidence < 0.72 || flatCheck.isFlattened,
-      qualityFlags: flatCheck.reasons.length > 0 ? flatCheck.reasons : undefined,
+      suspectedRecognitionError:
+        confidence < 0.72 || typeConfidence < 0.72 || flatCheck.isFlattened || mergeCheck.suspected,
+      qualityFlags: [...flatCheck.reasons, ...mergeCheck.reasons].length > 0
+        ? [...flatCheck.reasons, ...mergeCheck.reasons]
+        : undefined,
     };
 
     const issues: string[] = [];
@@ -936,6 +1039,7 @@ ${auxOcrSection}`;
     if (typeUncertain) issues.push('题型待人工确认');
     if (figureHasUnremovableAnnotations) issues.push('配图含难以清除的教师批注，需人工核对');
     if (flatCheck.isFlattened) issues.push(...flatCheck.reasons);
+    if (mergeCheck.suspected) issues.push(...mergeCheck.reasons);
 
     const extractedItem: ExtractedRawQuestion = {
       rawNumber: String(q.rawNumber || i + 1),
@@ -955,6 +1059,7 @@ ${auxOcrSection}`;
       difficulty: normalizeDifficultyFromText(String(q.difficulty || 'medium')),
       paperScore: typeof q.paperScore === 'number' && q.paperScore > 0 ? q.paperScore : null,
       sourcePage: params.pageNo,
+      sourcePages: params.pageNo ? [params.pageNo] : undefined,
       kpHints: Array.isArray(q.kpHints) ? q.kpHints.map(String) : [],
       aiModel: `${invoked.providerId}:${invoked.model}`,
       issues,
@@ -968,10 +1073,182 @@ ${auxOcrSection}`;
     items,
     providerId: invoked.providerId,
     modelUsed: invoked.model,
-    thinkingMode: thinking?.mode || 'medium',
+    thinkingMode: thinking?.mode || 'low',
     durationMs,
     usage: invoked.usage,
+    finishReason: invoked.finishReason,
+    truncated,
   };
+}
+
+/**
+ * Targeted fast multimodal figure/table localization for hybrid text-PDF pages:
+ * Instead of re-transcribing 15 clean native-text multiple-choice questions at high thinking cost,
+ * this asks the vision model ONLY to locate bounding boxes & complex tables for specific questions
+ * that still need visual assets!
+ */
+export async function localizeFiguresForHybridPageWithAi(params: {
+  pageNo: number;
+  imageBase64: string;
+  courseName: string;
+  targetQuestions: Array<{ rawNumber: string; sectionTitle: string; stemSnippet: string; needsTable?: boolean }>;
+  providerId?: string;
+  modelName?: string;
+  userId: string;
+  courseId: string;
+  jobId: string;
+  signal?: AbortSignal;
+}): Promise<{
+  byKey: Map<string, { visualRegions: ImportVisualRegionRef[]; structuredTables: StructuredTableSpec[] }>;
+  durationMs: number;
+  usage: RecordedUsageSummary | null;
+  providerId: string;
+  modelUsed: string;
+}> {
+  const targetListText = params.targetQuestions
+    .map(
+      (q, idx) =>
+        `${idx + 1}. key="${q.sectionTitle}#${q.rawNumber}"（题号 ${q.rawNumber}，大题 ${q.sectionTitle || '未分组'}${
+          q.needsTable ? '，含表格' : ''
+        }）：${q.stemSnippet.slice(0, 140)}`
+    )
+    .join('\n');
+
+  const prompt = `课程：《${params.courseName}》（第 ${params.pageNo} 页）
+请仅针对以下需要定位原图/表格的题目，在当前页图片中精确定位每道题对应的配图与表格归一化坐标 [x, y, width, height]（0..1000）：
+${targetListText}
+
+返回严格 JSON：
+{
+  "matches": [
+    {
+      "key": "与上方完全一致的 key",
+      "visualRegions": [
+        {"role": "stem", "bbox": [x, y, w, h], "caption": "图示名称", "pageNumber": ${params.pageNo}, "isTable": false}
+      ],
+      "structuredTables": []
+    }
+  ]
+}`;
+
+  const started = Date.now();
+  const invoked = await invokeUnifiedChat(
+    [
+      { role: 'system', content: FIGURE_LOCALIZE_SYSTEM_PROMPT },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: prompt },
+          { type: 'image_url', image_url: { url: params.imageBase64 } },
+        ],
+      },
+    ],
+    {
+      providerId: params.providerId,
+      modelName: params.modelName,
+      purpose: 'vision',
+      maxTokens: 3200,
+      temperature: 0.05,
+      jsonMode: true,
+      thinking: { mode: 'low', budgetTokens: 1024 },
+      signal: params.signal,
+      usageContext: {
+        userId: params.userId,
+        courseId: params.courseId,
+        jobId: params.jobId,
+        feature: 'import_vision_ocr',
+      },
+    }
+  );
+  const durationMs = Date.now() - started;
+
+  const parsed = extractJsonFromLLM<{
+    matches?: Array<{
+      key?: string;
+      visualRegions?: Array<Record<string, unknown>>;
+      structuredTables?: unknown;
+    }>;
+  }>(invoked.content);
+
+  const byKey = new Map<string, { visualRegions: ImportVisualRegionRef[]; structuredTables: StructuredTableSpec[] }>();
+  const validRoles = new Set<QuestionMediaRole>([
+    'stem',
+    'option',
+    'sub_question',
+    'shared_material',
+    'explanation',
+    'reference_answer',
+  ]);
+  for (const m of parsed?.matches || []) {
+    const key = String(m?.key || '').trim();
+    if (!key) continue;
+    const regions: ImportVisualRegionRef[] = [];
+    for (const vr of Array.isArray(m.visualRegions) ? m.visualRegions : []) {
+      const bbox = parseNormalizedBbox(vr?.bbox);
+      if (!bbox) continue;
+      const rawRole = String(vr?.role || 'stem') as QuestionMediaRole;
+      regions.push({
+        role: validRoles.has(rawRole) ? rawRole : 'stem',
+        bbox,
+        caption: String(vr?.caption || '').trim() || undefined,
+        pageNumber: typeof vr?.pageNumber === 'number' ? Math.floor(vr.pageNumber) : params.pageNo,
+        optionKey: typeof vr?.optionKey === 'string' && vr.optionKey.trim() ? vr.optionKey.trim().toUpperCase() : undefined,
+        isTable: Boolean(vr?.isTable),
+      });
+    }
+    const tables = normalizeStructuredTables(m.structuredTables);
+    if (regions.length > 0 || tables.length > 0) {
+      byKey.set(key, { visualRegions: regions, structuredTables: tables });
+    }
+  }
+
+  return {
+    byKey,
+    durationMs,
+    usage: invoked.usage,
+    providerId: invoked.providerId,
+    modelUsed: invoked.model,
+  };
+}
+
+/**
+ * Stage-4 Targeted Anomaly & Gap Re-Recognition:
+ * Re-extracts ONLY the specified missing numbers / anomalous region instead of re-running the entire paper!
+ */
+export async function repairAnomalousRegionWithAi(params: {
+  courseName: string;
+  pageNo: number;
+  pageText: string;
+  imageBase64?: string;
+  anomalySummary: string;
+  targetNumbers?: string[];
+  providerId?: string;
+  modelName?: string;
+  userId: string;
+  courseId: string;
+  jobId: string;
+  signal?: AbortSignal;
+}): Promise<AiExtractionBatchResult> {
+  const targetHint =
+    params.targetNumbers && params.targetNumbers.length > 0
+      ? `请重点补全或精校以下题号：${params.targetNumbers.join('、')}。`
+      : '请重点修复以下异常区域中的题目边界、选项拆分与图表定位。';
+
+  return extractQuestionsChunkWithAi({
+    chunkText: params.pageText,
+    courseName: params.courseName,
+    pageNo: params.pageNo,
+    imageBase64: params.imageBase64,
+    providerId: params.providerId,
+    modelName: params.modelName,
+    userId: params.userId,
+    courseId: params.courseId,
+    jobId: params.jobId,
+    thinking: { mode: 'medium', budgetTokens: 2048 },
+    maxTokens: 6000,
+    regionHint: `${targetHint}\n异常说明：${params.anomalySummary}`,
+    signal: params.signal,
+  });
 }
 
 /**

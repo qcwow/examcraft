@@ -313,6 +313,7 @@ export const deepseekProviderAdapter: AiProviderAdapter = {
       model?: string;
       usage?: Record<string, unknown>;
       choices?: Array<{
+        finish_reason?: string | null;
         message?: {
           content?: string | null;
           reasoning_content?: string | null;
@@ -337,6 +338,9 @@ export const deepseekProviderAdapter: AiProviderAdapter = {
 
     const content = (msg?.content || '').trim() || (toolCalls.length === 0 ? (msg?.reasoning_content || '').trim() : '');
 
+    const finishReason = String(data.choices?.[0]?.finish_reason || '');
+    const truncated = finishReason === 'length' || finishReason === 'max_tokens';
+
     return {
       content,
       reasoningContent: (msg?.reasoning_content || '').trim() || undefined,
@@ -346,6 +350,8 @@ export const deepseekProviderAdapter: AiProviderAdapter = {
       usage: normalizeOpenAIUsage(data.usage),
       attemptNo,
       durationMs: Date.now() - attemptStarted,
+      finishReason: finishReason || undefined,
+      truncated,
     };
   },
 

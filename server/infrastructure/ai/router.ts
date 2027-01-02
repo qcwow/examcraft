@@ -63,6 +63,8 @@ export interface UnifiedInvokeResult {
   usage: RecordedUsageSummary | null;
   fromCache: boolean;
   fallbackFromProvider?: string;
+  finishReason?: string;
+  truncated?: boolean;
 }
 
 function findExplicitFallbackProvider(primaryId: string, user?: AuthUser | null): ResolvedProviderRuntime | null {
@@ -213,6 +215,8 @@ export async function invokeUnifiedChat(
         model: resp.model,
         usage: recorded,
         fromCache: false,
+        finishReason: resp.finishReason,
+        truncated: resp.truncated,
       };
     } catch (err) {
       const e = err as Error;
@@ -375,6 +379,8 @@ export async function invokeUnifiedStream(
         model: resp.model,
         usage: recorded,
         fromCache: false,
+        finishReason: resp.finishReason,
+        truncated: resp.truncated,
       };
     } catch (err) {
       const e = err as Error & { _partialResponse?: UnifiedProviderResponse };

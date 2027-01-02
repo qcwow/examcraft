@@ -77,6 +77,8 @@ export interface UnifiedProviderResponse {
   usage: NormalizedProviderUsage;
   attemptNo: number;
   durationMs: number;
+  finishReason?: string;
+  truncated?: boolean;
 }
 
 export interface UnifiedStreamHandlers {

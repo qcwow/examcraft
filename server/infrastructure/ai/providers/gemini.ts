@@ -358,12 +358,24 @@ export function buildGeminiThinkingConfig(
 function buildGeminiBody(req: UnifiedProviderRequest): Record<string, unknown> {
   const { systemInstruction, contents } = convertMessagesToGemini(req.messages);
   const requestedMax = req.maxTokens ?? req.runtime.maxTokens;
-  // Gemini counts internal thinking tokens against maxOutputTokens; ensure reasoning models always have room for visible text.
-  const effectiveMaxOutputTokens = isGeminiReasoningModel(req.runtime.modelName)
-    ? requestedMax <= 1024
-      ? Math.max(requestedMax, 2048)
-      : Math.max(requestedMax, 8192)
-    : requestedMax;
+  // Gemini counts internal thinking tokens against maxOutputTokens!
+  // On high-thinking reasoning models (e.g. gemini-4-neon), thoughts alone can use 4000-8000 tokens,
+  // so reserve dedicated thinking headroom on top of requestedMax so JSON output is NEVER starved/truncated.
+  let effectiveMaxOutputTokens = requestedMax;
+  if (isGeminiReasoningModel(req.runtime.modelName)) {
+    const thinkingReserve =
+      req.thinking?.mode === 'high'
+        ? 8192
+        : req.thinking?.mode === 'medium'
+          ? 4096
+          : req.thinking?.mode === 'low'
+            ? 2048
+            : 2048;
+    effectiveMaxOutputTokens =
+      requestedMax <= 1024
+        ? Math.max(requestedMax, 2048)
+        : Math.min(32768, Math.max(requestedMax + thinkingReserve, 8192));
+  }
   const generationConfig: Record<string, unknown> = {
     temperature: req.temperature ?? req.runtime.temperature,
     maxOutputTokens: effectiveMaxOutputTokens,
@@ -552,6 +564,9 @@ export const geminiProviderAdapter: AiProviderAdapter = {
       }
     }
 
+    const finishReason = parsed.candidates?.[0]?.finishReason || '';
+    const truncated = finishReason === 'MAX_TOKENS' || finishReason === 'LENGTH';
+
     return {
       content: content.trim(),
       reasoningContent: reasoningContent.trim() || undefined,
@@ -561,6 +576,8 @@ export const geminiProviderAdapter: AiProviderAdapter = {
       usage: normalizeGeminiUsage(parsed.usageMetadata),
       attemptNo,
       durationMs: Date.now() - attemptStarted,
+      finishReason: finishReason || undefined,
+      truncated,
     };
   },
 

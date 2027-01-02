@@ -25,7 +25,9 @@ import {
   listMyContributionsForUser,
   mergeImportItemsForUser,
   pauseImportJob,
+  reRecognizeJobRegionForUser,
   requestRevisionOrRejectJobByAdmin,
+  resplitChoiceOptionsForItemForUser,
   resumeOrRetryImportJob,
   runAiCompleteOnItemForUser,
   runDualVerifyOnItemForUser,
@@ -279,6 +281,23 @@ router.post('/jobs/:jobId/resume', async (req, res, next) => {
   }
 });
 
+router.post('/jobs/:jobId/re-recognize', async (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    const body = (req.body || {}) as Record<string, unknown>;
+    const result = await reRecognizeJobRegionForUser(user, req.params.jobId, {
+      pageNo: typeof body.pageNo === 'number' && Number.isFinite(body.pageNo) ? Math.floor(body.pageNo) : undefined,
+      missingNumbers: Array.isArray(body.missingNumbers) ? body.missingNumbers.map(String).filter(Boolean) : undefined,
+      onlyAnomalous: body.onlyAnomalous !== false,
+      useAi: Boolean(body.useAi),
+      previewOnly: Boolean(body.previewOnly),
+    });
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.post('/jobs/:jobId/submit', (req, res, next) => {
   try {
     const user = getReqUser(req);
@@ -416,6 +435,15 @@ router.post('/items/:itemId/dual-verify', async (req, res, next) => {
   try {
     const user = getReqUser(req);
     res.json({ item: await runDualVerifyOnItemForUser(user, req.params.itemId) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/items/:itemId/resplit-options', (req, res, next) => {
+  try {
+    const user = getReqUser(req);
+    res.json(resplitChoiceOptionsForItemForUser(user, req.params.itemId));
   } catch (err) {
     next(err);
   }

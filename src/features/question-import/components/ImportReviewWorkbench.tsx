@@ -234,6 +234,14 @@ export const ImportReviewWorkbench: React.FC<ImportReviewWorkbenchProps> = ({
   const [activePageIdx, setActivePageIdx] = useState(initialPos.activePageIdx ?? 0);
   const [zoomPct, setZoomPct] = useState(100);
   const [showConflictDiff, setShowConflictDiff] = useState(false);
+  const [rawOptionsMode, setRawOptionsMode] = useState(false);
+  const [reRecognizePreview, setReRecognizePreview] = useState<{
+    addedCount: number;
+    updatedCount: number;
+    preservedHumanCount: number;
+    diffs: Array<{ action: 'add' | 'update' | 'preserve_human'; sectionTitle: string; rawNumber: string; summary: string }>;
+    params: { pageNo?: number; missingNumbers?: string[]; onlyAnomalous?: boolean; useAi?: boolean };
+  } | null>(null);
 
   // Interactive box-select crop state for fixing missing/cropped/table figures directly from original page
   const [cropMode, setCropMode] = useState(false);
@@ -1164,7 +1172,265 @@ export const ImportReviewWorkbench: React.FC<ImportReviewWorkbenchProps> = ({
           </button>
         </div>
 
-        {stats.missingNumbers.length > 0 && (
+        {/* Real-time Staged Recognition Progress Bar */}
+        {isRunning && (
+          <div
+            data-testid="import-stage-progress"
+            className="rounded-xl border border-indigo-200 bg-indigo-50/70 px-3 py-2 text-xs text-indigo-950 space-y-1.5"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-bold inline-flex items-center gap-1.5">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-600" />
+                {job.progress.phaseLabel || '正在执行分阶段试卷识别...'}
+              </span>
+              <span className="text-[11px] font-mono text-indigo-700">
+                第 {job.progress.currentPage || 1}/{Math.max(1, job.progress.totalPages)} 页 · 已提取 {job.progress.extractedCount} 题
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1 text-[10px]">
+              {(
+                [
+                  { id: 'parsing_files', label: '1. 分析版面与预处理' },
+                  { id: 'indexing', label: '2. 建立整卷题号索引' },
+                  { id: 'extracting', label: '3. 逐题提取与跨页合并' },
+                  { id: 'cropping_media', label: '4. 定位与裁剪图表' },
+                  { id: 'validating', label: '5. 校验遗漏与局部修复' },
+                ] as const
+              ).map((st) => {
+                const active = job.progress.phase === st.id || (st.id === 'validating' && job.progress.phase === 'repairing');
+                return (
+                  <span
+                    key={st.id}
+                    className={`rounded-md px-2 py-0.5 font-semibold ${
+                      active ? 'bg-indigo-600 text-white' : 'bg-white/80 text-indigo-700 border border-indigo-200/70'
+                    }`}
+                  >
+                    {st.label}
+                  </span>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Whole-Paper Recognition Overview (Per-Section Audit + Clickable Anomaly Jump + Safe Local Re-Recognize) */}
+        {stats.paperOverview && stats.paperOverview.sections.length > 0 && (
+          <div
+            data-testid="paper-recognition-overview"
+            className="rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2.5 space-y-2 text-xs"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-extrabold text-slate-800">整卷识别概览</span>
+                <span className="rounded bg-white px-2 py-0.5 text-[11px] font-bold text-slate-700 border border-slate-200">
+                  共识别 {stats.paperOverview.totalExtracted} / {stats.paperOverview.totalExpected} 题
+                </span>
+                {stats.paperOverview.anomalies.length === 0 ? (
+                  <span className="rounded bg-emerald-50 px-2 py-0.5 text-[11px] font-bold text-emerald-700 border border-emerald-200">
+                    ✓ 结构完整 · 零漏题/零粘连/零串题
+                  </span>
+                ) : (
+                  <span className="rounded bg-amber-50 px-2 py-0.5 text-[11px] font-bold text-amber-800 border border-amber-200">
+                    发现 {stats.paperOverview.anomalies.length} 项结构异常（点击可定位原卷）
+                  </span>
+                )}
+              </div>
+              {job.status !== 'published' && (
+                <button
+                  type="button"
+                  data-testid="overview-rerecognize-preview-btn"
+                  disabled={busy !== null}
+                  onClick={async () => {
+                    setBusy('rerecognize-preview');
+                    setBanner(null);
+                    try {
+                      const synced = await ensureDraftsSyncedOrAbort({ actionLabel: '局部补漏/重识预览' });
+                      if (!synced) return;
+                      const res = await questionImportApi.reRecognizeJob(job.id, {
+                        onlyAnomalous: true,
+                        previewOnly: true,
+                      });
+                      setReRecognizePreview({
+                        addedCount: res.addedCount,
+                        updatedCount: res.updatedCount,
+                        preservedHumanCount: res.preservedHumanCount,
+                        diffs: res.diffs,
+                        params: { onlyAnomalous: true },
+                      });
+                    } catch (err) {
+                      setBanner({ type: 'err', text: `局部补漏预览失败：${(err as Error).message}` });
+                    } finally {
+                      setBusy(null);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-white px-2.5 py-1 text-[11px] font-bold text-indigo-700 hover:bg-indigo-50 disabled:opacity-50"
+                >
+                  {busy === 'rerecognize-preview' ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
+                  局部补漏 / 异常重识（保护人工修改）
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5">
+              {stats.paperOverview.sections.map((sec) => {
+                const healthy =
+                  sec.missingNumbers.length === 0 &&
+                  sec.duplicateNumbers.length === 0 &&
+                  sec.optionAnomalyCount === 0 &&
+                  sec.missingImageCount === 0 &&
+                  sec.suspectedMergeCount === 0;
+                return (
+                  <div
+                    key={sec.sectionTitle}
+                    data-testid={`overview-section-${sec.sectionTitle}`}
+                    className={`flex flex-wrap items-center justify-between gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                      healthy ? 'border-emerald-200/80 bg-white' : 'border-amber-200 bg-amber-50/40'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-bold text-slate-800">{sec.sectionTitle}</span>
+                      <span className="font-mono font-bold text-indigo-700">
+                        已识别 {sec.extractedCount}/{sec.expectedCount}
+                      </span>
+                      {sec.crossPageCount > 0 && (
+                        <span className="rounded bg-sky-50 px-1.5 py-0.2 text-[10px] font-semibold text-sky-700">
+                          跨页 {sec.crossPageCount}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1 text-[10px]">
+                      {sec.missingNumbers.length > 0 && (
+                        <span className="rounded bg-rose-100 px-1.5 py-0.5 font-bold text-rose-800">
+                          缺少 {sec.missingNumbers.slice(0, 8).join('、')}
+                        </span>
+                      )}
+                      {sec.duplicateNumbers.length > 0 && (
+                        <span className="rounded bg-orange-100 px-1.5 py-0.5 font-bold text-orange-800">
+                          重复 {sec.duplicateNumbers.join('、')}
+                        </span>
+                      )}
+                      {sec.optionAnomalyCount > 0 && (
+                        <span className="rounded bg-amber-100 px-1.5 py-0.5 font-bold text-amber-900">
+                          选项异常 {sec.optionAnomalyCount}
+                        </span>
+                      )}
+                      {sec.missingImageCount > 0 && (
+                        <span className="rounded bg-amber-100 px-1.5 py-0.5 font-bold text-amber-900">
+                          缺图 {sec.missingImageCount}
+                        </span>
+                      )}
+                      {sec.suspectedMergeCount > 0 && (
+                        <span className="rounded bg-rose-100 px-1.5 py-0.5 font-bold text-rose-800">
+                          疑似串题 {sec.suspectedMergeCount}
+                        </span>
+                      )}
+                      {healthy && <span className="font-semibold text-emerald-700">完整无异常</span>}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {stats.paperOverview.anomalies.length > 0 && (
+              <div className="flex flex-wrap gap-1 pt-0.5">
+                {stats.paperOverview.anomalies.slice(0, 12).map((anom, idx) => (
+                  <button
+                    key={`${anom.kind}-${anom.sectionTitle}-${anom.rawNumber || idx}`}
+                    type="button"
+                    onClick={() => {
+                      if (anom.pageNo && files.length > 0) {
+                        const pIdx = files[activeFileIdx]?.pagesPreview.findIndex((p) => p.pageNo === anom.pageNo) ?? -1;
+                        if (pIdx >= 0) setActivePageIdx(pIdx);
+                      }
+                      if (anom.itemId) {
+                        setIssueFilter('all');
+                        switchToItem(anom.itemId);
+                      }
+                    }}
+                    className="rounded-md border border-amber-300 bg-white px-2 py-0.5 text-[10px] font-semibold text-amber-900 hover:bg-amber-100"
+                    title="点击定位原卷页面与对应题目"
+                  >
+                    {anom.pageNo ? `P${anom.pageNo} · ` : ''}
+                    {anom.message}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {reRecognizePreview && (
+              <div
+                data-testid="rerecognize-diff-preview"
+                className="rounded-lg border border-indigo-200 bg-white p-2.5 space-y-2 text-[11px]"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold text-indigo-900">
+                    局部重识差异预览：将补漏新增 {reRecognizePreview.addedCount} 题、优化异常 {reRecognizePreview.updatedCount} 题，已保护人工修改/确认 {reRecognizePreview.preservedHumanCount} 题
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={busy !== null || (reRecognizePreview.addedCount === 0 && reRecognizePreview.updatedCount === 0)}
+                      onClick={async () => {
+                        setBusy('rerecognize-apply');
+                        try {
+                          const applied = await questionImportApi.reRecognizeJob(job.id, {
+                            ...reRecognizePreview.params,
+                            previewOnly: false,
+                          });
+                          setReRecognizePreview(null);
+                          setBanner({
+                            type: 'ok',
+                            text: `局部补漏完成：新增 ${applied.addedCount} 题、优化 ${applied.updatedCount} 题，保留人工修改 ${applied.preservedHumanCount} 题。`,
+                          });
+                          await loadDetail(true);
+                        } catch (err) {
+                          setBanner({ type: 'err', text: `应用局部补漏失败：${(err as Error).message}` });
+                        } finally {
+                          setBusy(null);
+                        }
+                      }}
+                      className="rounded-md bg-indigo-600 px-2.5 py-1 font-bold text-white hover:bg-indigo-700 disabled:opacity-40"
+                    >
+                      确认应用变更
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setReRecognizePreview(null)}
+                      className="rounded-md border border-slate-200 px-2 py-1 font-semibold text-slate-600 hover:bg-slate-50"
+                    >
+                      关闭
+                    </button>
+                  </div>
+                </div>
+                {reRecognizePreview.diffs.length > 0 && (
+                  <div className="max-h-28 overflow-y-auto space-y-1 text-[10px] text-slate-600">
+                    {reRecognizePreview.diffs.slice(0, 15).map((d, i) => (
+                      <div key={i} className="flex items-center gap-1.5">
+                        <span
+                          className={`rounded px-1.5 py-0.2 font-bold ${
+                            d.action === 'add'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : d.action === 'update'
+                                ? 'bg-indigo-100 text-indigo-800'
+                                : 'bg-slate-100 text-slate-600'
+                          }`}
+                        >
+                          {d.action === 'add' ? '补漏' : d.action === 'update' ? '修复' : '保护'}
+                        </span>
+                        <span className="font-semibold text-slate-800">
+                          {d.sectionTitle} #{d.rawNumber}
+                        </span>
+                        <span>{d.summary}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {stats.missingNumbers.length > 0 && !stats.paperOverview && (
           <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 flex items-center gap-2">
             <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
             <span>
@@ -2134,20 +2400,133 @@ export const ImportReviewWorkbench: React.FC<ImportReviewWorkbenchProps> = ({
                 </div>
               )}
 
-              {/* Options */}
-              {(draft.type === 'single_choice' || draft.type === 'multiple_choice' || optionsText.trim()) && (
-                <div>
-                  <label className="block text-[10px] font-bold text-slate-500 mb-0.5">选项（每行一个选项，如 A. ...）</label>
-                  <textarea
-                    rows={4}
-                    value={optionsText}
-                    onChange={(e) => {
-                      updateItemOptionsText(draft.id, e.target.value);
-                    }}
-                    className="w-full rounded-xl border border-slate-200 p-2 font-mono text-xs"
-                  />
-                </div>
-              )}
+              {/* Structured Independent Choice Options Editor (with 1-click re-split & raw text toggle) */}
+              {(draft.type === 'single_choice' || draft.type === 'multiple_choice' || optionsText.trim()) && (() => {
+                const optionLines = optionsText
+                  .split('\n')
+                  .map((l) => l.trim())
+                  .filter(Boolean);
+                const updateOptionRow = (rowIdx: number, nextFullLine: string) => {
+                  const next = [...optionLines];
+                  next[rowIdx] = nextFullLine;
+                  updateItemOptionsText(draft.id, next.join('\n'));
+                };
+                const removeOptionRow = (rowIdx: number) => {
+                  const next = optionLines.filter((_, i) => i !== rowIdx);
+                  updateItemOptionsText(draft.id, next.join('\n'));
+                };
+                const addOptionRow = () => {
+                  const nextLetter = String.fromCharCode(65 + Math.min(7, optionLines.length));
+                  const next = [...optionLines, `${nextLetter}. `];
+                  updateItemOptionsText(draft.id, next.join('\n'));
+                };
+                return (
+                  <div data-testid="choice-options-editor" className="space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="text-[10px] font-bold text-slate-500">
+                        选择题选项（独立编辑 · 当前 {optionLines.length} 项）
+                      </label>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          data-testid="resplit-options-btn"
+                          disabled={busy !== null}
+                          onClick={async () => {
+                            setBusy('resplit');
+                            setBanner(null);
+                            try {
+                              await syncItemNow(draft.id, { force: true, saveMode: 'manual' });
+                              const res = await questionImportApi.resplitOptions(draft.id);
+                              acceptServerItemOverwrite(res.item.id, res.item);
+                              setBanner({
+                                type: 'ok',
+                                text: res.changed
+                                  ? `已智能重拆选项（${res.notes.join('；')}）。`
+                                  : res.notes[0] || '当前选项已是规范独立结构。',
+                              });
+                              await loadDetail(true);
+                            } catch (err) {
+                              setBanner({ type: 'err', text: `重拆选项失败：${(err as Error).message}` });
+                            } finally {
+                              setBusy(null);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 rounded border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-bold text-indigo-700 hover:bg-indigo-100 disabled:opacity-40"
+                        >
+                          <Scissors className="h-3 w-3" /> 智能重拆选项
+                        </button>
+                        <button
+                          type="button"
+                          onClick={addOptionRow}
+                          className="inline-flex items-center gap-0.5 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-bold text-slate-700 hover:bg-slate-50"
+                        >
+                          <Plus className="h-3 w-3" /> 添加选项
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setRawOptionsMode((v) => !v)}
+                          className="rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-semibold text-slate-500 hover:bg-slate-50"
+                        >
+                          {rawOptionsMode ? '切回独立行' : '纯文本编辑'}
+                        </button>
+                      </div>
+                    </div>
+
+                    {rawOptionsMode ? (
+                      <textarea
+                        rows={4}
+                        data-testid="choice-options-textarea"
+                        value={optionsText}
+                        onChange={(e) => {
+                          updateItemOptionsText(draft.id, e.target.value);
+                        }}
+                        className="w-full rounded-xl border border-slate-200 p-2 font-mono text-xs"
+                      />
+                    ) : (
+                      <div className="space-y-1.5">
+                        {optionLines.length === 0 ? (
+                          <div className="rounded-xl border border-dashed border-amber-300 bg-amber-50/50 px-3 py-2 text-[11px] text-amber-800 flex items-center justify-between">
+                            <span>尚未提取到独立选项，可点击「智能重拆选项」或「添加选项」。</span>
+                          </div>
+                        ) : (
+                          optionLines.map((line, idx) => {
+                            const labelM = line.match(/^([A-Ha-h])\s*[.．。、:：\)]\s*([\s\S]*)$/);
+                            const badgeLetter = labelM ? labelM[1].toUpperCase() : String.fromCharCode(65 + Math.min(7, idx));
+                            const bodyVal = labelM ? labelM[2] : line;
+                            return (
+                              <div
+                                key={`${draft.id}-opt-${idx}`}
+                                data-testid={`choice-option-row-${idx}`}
+                                className="flex items-center gap-1.5"
+                              >
+                                <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-indigo-200 bg-indigo-50 text-xs font-extrabold text-indigo-700">
+                                  {badgeLetter}
+                                </span>
+                                <input
+                                  type="text"
+                                  data-testid={`choice-option-input-${idx}`}
+                                  value={bodyVal}
+                                  onChange={(e) => updateOptionRow(idx, `${badgeLetter}. ${e.target.value}`)}
+                                  placeholder={`输入选项 ${badgeLetter} 内容`}
+                                  className="flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs focus:border-indigo-400 focus:outline-none"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => removeOptionRow(idx)}
+                                  title="删除该选项"
+                                  className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                                >
+                                  <X className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* Sub-questions editor (for material_analysis or multi-part questions) */}
               {(draft.type === 'material_analysis' || draft.subQuestions.length > 0) && (

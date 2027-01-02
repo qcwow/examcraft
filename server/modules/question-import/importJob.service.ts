@@ -44,14 +44,20 @@ import {
 } from './importValidation.service.ts';
 import {
   buildParsedPagesTextPreview,
+  buildWholePaperRecognitionOverview,
   checkQuestionNumberContinuity,
   completeItemAnswerWithAi,
   convertDirectSeedsToExtracted,
   crossValidateExtractedQuestion,
   crossVerifyItemWithAi,
   extractQuestionsChunkWithAi,
+  localizeFiguresForHybridPageWithAi,
+  mergeCrossPageContinuationItems,
+  normalizeChoiceQuestionOptions,
   refineAmbiguousItemsStage2,
+  repairAnomalousRegionWithAi,
   resolveReadyVisionProvider,
+  scoreExtractionCandidateQuality,
   segmentExamTextDeterministically,
   type ExtractedRawQuestion,
 } from './importExtractor.service.ts';
@@ -266,6 +272,23 @@ export function recomputeJobStats(jobId: string): ImportBatchStats {
     .prepare('SELECT * FROM question_import_items WHERE job_id = ? ORDER BY sort_order ASC')
     .all(jobId) as Array<Record<string, unknown>>;
   const items = rows.map(serializeImportItem);
+  const paperOverview = buildWholePaperRecognitionOverview(
+    items.map((it) => ({
+      id: it.id,
+      rawNumber: it.rawNumber,
+      sectionTitle: it.sectionTitle,
+      type: it.type,
+      stem: it.stem,
+      options: it.options,
+      needsImage: it.needsImage,
+      mediaCount: it.mediaItems.length,
+      sourcePage: it.sourcePage,
+      sourcePages: it.extractionMeta?.sourcePages,
+      sourceBbox: it.extractionMeta?.sourceBbox ?? null,
+      crossPageMerged: it.extractionMeta?.crossPageMerged,
+      suspectedQuestionMerge: it.extractionMeta?.suspectedQuestionMerge,
+    }))
+  );
   const cont = checkQuestionNumberContinuity(items);
 
   let skippedDeferredCount = 0;
@@ -334,6 +357,7 @@ export function recomputeJobStats(jobId: string): ImportBatchStats {
     completedCount,
     rejectedCount: items.filter((i) => i.status === 'rejected' || i.status === 'disabled').length,
     missingNumbers: cont.missingNumbers,
+    paperOverview,
   };
 
   db.prepare('UPDATE question_import_jobs SET stats_json = ?, updated_at = ? WHERE id = ?').run(
@@ -454,15 +478,44 @@ async function insertExtractedDraftItems(params: {
   let sortOrder = params.startSortOrder ?? 0;
   let inserted = 0;
 
-  for (const raw of params.rawItems) {
+  for (const rawInput of params.rawItems) {
     if (sortOrder >= maxQ) break;
 
+    // 0. Mandatory deterministic option normalization guard for ALL extracted/AI items
+    //    (Never silently mutate explicit manual single-question input so the publish quality gate inspects it faithfully!)
+    const normChoice =
+      rawInput.aiModel === 'manual'
+        ? { stem: rawInput.stem, options: rawInput.options, changed: false, repairedNotes: [], suspectedQuestionMerge: false }
+        : normalizeChoiceQuestionOptions({
+            type: rawInput.type,
+            stem: rawInput.stem,
+            options: rawInput.options,
+          });
+    const raw: ExtractedRawQuestion = normChoice.changed
+      ? {
+          ...rawInput,
+          stem: normChoice.stem,
+          options: normChoice.options,
+          extractionMeta: {
+            ...rawInput.extractionMeta,
+            rawOriginalStem: rawInput.extractionMeta?.rawOriginalStem || (normChoice.stem !== rawInput.stem ? rawInput.stem : undefined),
+            rawOriginalOptions: rawInput.extractionMeta?.rawOriginalOptions || rawInput.options,
+            autoRepairNotes: Array.from(
+              new Set([...(rawInput.extractionMeta?.autoRepairNotes || []), ...normChoice.repairedNotes])
+            ),
+            suspectedQuestionMerge: rawInput.extractionMeta?.suspectedQuestionMerge || normChoice.suspectedQuestionMerge,
+          },
+        }
+      : rawInput;
+
     // 1. Smart multi-region media binding:
-    //    - Supports MULTIPLE visualRegions (figures, complex tables, option images, shared_material, cross-page diagrams, answer diagrams)!
+    //    - First attach geometrically matched lossless embedded PDF diagrams (`raw.preboundMedia`)
+    //    - Then crop any AI-localized `visualRegions` / `figureBbox` (works on BOTH vision & hybrid pages!)
     //    - Separates non-answer media (`matchedMedia`) from answer/explanation media (`matchedAnswerMedia`).
     //    - NEVER blindly attaches an entire answer-bearing lecture screenshot as a clean stem image!
     const matchedMedia: ImportMediaRef[] = [];
     const matchedAnswerMedia: ImportMediaRef[] = [];
+    const attachedMediaIds = new Set<string>();
     const pageCandidates = params.availableMedia.filter(
       (m) => raw.sourcePage && m.pageNumber === raw.sourcePage
     );
@@ -470,6 +523,26 @@ async function insertExtractedDraftItems(params: {
     const normalizedTables = normalizeStructuredTables(raw.structuredTables || []);
     const figHint = /(如图所示|如下图|见下图|见图\s*\d|如图\s*\d|拓扑|UML|用例图|类图|顺序图|状态图|活动图|电路图|运行截图|下表|填写下[面列]?的?表格|完成下表)/i.test(raw.stem);
     let imageIssueNote = '';
+
+    // 1A. Attach lossless geometrically bound embedded PDF images first!
+    if (Array.isArray(raw.preboundMedia) && raw.preboundMedia.length > 0) {
+      for (let pi = 0; pi < raw.preboundMedia.length; pi++) {
+        const pm = raw.preboundMedia[pi];
+        if (!pm?.materialMediaId || attachedMediaIds.has(pm.materialMediaId)) continue;
+        attachedMediaIds.add(pm.materialMediaId);
+        matchedMedia.push({
+          id: uid(),
+          url: pm.url,
+          role: pm.role || 'stem',
+          sortOrder: matchedMedia.length,
+          caption: pm.caption || `第${raw.rawNumber || sortOrder + 1}题原卷配图`,
+          pageNumber: pm.pageNumber ?? raw.sourcePage,
+          bbox: pm.bbox,
+          materialMediaId: pm.materialMediaId,
+          sourceKind: 'original',
+        });
+      }
+    }
 
     const regionsToCrop =
       Array.isArray(meta.visualRegions) && meta.visualRegions.length > 0
@@ -485,78 +558,86 @@ async function insertExtractedDraftItems(params: {
             ]
           : [];
 
-    if (params.fromVisionScreenshot) {
-      if (regionsToCrop.length > 0 && !meta.figureHasUnremovableAnnotations) {
-        for (let ri = 0; ri < regionsToCrop.length; ri++) {
-          const region = regionsToCrop[ri];
-          const targetPage = region.pageNumber ?? raw.sourcePage;
-          const srcMedia =
-            params.availableMedia.find((m) => targetPage && m.pageNumber === targetPage) ||
-            pageCandidates[0] ||
-            params.availableMedia[0];
-          if (!srcMedia) continue;
+    if (regionsToCrop.length > 0 && !meta.figureHasUnremovableAnnotations) {
+      for (let ri = 0; ri < regionsToCrop.length; ri++) {
+        const region = regionsToCrop[ri];
+        const targetPage = region.pageNumber ?? raw.sourcePage;
+        // Prefer the full rendered page image for normalized 0..1000 bbox cropping!
+        const pageRenderMedia = params.availableMedia.find(
+          (m) => targetPage && m.pageNumber === targetPage && /原图|扫描预览|page/.test(m.caption + ' ' + (m.contextText || ''))
+        );
+        const srcMedia =
+          pageRenderMedia ||
+          params.availableMedia.find((m) => targetPage && m.pageNumber === targetPage) ||
+          pageCandidates[0] ||
+          params.availableMedia[0];
+        if (!srcMedia) continue;
 
-          const cropped = await cropFigureRegionFromMaterialMedia({
-            sourceMaterialMediaId: srcMedia.id,
-            bbox: region.bbox,
-            courseId: params.courseId,
-            jobId: params.jobId,
-            ownerUserId: params.contributorUserId,
-            caption: region.caption || `第${raw.rawNumber || sortOrder + 1}题${region.isTable ? '原卷表格' : '配图'}${regionsToCrop.length > 1 ? ` ${ri + 1}` : ''}`,
-            pageNumber: targetPage,
+        const cropped = await cropFigureRegionFromMaterialMedia({
+          sourceMaterialMediaId: srcMedia.id,
+          bbox: region.bbox,
+          courseId: params.courseId,
+          jobId: params.jobId,
+          ownerUserId: params.contributorUserId,
+          caption: region.caption || `第${raw.rawNumber || sortOrder + 1}题${region.isTable ? '原卷表格' : '配图'}${regionsToCrop.length > 1 ? ` ${ri + 1}` : ''}`,
+          pageNumber: targetPage,
+        });
+        if (cropped) {
+          params.availableMedia.push({
+            id: cropped.id,
+            url: cropped.url,
+            caption: cropped.caption,
+            pageNumber: cropped.pageNumber,
+            contextText: cropped.contextText,
           });
-          if (cropped) {
-            params.availableMedia.push({
-              id: cropped.id,
-              url: cropped.url,
-              caption: cropped.caption,
-              pageNumber: cropped.pageNumber,
-              contextText: cropped.contextText,
-            });
-            const mediaRef: ImportMediaRef = {
-              id: uid(),
-              url: cropped.url,
-              role: region.role || 'stem',
-              optionKey: region.optionKey,
-              subQuestionId: region.subQuestionId,
-              sortOrder: ri,
-              caption: cropped.caption,
-              pageNumber: cropped.pageNumber,
-              bbox: region.bbox,
-              materialMediaId: cropped.id,
-              sourceKind: 'original',
-            };
-            if (region.role === 'reference_answer' || region.role === 'explanation') {
-              matchedAnswerMedia.push(mediaRef);
-            } else {
-              matchedMedia.push(mediaRef);
-              if (region.isTable && normalizedTables.length > 0 && !normalizedTables[0].fallbackMediaId) {
-                normalizedTables[0] = {
-                  ...normalizedTables[0],
-                  fallbackMediaId: cropped.id,
-                  fallbackImageUrl: cropped.url,
-                };
-              }
+          const mediaRef: ImportMediaRef = {
+            id: uid(),
+            url: cropped.url,
+            role: region.role || 'stem',
+            optionKey: region.optionKey,
+            subQuestionId: region.subQuestionId,
+            sortOrder: matchedMedia.length + ri,
+            caption: cropped.caption,
+            pageNumber: cropped.pageNumber,
+            bbox: region.bbox,
+            materialMediaId: cropped.id,
+            sourceKind: 'original',
+          };
+          if (region.role === 'reference_answer' || region.role === 'explanation') {
+            matchedAnswerMedia.push(mediaRef);
+          } else if (!attachedMediaIds.has(cropped.id)) {
+            attachedMediaIds.add(cropped.id);
+            matchedMedia.push(mediaRef);
+            if (region.isTable && normalizedTables.length > 0 && !normalizedTables[0].fallbackMediaId) {
+              normalizedTables[0] = {
+                ...normalizedTables[0],
+                fallbackMediaId: cropped.id,
+                fallbackImageUrl: cropped.url,
+              };
             }
-          } else {
-            imageIssueNote = '配图自动裁剪未成功，已保留原图供人工裁剪核对（避免将含答案的整张截图直接作为配图）';
           }
+        } else {
+          imageIssueNote = '配图自动裁剪未成功，已保留原图供人工裁剪核对（避免将含答案的整张截图直接作为配图）';
         }
-      } else if (meta.figureHasUnremovableAnnotations) {
-        imageIssueNote = '题目必要配图存在难以可靠清除的教师批注，已保留原始截图供人工核对或替换配图';
       }
-    } else if (pageCandidates.length > 0 && (figHint || params.availableMedia.length === 1)) {
-      const m = pageCandidates[0];
-      matchedMedia.push({
-        id: uid(),
-        url: m.url,
-        role: 'stem',
-        sortOrder: 0,
-        caption: m.caption || '题目原图',
-        pageNumber: m.pageNumber,
-        materialMediaId: m.id,
-        sourceKind: 'original',
-      });
+    } else if (meta.figureHasUnremovableAnnotations) {
+      imageIssueNote = '题目必要配图存在难以可靠清除的教师批注，已保留原始截图供人工核对或替换配图';
+    } else if (!params.fromVisionScreenshot && matchedMedia.length === 0 && pageCandidates.length > 0 && (figHint || params.availableMedia.length === 1)) {
+      // Only attach non-page-render embedded images automatically when no geometric preboundMedia was available
+      const embeddedCand = pageCandidates.find((m) => !/原图扫描预览|第\s*\d+\s*页原图/.test(m.caption + ' ' + (m.contextText || '')));
+      const m = embeddedCand || (params.availableMedia.length === 1 ? pageCandidates[0] : null);
+      if (m) {
+        matchedMedia.push({
+          id: uid(),
+          url: m.url,
+          role: 'stem',
+          sortOrder: 0,
+          caption: m.caption || '题目原图',
+          pageNumber: m.pageNumber,
+          materialMediaId: m.id,
+          sourceKind: 'original',
+        });
+      }
     }
 
     const flatCheck = detectFlattenedTableAnomaly({
@@ -1066,7 +1147,12 @@ export async function runImportJobPipeline(
       db.prepare("DELETE FROM question_import_items WHERE job_id = ? AND published_question_id IS NULL").run(jobId);
     }
 
-    updateJobProgress(jobId, { phase: 'extracting', totalPages: Math.max(1, totalPages), totalChunks: Math.max(1, paperTexts.length + allDirectSeeds.length) });
+    updateJobProgress(jobId, {
+      phase: 'indexing',
+      phaseLabel: '正在建立整卷题号索引与版面分栏结构...',
+      totalPages: Math.max(1, totalPages),
+      totalChunks: Math.max(1, paperTexts.length + allDirectSeeds.length),
+    });
 
     let totalExtracted = 0;
     let sortCursor = 0;
@@ -1089,7 +1175,10 @@ export async function runImportJobPipeline(
       totalExtracted += count;
     }
 
-    // 3B. Multimodal Vision FIRST (for ALL images/screenshots/scanned pages) + deterministic text extraction
+    // 3B. Staged Pipeline:
+    //   - Text & Hybrid PDFs: Stage-2 Whole-Paper Index + Stage-3 Deterministic Extraction + Geometric Image Binding
+    //     + Targeted Hybrid Figure/Table Vision Localization (ONLY for missing diagrams/complex tables!) + Stage-4 Targeted Anomaly Repair
+    //   - Scanned PDFs & Uploaded Images/Screenshots (`mode === 'vision'`): Multimodal Vision First + Truncation Recovery + Cross-Page Merger
     const visionReady = resolveReadyVisionProvider(cfg.visionProvider || undefined, cfg.visionModel || undefined);
     let completedChunks = allDirectSeeds.length;
     const failedChunks: number[] = [];
@@ -1106,6 +1195,42 @@ export async function runImportJobPipeline(
     let visionPagesCount = 0;
     let stage2RefinedCount = 0;
 
+    const accumulateUsage = (
+      durationMs: number,
+      usage: { promptTokens?: number | null; completionTokens?: number | null; totalTokens?: number | null; estimatedCost?: number | null; currency?: string | null } | null,
+      providerId: string,
+      modelUsed: string,
+      thinkingMode: ImportRecognitionSummary['thinkingMode']
+    ) => {
+      totalVisionMs += durationMs;
+      visionPagesCount += 1;
+      if (usage) {
+        if (usage.promptTokens) totalVisionPromptTok += usage.promptTokens;
+        if (usage.completionTokens) totalVisionCompletionTok += usage.completionTokens;
+        if (usage.totalTokens) totalVisionTokens += usage.totalTokens;
+        if (usage.estimatedCost !== null && usage.estimatedCost !== undefined) {
+          totalVisionCost += usage.estimatedCost;
+          hasVisionCost = true;
+        }
+        if (usage.currency) visionCurrency = usage.currency;
+      }
+      const engineName = providerId === 'gemini' ? 'gemini_vision' : 'openai_vision';
+      recognitionSummary = {
+        engine: engineName,
+        providerId,
+        model: modelUsed,
+        thinkingMode,
+        durationMs: totalVisionMs,
+        promptTokens: totalVisionPromptTok || null,
+        completionTokens: totalVisionCompletionTok || null,
+        totalTokens: totalVisionTokens || null,
+        estimatedCost: hasVisionCost ? Math.round(totalVisionCost * 100000) / 100000 : null,
+        currency: visionCurrency,
+        visionPagesCount,
+        stage2RefinedCount,
+      };
+    };
+
     for (let idx = 0; idx < paperTexts.length; idx++) {
       if (isJobPausedOrCancelled(jobId, controller.signal)) {
         return { extractedCount: totalExtracted, duplicateFileWarnings, tabularPreview };
@@ -1113,48 +1238,30 @@ export async function runImportJobPipeline(
       const entry = paperTexts[idx];
       const visionSucceededPages = new Set<number>();
 
-      // Handle ALL pages marked needsVision (ALL uploaded images/screenshots + scanned/hybrid PDF pages!)
-      const visionPages = entry.pages.filter((p) => p.needsVision && p.imageBase64);
-      for (const vp of visionPages) {
-        if (isJobPausedOrCancelled(jobId, controller.signal)) {
-          return { extractedCount: totalExtracted, duplicateFileWarnings, tabularPreview };
-        }
-        updateJobProgress(jobId, { currentPage: vp.pageNo });
+      // Partition pages:
+      // 1) Pure vision pages: uploaded images/screenshots OR scanned PDFs with poor/missing native text (`mode === 'vision'`)
+      // 2) Text/Hybrid pages: PDFs/DOCX/PPTX/TXT with real native text (`mode === 'text' || mode === 'hybrid'`)
+      const pureVisionPages = entry.pages.filter((p) => p.mode === 'vision' && p.imageBase64);
+      const textOrHybridPages = entry.pages.filter((p) => p.mode !== 'vision' && p.text.trim().length > 0);
 
-        let fallbackReason = '';
-        if (visionReady) {
-          try {
-            const aiRes = await extractQuestionsChunkWithAi({
-              chunkText: vp.text || '',
-              courseName,
-              pageNo: vp.pageNo,
-              imageBase64: vp.imageBase64,
-              providerId: visionReady.providerId,
-              modelName: cfg.visionModel || visionReady.model,
-              userId: user.id,
-              courseId,
-              jobId,
-              signal: controller.signal,
-            });
+      // --- Path 1: Pure Vision / Uploaded Images / Scanned PDFs ---
+      if (pureVisionPages.length > 0) {
+        updateJobProgress(jobId, { phase: 'extracting', phaseLabel: `正在多模态视觉识别（共 ${pureVisionPages.length} 页）...` });
+        const visionCollected: ExtractedRawQuestion[] = [];
 
-            totalVisionMs += aiRes.durationMs;
-            visionPagesCount += 1;
-            if (aiRes.usage) {
-              if (aiRes.usage.promptTokens) totalVisionPromptTok += aiRes.usage.promptTokens;
-              if (aiRes.usage.completionTokens) totalVisionCompletionTok += aiRes.usage.completionTokens;
-              if (aiRes.usage.totalTokens) totalVisionTokens += aiRes.usage.totalTokens;
-              if (aiRes.usage.estimatedCost !== null && aiRes.usage.estimatedCost !== undefined) {
-                totalVisionCost += aiRes.usage.estimatedCost;
-                hasVisionCost = true;
-              }
-              if (aiRes.usage.currency) visionCurrency = aiRes.usage.currency;
-            }
+        for (const vp of pureVisionPages) {
+          if (isJobPausedOrCancelled(jobId, controller.signal)) {
+            return { extractedCount: totalExtracted, duplicateFileWarnings, tabularPreview };
+          }
+          updateJobProgress(jobId, { currentPage: vp.pageNo });
 
-            if (aiRes.items.length > 0) {
-              // Stage 2: Targeted refinement ONLY for ambiguous / contradictory / low-confidence items!
-              const refinedRes = await refineAmbiguousItemsStage2({
-                items: aiRes.items,
+          let fallbackReason = '';
+          if (visionReady) {
+            try {
+              const aiRes = await extractQuestionsChunkWithAi({
+                chunkText: vp.text || '',
                 courseName,
+                pageNo: vp.pageNo,
                 imageBase64: vp.imageBase64,
                 providerId: visionReady.providerId,
                 modelName: cfg.visionModel || visionReady.model,
@@ -1163,142 +1270,157 @@ export async function runImportJobPipeline(
                 jobId,
                 signal: controller.signal,
               });
-              stage2RefinedCount += refinedRes.refinedCount;
+              accumulateUsage(aiRes.durationMs, aiRes.usage, aiRes.providerId, aiRes.modelUsed, aiRes.thinkingMode);
 
-              const cnt = await insertExtractedDraftItems({
-                jobId,
-                courseId,
-                contributorUserId: String(jobRow.contributor_user_id),
-                examYear: String(jobRow.exam_year || ''),
-                paperName: String(jobRow.paper_name || ''),
-                sourceFileId: entry.fileId,
-                availableMedia: allMedia,
-                rawItems: refinedRes.items,
-                startSortOrder: sortCursor,
-                fromVisionScreenshot: true,
-              });
-              sortCursor += cnt;
-              totalExtracted += cnt;
-              visionSucceededPages.add(vp.pageNo);
-
-              const engineName = aiRes.providerId === 'gemini' ? 'gemini_vision' : 'openai_vision';
-              recognitionSummary = {
-                engine: engineName,
-                providerId: aiRes.providerId,
-                model: aiRes.modelUsed,
-                thinkingMode: aiRes.thinkingMode,
-                durationMs: totalVisionMs,
-                promptTokens: totalVisionPromptTok || null,
-                completionTokens: totalVisionCompletionTok || null,
-                totalTokens: totalVisionTokens || null,
-                estimatedCost: hasVisionCost ? Math.round(totalVisionCost * 100000) / 100000 : null,
-                currency: visionCurrency,
-                visionPagesCount,
-                stage2RefinedCount,
-              };
-
-              if (entry.fileId) {
-                db.prepare(`UPDATE question_import_files SET parse_status = 'parsed', parse_engine = ? WHERE id = ?`).run(
-                  `${engineName}:${aiRes.modelUsed}`,
-                  entry.fileId
-                );
+              let pageItems = aiRes.items;
+              // If output was truncated (`MAX_TOKENS`), run targeted continuation retry for the remaining half!
+              if (aiRes.truncated) {
+                log(`第 ${vp.pageNo} 页多模态输出达到长度上限，触发局部续识补全剩余题目...`);
+                const seenNums = pageItems.map((it) => it.rawNumber).filter(Boolean);
+                try {
+                  const contRes = await repairAnomalousRegionWithAi({
+                    courseName,
+                    pageNo: vp.pageNo,
+                    pageText: vp.text || '',
+                    imageBase64: vp.imageBase64,
+                    anomalySummary:
+                      seenNums.length > 0
+                        ? `上次识别输出截断，已提取题号 ${seenNums.join('、')}，请仅补充提取本页剩余尚未提取的题目，避免重复。`
+                        : '上次整页识别发生输出截断，请精简字段仅忠实提取本页全部独立题目与选项。',
+                    providerId: visionReady.providerId,
+                    modelName: cfg.visionModel || visionReady.model,
+                    userId: user.id,
+                    courseId,
+                    jobId,
+                    signal: controller.signal,
+                  });
+                  accumulateUsage(contRes.durationMs, contRes.usage, contRes.providerId, contRes.modelUsed, contRes.thinkingMode);
+                  const existingKeys = new Set(pageItems.map((x) => `${x.sectionTitle}#${x.rawNumber}`));
+                  for (const extra of contRes.items) {
+                    const k = `${extra.sectionTitle}#${extra.rawNumber}`;
+                    if (!existingKeys.has(k)) {
+                      existingKeys.add(k);
+                      pageItems.push(extra);
+                    }
+                  }
+                } catch {
+                  // Keep whatever valid items were extracted
+                }
               }
-              log(
-                `第 ${vp.pageNo} 页已通过多模态视觉模型（${aiRes.providerId}/${aiRes.modelUsed}，thinking=${aiRes.thinkingMode}，耗时 ${aiRes.durationMs}ms）清洗并提取 ${cnt} 题${
-                  refinedRes.refinedCount > 0 ? `，其中 ${refinedRes.refinedCount} 题触发二阶段精校` : ''
-                }`
-              );
-              continue;
+
+              if (pageItems.length > 0) {
+                const refinedRes = await refineAmbiguousItemsStage2({
+                  items: pageItems,
+                  courseName,
+                  imageBase64: vp.imageBase64,
+                  providerId: visionReady.providerId,
+                  modelName: cfg.visionModel || visionReady.model,
+                  userId: user.id,
+                  courseId,
+                  jobId,
+                  signal: controller.signal,
+                });
+                stage2RefinedCount += refinedRes.refinedCount;
+                if (recognitionSummary) recognitionSummary.stage2RefinedCount = stage2RefinedCount;
+
+                visionCollected.push(...refinedRes.items);
+                visionSucceededPages.add(vp.pageNo);
+
+                if (entry.fileId) {
+                  db.prepare(`UPDATE question_import_files SET parse_status = 'parsed', parse_engine = ? WHERE id = ?`).run(
+                    `${recognitionSummary?.engine || 'gemini_vision'}:${aiRes.modelUsed}`,
+                    entry.fileId
+                  );
+                }
+                log(
+                  `第 ${vp.pageNo} 页多模态视觉识别完成（${aiRes.providerId}/${aiRes.modelUsed}，thinking=${aiRes.thinkingMode}，耗时 ${aiRes.durationMs}ms，提取 ${refinedRes.items.length} 题${
+                    refinedRes.refinedCount > 0 ? `，精校 ${refinedRes.refinedCount} 题` : ''
+                  }）`
+                );
+                continue;
+              }
+              fallbackReason = '多模态视觉模型未返回有效题目，已降级为本地 OCR/原图人工核对';
+            } catch (err) {
+              failedChunks.push(vp.pageNo);
+              fallbackReason = `视觉模型（${visionReady.providerId}/${cfg.visionModel || visionReady.model}）调用失败：${(err as Error).message}，已降级为本地 OCR/原图核对`;
+              log(`第 ${vp.pageNo} 页${fallbackReason}`);
             }
-            fallbackReason = '多模态视觉模型未返回有效题目，已降级为本地 OCR/原图人工核对';
-          } catch (err) {
-            failedChunks.push(vp.pageNo);
-            fallbackReason = `视觉模型（${visionReady.providerId}/${cfg.visionModel || visionReady.model}）调用失败：${(err as Error).message}，已降级为本地 OCR/原图核对`;
+          } else {
+            fallbackReason = '系统尚未配置支持视觉的多模态模型（如 Gemini），已降级为本地 OCR/原图人工核对';
             log(`第 ${vp.pageNo} 页${fallbackReason}`);
           }
-        } else {
-          fallbackReason = '系统尚未配置支持视觉的多模态模型（如 Gemini），已降级为本地 OCR/原图人工核对';
-          log(`第 ${vp.pageNo} 页${fallbackReason}`);
-        }
 
-        // Vision unavailable or failed -> record explicit fallback telemetry & degrade gracefully
-        recognitionSummary = {
-          engine: 'ocr_fallback',
-          fallbackReason,
-          visionPagesCount,
-          stage2RefinedCount,
-        };
-        if (entry.fileId) {
-          db.prepare(`UPDATE question_import_files SET parse_status = 'parsed', parse_engine = 'ocr_fallback' WHERE id = ?`).run(
-            entry.fileId
-          );
-        }
+          recognitionSummary = {
+            engine: 'ocr_fallback',
+            fallbackReason,
+            visionPagesCount,
+            stage2RefinedCount,
+          };
+          if (entry.fileId) {
+            db.prepare(`UPDATE question_import_files SET parse_status = 'parsed', parse_engine = 'ocr_fallback' WHERE id = ?`).run(
+              entry.fileId
+            );
+          }
 
-        if (vp.text.trim().length >= 12) {
-          const ocrExtracted = segmentExamTextDeterministically({
-            rawText: vp.text,
-            separateAnswerText: combinedAnswerText,
-            defaultSourcePage: vp.pageNo,
-          }).map((it) => ({
-            ...it,
-            aiModel: 'ocr_fallback',
+          if (vp.text.trim().length >= 12) {
+            const ocrExtracted = segmentExamTextDeterministically({
+              rawText: vp.text,
+              pages: [vp],
+              separateAnswerText: combinedAnswerText,
+              defaultSourcePage: vp.pageNo,
+            }).map((it) => ({
+              ...it,
+              aiModel: 'ocr_fallback',
+              extractionMeta: {
+                ...it.extractionMeta,
+                engine: 'ocr_fallback',
+                fallbackReason,
+                confidence: 0.55,
+                typeConfidence: 0.6,
+                suspectedRecognitionError: true,
+              },
+              issues: Array.from(new Set([...it.issues, '视觉模型未启用或失败，本结果来自 OCR 降级提取，请仔细核对'])),
+            }));
+            if (ocrExtracted.length > 0) {
+              visionCollected.push(...ocrExtracted);
+              visionSucceededPages.add(vp.pageNo);
+              continue;
+            }
+          }
+
+          visionCollected.push({
+            rawNumber: String(sortCursor + visionCollected.length + 1),
+            sectionTitle: '',
+            type: 'short_answer',
+            stem: vp.text.trim() || `【第 ${vp.pageNo} 页原图待人工补充题干】请在左侧对照原图完善题干与答案，或配置视觉模型后点击「AI 增强重新识别」。`,
+            options: [],
+            answer: '',
+            answerSource: 'missing',
+            originalAnswer: '',
+            explanation: '',
+            scoringRubric: [],
+            subQuestions: [],
+            sharedMaterial: '',
+            difficulty: 'medium',
+            paperScore: null,
+            sourcePage: vp.pageNo,
+            kpHints: [],
+            aiModel: 'image_manual_review',
+            issues: ['图片待人工核对或视觉模型识别'],
             extractionMeta: {
               engine: 'ocr_fallback',
               fallbackReason,
-              confidence: 0.55,
-              typeConfidence: 0.6,
+              confidence: 0.3,
+              typeUncertain: true,
               suspectedRecognitionError: true,
             },
-            issues: Array.from(new Set([...it.issues, '视觉模型未启用或失败，本结果来自 OCR 降级提取，请仔细核对'])),
-          }));
-          if (ocrExtracted.length > 0) {
-            const cnt = await insertExtractedDraftItems({
-              jobId,
-              courseId,
-              contributorUserId: String(jobRow.contributor_user_id),
-              examYear: String(jobRow.exam_year || ''),
-              paperName: String(jobRow.paper_name || ''),
-              sourceFileId: entry.fileId,
-              availableMedia: allMedia,
-              rawItems: ocrExtracted,
-              startSortOrder: sortCursor,
-              fromVisionScreenshot: true,
-            });
-            sortCursor += cnt;
-            totalExtracted += cnt;
-            visionSucceededPages.add(vp.pageNo);
-            continue;
-          }
+          });
+          visionSucceededPages.add(vp.pageNo);
         }
 
-        // Never silently ignore an unparsed scanned/image page -> create a reviewable draft with original image
-        const placeholder: ExtractedRawQuestion = {
-          rawNumber: String(sortCursor + 1),
-          sectionTitle: '',
-          type: 'short_answer',
-          stem: vp.text.trim() || `【第 ${vp.pageNo} 页原图待人工补充题干】请在左侧对照原图完善题干与答案，或配置视觉模型后点击「AI 增强重新识别」。`,
-          options: [],
-          answer: '',
-          answerSource: 'missing',
-          originalAnswer: '',
-          explanation: '',
-          scoringRubric: [],
-          subQuestions: [],
-          sharedMaterial: '',
-          difficulty: 'medium',
-          paperScore: null,
-          sourcePage: vp.pageNo,
-          kpHints: [],
-          aiModel: 'image_manual_review',
-          issues: ['图片待人工核对或视觉模型识别'],
-          extractionMeta: {
-            engine: 'ocr_fallback',
-            fallbackReason,
-            confidence: 0.3,
-            typeUncertain: true,
-            suspectedRecognitionError: true,
-          },
-        };
+        // Cross-page continuation merger across all vision-extracted pages!
+        const mergedVisionItems = mergeCrossPageContinuationItems(visionCollected);
+        updateJobProgress(jobId, { phase: 'cropping_media', phaseLabel: '正在裁剪并关联视觉识别配图与表格...' });
         const cnt = await insertExtractedDraftItems({
           jobId,
           courseId,
@@ -1307,53 +1429,199 @@ export async function runImportJobPipeline(
           paperName: String(jobRow.paper_name || ''),
           sourceFileId: entry.fileId,
           availableMedia: allMedia,
-          rawItems: [placeholder],
+          rawItems: mergedVisionItems,
           startSortOrder: sortCursor,
+          fromVisionScreenshot: true,
         });
         sortCursor += cnt;
         totalExtracted += cnt;
-        visionSucceededPages.add(vp.pageNo);
       }
 
-      // Text-rich content: ONLY process non-vision pages so vision screenshots are NEVER duplicated by raw OCR text!
-      const nonVisionPages = entry.pages.filter((p) => !visionSucceededPages.has(p.pageNo) && p.text.trim().length > 0);
+      // --- Path 2: Native Text & Hybrid PDFs (Stage 2 Whole-Paper Index -> Stage 3 Extract -> Stage 3B Targeted Figure/Table Crop -> Stage 4 Targeted Repair) ---
+      const remainingTextPages = textOrHybridPages.filter((p) => !visionSucceededPages.has(p.pageNo));
       const textContent =
-        visionPages.length === 0
-          ? entry.text.trim()
-          : nonVisionPages.map((p) => `<!-- PAGE ${p.pageNo} -->\n${p.text.trim()}`).join('\n\n').trim();
+        remainingTextPages.length > 0
+          ? remainingTextPages.map((p) => `<!-- PAGE ${p.pageNo} -->\n${p.text.trim()}`).join('\n\n').trim()
+          : pureVisionPages.length === 0
+            ? entry.text.trim()
+            : '';
 
       if (textContent.length > 0) {
-        let extracted = segmentExamTextDeterministically({
-          rawText: textContent,
-          separateAnswerText: combinedAnswerText,
-          defaultSourcePage: nonVisionPages[0]?.pageNo || entry.pages[0]?.pageNo || 1,
+        updateJobProgress(jobId, {
+          phase: 'extracting',
+          phaseLabel: '正在按整卷题号索引逐题提取并合并跨页内容...',
         });
 
-        if (options?.useAiExtraction && textContent.length >= 20) {
-          const chunks = splitTextIntoSafeChunks(textContent, 3600);
-          const aiCollected: ExtractedRawQuestion[] = [];
-          for (let ci = 0; ci < chunks.length; ci++) {
+        let extracted = segmentExamTextDeterministically({
+          rawText: textContent,
+          pages: remainingTextPages.length > 0 ? remainingTextPages : undefined,
+          separateAnswerText: combinedAnswerText,
+          defaultSourcePage: remainingTextPages[0]?.pageNo || entry.pages[0]?.pageNo || 1,
+        });
+
+        // Stage 3B: Targeted multimodal localization ONLY for hybrid pages with unresolved diagrams or flattened tables!
+        const hybridPagesWithImages = remainingTextPages.filter((p) => p.mode === 'hybrid' && p.imageBase64);
+        if (hybridPagesWithImages.length > 0 && visionReady) {
+          for (const hp of hybridPagesWithImages) {
             if (isJobPausedOrCancelled(jobId, controller.signal)) break;
+            const unresolvedOnPage = extracted.filter((it) => {
+              const onPage =
+                it.sourcePage === hp.pageNo || (Array.isArray(it.sourcePages) && it.sourcePages.includes(hp.pageNo));
+              if (!onPage) return false;
+              const hasPrebound = Boolean(it.preboundMedia && it.preboundMedia.length > 0);
+              const hasTables = Boolean(it.structuredTables && it.structuredTables.length > 0);
+              const needsVisual =
+                Boolean(it.extractionMeta?.tableFlattenedSuspected) ||
+                (!hasPrebound &&
+                  /(如图所示|如下图|见下图|见图\s*\d|如图\s*\d|拓扑|UML|电路图|流程图|坐标图|函数图|填写下[面列]?的?表格|填写下表|完成下表|对照表)/i.test(
+                    it.stem
+                  ));
+              return needsVisual && !hasPrebound && !hasTables;
+            });
+
+            if (unresolvedOnPage.length === 0) continue;
+
+            updateJobProgress(jobId, {
+              phase: 'cropping_media',
+              phaseLabel: `正在对第 ${hp.pageNo} 页的 ${unresolvedOnPage.length} 道图表/表格题执行视觉区域定位...`,
+              currentPage: hp.pageNo,
+            });
             try {
-              const aiRes = await extractQuestionsChunkWithAi({
-                chunkText: chunks[ci],
+              const loc = await localizeFiguresForHybridPageWithAi({
+                pageNo: hp.pageNo,
+                imageBase64: hp.imageBase64!,
                 courseName,
-                pageNo: ci + 1,
-                providerId: cfg.textExtractProvider || undefined,
-                modelName: cfg.textExtractModel || undefined,
+                targetQuestions: unresolvedOnPage.map((it) => ({
+                  rawNumber: it.rawNumber,
+                  sectionTitle: it.sectionTitle,
+                  stemSnippet: it.stem,
+                  needsTable: Boolean(it.extractionMeta?.tableFlattenedSuspected || it.extractionMeta?.hasComplexTable),
+                })),
+                providerId: visionReady.providerId,
+                modelName: cfg.visionModel || visionReady.model,
                 userId: user.id,
                 courseId,
                 jobId,
                 signal: controller.signal,
               });
-              aiCollected.push(...aiRes.items);
+              accumulateUsage(loc.durationMs, loc.usage, loc.providerId, loc.modelUsed, 'low');
+
+              for (const it of unresolvedOnPage) {
+                const key = `${it.sectionTitle}#${it.rawNumber}`;
+                const found = loc.byKey.get(key);
+                if (!found) continue;
+                if (found.visualRegions.length > 0) {
+                  it.extractionMeta = {
+                    ...it.extractionMeta,
+                    visualRegions: [...(it.extractionMeta?.visualRegions || []), ...found.visualRegions],
+                  };
+                }
+                if (found.structuredTables.length > 0) {
+                  it.structuredTables = found.structuredTables;
+                  it.extractionMeta = {
+                    ...it.extractionMeta,
+                    hasComplexTable: true,
+                    tableFlattenedSuspected: false,
+                  };
+                }
+              }
+              log(`第 ${hp.pageNo} 页完成 ${loc.byKey.size}/${unresolvedOnPage.length} 道图表/表格题的轻量视觉定位（耗时 ${loc.durationMs}ms）`);
             } catch (err) {
-              failedChunks.push(ci + 1);
-              log(`第 ${ci + 1} 分段 AI 提取失败（已回退本地切分）：${(err as Error).message}`);
+              log(`第 ${hp.pageNo} 页图表视觉定位跳过（保留原卷定位供人工框选）：${(err as Error).message}`);
             }
           }
-          if (aiCollected.length > extracted.length) {
-            extracted = aiCollected;
+        }
+
+        // Stage 4: Structure validation & targeted local AI repair ONLY if anomalies/gaps detected OR explicit useAiExtraction!
+        updateJobProgress(jobId, { phase: 'validating', phaseLabel: '正在校验整卷题号连续性、选项完整性与边界...' });
+        const prelimOverview = buildWholePaperRecognitionOverview(
+          extracted.map((it) => ({
+            rawNumber: it.rawNumber,
+            sectionTitle: it.sectionTitle,
+            type: it.type,
+            stem: it.stem,
+            options: it.options,
+            needsImage: false,
+            mediaCount: it.preboundMedia?.length || 0,
+            sourcePage: it.sourcePage,
+            sourcePages: it.sourcePages,
+            sourceBbox: it.extractionMeta?.sourceBbox ?? null,
+            crossPageMerged: it.extractionMeta?.crossPageMerged,
+            suspectedQuestionMerge: it.extractionMeta?.suspectedQuestionMerge,
+          }))
+        );
+        const hasStructuralAnomalies =
+          prelimOverview.anomalies.some(
+            (a) => a.kind === 'missing_number' || a.kind === 'suspected_merge' || a.kind === 'option_anomaly'
+          ) || extracted.length === 0;
+
+        if ((options?.useAiExtraction || hasStructuralAnomalies) && textContent.length >= 20) {
+          updateJobProgress(jobId, { phase: 'repairing', phaseLabel: '检测到结构异常或已请求 AI 增强，正在执行局部智能修复...' });
+          const localScore = scoreExtractionCandidateQuality(
+            extracted.map((it) => ({
+              rawNumber: it.rawNumber,
+              sectionTitle: it.sectionTitle,
+              type: it.type,
+              stem: it.stem,
+              options: it.options,
+              mediaCount: it.preboundMedia?.length || 0,
+              suspectedQuestionMerge: it.extractionMeta?.suspectedQuestionMerge,
+            }))
+          );
+
+          if (options?.useAiExtraction) {
+            const chunks = splitTextIntoSafeChunks(textContent, 3600);
+            const aiCollected: ExtractedRawQuestion[] = [];
+            for (let ci = 0; ci < chunks.length; ci++) {
+              if (isJobPausedOrCancelled(jobId, controller.signal)) break;
+              try {
+                const aiRes = await extractQuestionsChunkWithAi({
+                  chunkText: chunks[ci],
+                  courseName,
+                  pageNo: ci + 1,
+                  providerId: cfg.textExtractProvider || undefined,
+                  modelName: cfg.textExtractModel || undefined,
+                  userId: user.id,
+                  courseId,
+                  jobId,
+                  signal: controller.signal,
+                });
+                aiCollected.push(...aiRes.items);
+              } catch (err) {
+                failedChunks.push(ci + 1);
+                log(`第 ${ci + 1} 分段 AI 提取失败（保留本地确定性结构）：${(err as Error).message}`);
+              }
+            }
+            const mergedAi = mergeCrossPageContinuationItems(aiCollected);
+            // Carry over prebound embedded PDF images by matching sectionTitle+rawNumber
+            const preboundByKey = new Map<string, ExtractedRawQuestion['preboundMedia']>();
+            for (const locIt of extracted) {
+              if (locIt.preboundMedia?.length) {
+                preboundByKey.set(`${locIt.sectionTitle}#${locIt.rawNumber}`, locIt.preboundMedia);
+              }
+            }
+            for (const aiIt of mergedAi) {
+              const matched = preboundByKey.get(`${aiIt.sectionTitle}#${aiIt.rawNumber}`);
+              if (matched && !aiIt.preboundMedia?.length) aiIt.preboundMedia = matched;
+            }
+            const aiScore = scoreExtractionCandidateQuality(
+              mergedAi.map((it) => ({
+                rawNumber: it.rawNumber,
+                sectionTitle: it.sectionTitle,
+                type: it.type,
+                stem: it.stem,
+                options: it.options,
+                mediaCount: it.preboundMedia?.length || 0,
+                suspectedQuestionMerge: it.extractionMeta?.suspectedQuestionMerge,
+              }))
+            );
+            // Multi-dimensional candidate comparison (NEVER pick solely by count!)
+            if (mergedAi.length > 0 && aiScore.totalScore > localScore.totalScore) {
+              extracted = mergedAi;
+              log(`AI 增强提取质量评分更高（${aiScore.totalScore} vs 本地 ${localScore.totalScore}），已采纳 AI 结构化结果`);
+            } else if (mergedAi.length > 0) {
+              log(`本地确定性结构评分更优（${localScore.totalScore} vs AI ${aiScore.totalScore}），保留更完整的高准确度本地结果`);
+            }
           }
         }
 
@@ -1373,7 +1641,11 @@ export async function runImportJobPipeline(
         if (!recognitionSummary) {
           recognitionSummary = { engine: 'local_deterministic' };
         }
-        log(`成功结构化提取 ${cnt} 道题目（已自动执行多维查重与知识点推荐）`);
+        const preboundCount = extracted.filter((e) => (e.preboundMedia?.length || 0) > 0).length;
+        const crossCount = extracted.filter((e) => e.extractionMeta?.crossPageMerged).length;
+        log(
+          `成功结构化提取 ${cnt} 道题目（自动关联原卷配图 ${preboundCount} 题，合并跨页 ${crossCount} 题，已完成多维查重与考点匹配）`
+        );
       }
 
       completedChunks += 1;
@@ -2545,4 +2817,314 @@ export async function cropAndAttachImportItemMediaForUser(
   });
 
   return { item: updated, mediaRef: newRef };
+}
+
+/**
+ * Deterministic one-click option re-splitter for glued / malformed choice items in the workbench.
+ * Preserves original raw stem/options in `extractionMeta` for full auditability.
+ */
+export function resplitChoiceOptionsForItemForUser(
+  user: AuthUser,
+  itemId: string
+): { item: QuestionImportDraftItem; changed: boolean; notes: string[] } {
+  const row = db.prepare('SELECT * FROM question_import_items WHERE id = ?').get(itemId) as Record<string, unknown> | undefined;
+  if (!row) throw new HttpError(404, '待审题目不存在', 'NOT_FOUND');
+  assertImportJobAccess(user, String(row.job_id));
+  const cur = serializeImportItem(row);
+  if (cur.status === 'published' && user.role !== 'admin') {
+    throw new HttpError(400, '已发布题目不能由普通学生直接修改', 'ALREADY_PUBLISHED');
+  }
+
+  const norm = normalizeChoiceQuestionOptions({
+    type: cur.type,
+    stem: cur.stem,
+    options: cur.options,
+  });
+
+  if (!norm.changed) {
+    return { item: cur, changed: false, notes: ['当前选项结构已是标准拆分状态，无需重复拆分'] };
+  }
+
+  const updated = updateImportItemForUser(user, itemId, {
+    stem: norm.stem,
+    options: norm.options,
+    saveMode: 'manual',
+  });
+  return { item: updated, changed: true, notes: norm.repairedNotes };
+}
+
+/**
+ * Targeted local re-recognition & gap backfill for an existing job.
+ * STRICTLY PROTECTS human-edited, human-confirmed, approved, and published items (never overwrites manual work
+ * and never duplicates existing questions!). Supports `previewOnly: true` for diff preview before applying.
+ */
+export async function reRecognizeJobRegionForUser(
+  user: AuthUser,
+  jobId: string,
+  params?: {
+    pageNo?: number;
+    missingNumbers?: string[];
+    onlyAnomalous?: boolean;
+    useAi?: boolean;
+    previewOnly?: boolean;
+  }
+): Promise<{
+  previewOnly: boolean;
+  addedCount: number;
+  updatedCount: number;
+  preservedHumanCount: number;
+  diffs: Array<{
+    action: 'add' | 'update' | 'preserve_human';
+    sectionTitle: string;
+    rawNumber: string;
+    summary: string;
+  }>;
+  job: QuestionImportJob;
+}> {
+  const jobRow = assertImportJobAccess(user, jobId);
+  const courseId = String(jobRow.course_id);
+  const courseRow = db.prepare('SELECT name FROM courses WHERE id = ?').get(courseId) as { name?: string } | undefined;
+  const courseName = String(courseRow?.name || '当前课程');
+  const cfg = getImportConfig();
+
+  const existingRows = db
+    .prepare('SELECT * FROM question_import_items WHERE job_id = ? ORDER BY sort_order ASC')
+    .all(jobId) as Array<Record<string, unknown>>;
+  const existingItems = existingRows.map(serializeImportItem);
+
+  const isHumanProtected = (it: QuestionImportDraftItem): boolean =>
+    it.status === 'published' ||
+    it.status === 'approved' ||
+    it.answerSource === 'human_verified' ||
+    it.answerSource === 'manual_entry' ||
+    it.answerSource === 'teacher_provided' ||
+    Boolean(it.extractionMeta?.humanConfirmedRecognition) ||
+    Boolean(it.extractionMeta?.humanConfirmedType);
+
+  const existingByKey = new Map<string, QuestionImportDraftItem>();
+  for (const it of existingItems) {
+    existingByKey.set(`${it.sectionTitle.trim()}#${it.rawNumber.trim()}`, it);
+  }
+
+  // Re-parse source paper files deterministically with the upgraded Stage-1+2+3 engine
+  const fileRows = db
+    .prepare("SELECT * FROM question_import_files WHERE job_id = ? AND role != 'answer' ORDER BY sort_order ASC")
+    .all(jobId) as Array<Record<string, unknown>>;
+  const answerFileRows = db
+    .prepare("SELECT * FROM question_import_files WHERE job_id = ? AND role = 'answer' ORDER BY sort_order ASC")
+    .all(jobId) as Array<Record<string, unknown>>;
+
+  const answerText = [
+    String(jobRow.raw_answer_text || ''),
+    ...answerFileRows.map((f) => String(f.extracted_text || '')),
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  const candidates: ExtractedRawQuestion[] = [];
+  const allMedia: Array<{ id: string; url: string; caption: string; pageNumber: number | null; contextText?: string }> = (
+    db
+      .prepare('SELECT id, caption, page_number, context_text FROM material_media WHERE material_id = ?')
+      .all(`import:${jobId}`) as Array<{ id: string; caption: string; page_number: number | null; context_text: string }>
+  ).map((m) => ({
+    id: m.id,
+    url: `/api/media/materials/${m.id}`,
+    caption: m.caption,
+    pageNumber: m.page_number,
+    contextText: m.context_text,
+  }));
+
+  let primaryFileId: string | null = null;
+  for (const fRow of fileRows) {
+    const fileId = String(fRow.id);
+    if (!primaryFileId) primaryFileId = fileId;
+    const storagePath = String(fRow.storage_path || '');
+    const origName = String(fRow.original_name || 'file');
+    try {
+      const parsed = await parseImportFile({
+        filePath: storagePath,
+        originalName: origName,
+        courseId,
+        jobId,
+        ownerUserId: String(jobRow.contributor_user_id),
+        pageRange: params?.pageNo ? String(params.pageNo) : String(jobRow.page_range || ''),
+        maxPages: cfg.maxPagesPerJob,
+      });
+      for (const m of parsed.media) {
+        if (!allMedia.some((x) => x.id === m.id)) {
+          allMedia.push({ id: m.id, url: m.url, caption: m.caption, pageNumber: m.pageNumber, contextText: m.contextText });
+        }
+      }
+
+      const textPages = parsed.pages.filter((p) => p.mode !== 'vision' && p.text.trim().length > 0);
+      if (textPages.length > 0) {
+        candidates.push(
+          ...segmentExamTextDeterministically({
+            rawText: parsed.extractedText,
+            pages: textPages,
+            separateAnswerText: answerText,
+            defaultSourcePage: params?.pageNo ?? textPages[0].pageNo,
+          })
+        );
+      }
+
+      if (params?.useAi) {
+        const visionReady = resolveReadyVisionProvider(cfg.visionProvider || undefined, cfg.visionModel || undefined);
+        const targetPages = params?.pageNo
+          ? parsed.pages.filter((p) => p.pageNo === params.pageNo && p.imageBase64)
+          : parsed.pages.filter((p) => p.mode === 'vision' && p.imageBase64);
+        if (visionReady && targetPages.length > 0) {
+          for (const tp of targetPages) {
+            const repaired = await repairAnomalousRegionWithAi({
+              courseName,
+              pageNo: tp.pageNo,
+              pageText: tp.text || '',
+              imageBase64: tp.imageBase64,
+              anomalySummary: params?.missingNumbers?.length
+                ? `补充缺失题号 ${params.missingNumbers.join('、')}`
+                : '局部重新识别并校对选项与图表',
+              targetNumbers: params?.missingNumbers,
+              providerId: visionReady.providerId,
+              modelName: cfg.visionModel || visionReady.model,
+              userId: user.id,
+              courseId,
+              jobId,
+            });
+            for (const rItem of repaired.items) {
+              const k = `${rItem.sectionTitle.trim()}#${rItem.rawNumber.trim()}`;
+              if (!candidates.some((c) => `${c.sectionTitle.trim()}#${c.rawNumber.trim()}` === k)) {
+                candidates.push(rItem);
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      // Fallback to stored extracted_text if file was cleaned up
+      const storedText = String(fRow.extracted_text || '');
+      if (storedText.trim()) {
+        candidates.push(
+          ...segmentExamTextDeterministically({
+            rawText: storedText,
+            separateAnswerText: answerText,
+            defaultSourcePage: params?.pageNo ?? 1,
+          })
+        );
+      }
+    }
+  }
+
+  const targetNumSet = params?.missingNumbers?.length ? new Set(params.missingNumbers.map((s) => s.trim())) : null;
+  const diffs: Array<{ action: 'add' | 'update' | 'preserve_human'; sectionTitle: string; rawNumber: string; summary: string }> = [];
+  const toInsert: ExtractedRawQuestion[] = [];
+  const toUpdate: Array<{ existing: QuestionImportDraftItem; next: ExtractedRawQuestion }> = [];
+  let preservedHumanCount = 0;
+
+  for (const cand of candidates) {
+    const key = `${cand.sectionTitle.trim()}#${cand.rawNumber.trim()}`;
+    if (targetNumSet && !targetNumSet.has(cand.rawNumber.trim()) && !targetNumSet.has(key)) {
+      continue;
+    }
+    const existing = existingByKey.get(key);
+    if (!existing) {
+      toInsert.push(cand);
+      diffs.push({
+        action: 'add',
+        sectionTitle: cand.sectionTitle,
+        rawNumber: cand.rawNumber,
+        summary: `补漏新增题目（${cand.options.length > 0 ? `${cand.options.length} 个选项` : cand.type}${
+          cand.preboundMedia?.length ? `，含 ${cand.preboundMedia.length} 张原图` : ''
+        }）`,
+      });
+      continue;
+    }
+
+    if (isHumanProtected(existing)) {
+      preservedHumanCount += 1;
+      diffs.push({
+        action: 'preserve_human',
+        sectionTitle: existing.sectionTitle,
+        rawNumber: existing.rawNumber,
+        summary: '已保留人工修改/确认内容，未覆盖',
+      });
+      continue;
+    }
+
+    const existingHasIssues =
+      existing.issues.some((i) => /选项|串题|配图|异常|截断/.test(i)) ||
+      (existing.type === 'single_choice' && existing.options.length < 2) ||
+      (existing.needsImage && existing.mediaItems.length === 0);
+
+    if (params?.onlyAnomalous && !existingHasIssues) continue;
+
+    const improved =
+      cand.options.length > existing.options.length ||
+      ((cand.preboundMedia?.length || 0) > 0 && existing.mediaItems.length === 0) ||
+      existingHasIssues;
+
+    if (improved) {
+      toUpdate.push({ existing, next: cand });
+      diffs.push({
+        action: 'update',
+        sectionTitle: cand.sectionTitle,
+        rawNumber: cand.rawNumber,
+        summary: `优化识别结构（选项 ${existing.options.length}→${cand.options.length}，配图 ${existing.mediaItems.length}→${
+          cand.preboundMedia?.length || existing.mediaItems.length
+        }）`,
+      });
+    }
+  }
+
+  if (!params?.previewOnly) {
+    let sortMax = existingItems.reduce((m, i) => Math.max(m, i.sortOrder), -1) + 1;
+    if (toInsert.length > 0) {
+      await insertExtractedDraftItems({
+        jobId,
+        courseId,
+        contributorUserId: String(jobRow.contributor_user_id),
+        examYear: String(jobRow.exam_year || ''),
+        paperName: String(jobRow.paper_name || ''),
+        sourceFileId: primaryFileId,
+        availableMedia: allMedia,
+        rawItems: toInsert,
+        startSortOrder: sortMax,
+      });
+      sortMax += toInsert.length;
+    }
+    for (const pair of toUpdate) {
+      const preMedia: ImportMediaRef[] =
+        pair.existing.mediaItems.length > 0
+          ? pair.existing.mediaItems
+          : (pair.next.preboundMedia || []).map((pm, i) => ({
+              id: uid(),
+              url: pm.url,
+              role: pm.role || 'stem',
+              sortOrder: i,
+              caption: pm.caption,
+              pageNumber: pm.pageNumber,
+              bbox: pm.bbox,
+              materialMediaId: pm.materialMediaId,
+              sourceKind: 'original',
+            }));
+      updateImportItemForUser(user, pair.existing.id, {
+        stem: pair.next.stem,
+        options: pair.next.options,
+        subQuestions: pair.next.subQuestions.length > 0 ? pair.next.subQuestions : pair.existing.subQuestions,
+        mediaItems: preMedia,
+        needsImage: preMedia.length > 0 ? false : pair.existing.needsImage,
+        saveMode: 'manual',
+      });
+    }
+    recomputeJobStats(jobId);
+  }
+
+  const latestRow = db.prepare('SELECT * FROM question_import_jobs WHERE id = ?').get(jobId) as Record<string, unknown>;
+  return {
+    previewOnly: Boolean(params?.previewOnly),
+    addedCount: toInsert.length,
+    updatedCount: toUpdate.length,
+    preservedHumanCount,
+    diffs,
+    job: serializeImportJob(latestRow),
+  };
 }

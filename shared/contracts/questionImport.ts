@@ -138,11 +138,51 @@ export interface ImportExtractionMeta {
   suspectedRecognitionError?: boolean;
   /** Original AI-predicted type preserved for audit even after human correction */
   originalAiType?: QuestionType;
+  /** All source pages covered by a cross-page merged question (e.g. [1, 2]) */
+  sourcePages?: number[];
+  /** True when the question spans across a page break and was merged */
+  crossPageMerged?: boolean;
+  /** True when stem/options contain another question number, section header, or second option sequence */
+  suspectedQuestionMerge?: boolean;
+  /** Deterministic auto-repair audit notes (preserving raw original extraction) */
+  autoRepairNotes?: string[];
+  rawOriginalStem?: string;
+  rawOriginalOptions?: string[];
   /** Explicit human confirmation audit (never auto-stamped by plain autosave) */
   humanConfirmedType?: boolean;
   humanConfirmedRecognition?: boolean;
   humanConfirmedAt?: string;
   humanConfirmedByUserId?: string;
+}
+
+export interface ImportPaperAnomaly {
+  kind: 'missing_number' | 'duplicate_number' | 'option_anomaly' | 'missing_image' | 'cross_page' | 'suspected_merge' | 'truncated_ai';
+  sectionTitle: string;
+  rawNumber?: string;
+  itemId?: string;
+  pageNo?: number | null;
+  bbox?: ImportNormalizedBbox | null;
+  message: string;
+}
+
+export interface ImportSectionOverview {
+  sectionTitle: string;
+  expectedCount: number;
+  extractedCount: number;
+  completeCount: number;
+  missingNumbers: string[];
+  duplicateNumbers: string[];
+  optionAnomalyCount: number;
+  missingImageCount: number;
+  crossPageCount: number;
+  suspectedMergeCount: number;
+}
+
+export interface ImportPaperOverview {
+  totalExpected: number;
+  totalExtracted: number;
+  sections: ImportSectionOverview[];
+  anomalies: ImportPaperAnomaly[];
 }
 
 export interface ImportRecognitionSummary {
@@ -300,10 +340,24 @@ export interface ImportBatchStats {
   completedCount?: number;
   rejectedCount: number;
   missingNumbers: string[];
+  paperOverview?: ImportPaperOverview;
 }
 
 export interface ImportJobProgress {
-  phase: 'idle' | 'parsing_files' | 'extracting' | 'enriching' | 'deduping' | 'done' | 'paused' | 'failed';
+  phase:
+    | 'idle'
+    | 'parsing_files'
+    | 'indexing'
+    | 'extracting'
+    | 'cropping_media'
+    | 'validating'
+    | 'repairing'
+    | 'enriching'
+    | 'deduping'
+    | 'done'
+    | 'paused'
+    | 'failed';
+  phaseLabel?: string;
   totalChunks: number;
   completedChunks: number;
   currentPage: number;
