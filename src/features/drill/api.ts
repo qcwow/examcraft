@@ -74,6 +74,36 @@ export const drillApi = {
     api.post<{ questions: Question[] }>(`/api/questions/course/${courseId}/generate`, payload),
   gradeAnswer: (questionId: string, payload: Record<string, unknown>) =>
     api.post<GradeResult>(`/api/questions/${questionId}/grade`, payload),
+  explainGrade: (
+    questionId: string,
+    payload: { examItemId?: string; userAnswer?: string; earnedScore?: number | null; maxScore?: number }
+  ) =>
+    api.post<{ explanationMarkdown: string; provider: string; model: string }>(
+      `/api/questions/${questionId}/explain-grade`,
+      payload
+    ),
+  appealGrade: (
+    questionId: string,
+    payload: {
+      examId?: string | null;
+      examItemId?: string | null;
+      appealType: 'verify_reference_answer' | 'review_my_score';
+      force?: boolean;
+    }
+  ) =>
+    api.post<import('../../../shared/contracts/grading').GradeAppealRecord>(
+      `/api/questions/${questionId}/grade-appeal`,
+      payload
+    ),
+  listAppeals: (questionId: string, examItemId?: string) =>
+    api.get<{ appeals: import('../../../shared/contracts/grading').GradeAppealRecord[] }>(
+      `/api/questions/${questionId}/grade-appeals${examItemId ? `?examItemId=${encodeURIComponent(examItemId)}` : ''}`
+    ),
+  applyAppeal: (appealId: string) =>
+    api.post<{
+      appeal: import('../../../shared/contracts/grading').GradeAppealRecord;
+      examSummary: { earnedScore: number; totalScore: number; pendingCount: number; status: string };
+    }>(`/api/questions/grade-appeals/${appealId}/apply`, {}),
   manualGrade: (
     questionId: string,
     payload: { examItemId?: string; earnedScore: number; maxScore: number; comment?: string }

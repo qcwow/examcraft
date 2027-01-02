@@ -7,19 +7,39 @@ export {
 } from './question.repository.ts';
 export {
   normalizeObjectiveAnswer,
+  isObjectiveQuestionType,
+  classifyGradingBucket,
   gradeSingleAnswer,
   gradeDrillQuestion,
   manualGradeQuestion,
+  generateOnDemandGradeExplanation,
   updateKnowledgePointStats,
 } from './grading.service.ts';
 export {
+  evaluateCalculationLocally,
+  evaluateSafeMathExpression,
+  parseCalcValue,
+} from './calculationGrader.service.ts';
+export {
+  tryLocalTextExactOrMultiBlankGrade,
+  hasPolarityOrNumericConflict,
+} from './shortAnswerGrader.service.ts';
+export {
   gradeHandwritingTwoStage,
+  gradeHandwritingSinglePass,
+  gradeHandwritingAdaptive,
+  shouldUseSinglePassVision,
   inspectImageDataUrl,
   selectHandwritingThinkingProfile,
   resolveHandwritingVisionTarget,
   listHandwritingGradingTracesForUser,
   linkHandwritingTraceToAttempt,
 } from './handwritingGrading.service.ts';
+export {
+  runBlindGradeAppealForUser,
+  applyGradeAppealRevisionForUser,
+  listGradeAppealsForUser,
+} from './gradeAppeal.service.ts';
 export {
   listQuestionsForUser,
   generateTargetedQuestions,

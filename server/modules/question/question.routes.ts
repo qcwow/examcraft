@@ -1,7 +1,12 @@
 import { Router } from 'express';
 import { getReqUserId, requireAdmin } from '../../shared/authContext.ts';
 import { requireAuthUser } from '../../services/permissions.ts';
-import { gradeDrillQuestion, manualGradeQuestion } from './grading.service.ts';
+import { generateOnDemandGradeExplanation, gradeDrillQuestion, manualGradeQuestion } from './grading.service.ts';
+import {
+  applyGradeAppealRevisionForUser,
+  listGradeAppealsForUser,
+  runBlindGradeAppealForUser,
+} from './gradeAppeal.service.ts';
 import {
   getDrillHistoryForUser,
   getDrillSessionStateForUser,
@@ -418,6 +423,63 @@ router.put('/:id/verify', requireAdmin, async (req, res, next) => {
   try {
     const updated = await verifyQuestionByAdmin(req.params.id, req.body as Record<string, unknown>);
     res.json(updated);
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/grade-appeals/:appealId/apply', (req, res, next) => {
+  try {
+    const user = requireAuthUser(req);
+    res.json(applyGradeAppealRevisionForUser(user, req.params.appealId));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/:id/explain-grade', async (req, res, next) => {
+  try {
+    const user = requireAuthUser(req);
+    const body = (req.body || {}) as Record<string, unknown>;
+    res.json(
+      await generateOnDemandGradeExplanation(user, {
+        questionId: req.params.id,
+        examItemId: typeof body.examItemId === 'string' ? body.examItemId : undefined,
+        userAnswer: typeof body.userAnswer === 'string' ? body.userAnswer : undefined,
+        earnedScore: typeof body.earnedScore === 'number' ? body.earnedScore : undefined,
+        maxScore: typeof body.maxScore === 'number' ? body.maxScore : undefined,
+      })
+    );
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/:id/grade-appeal', async (req, res, next) => {
+  try {
+    const user = requireAuthUser(req);
+    const body = (req.body || {}) as Record<string, unknown>;
+    const appealType =
+      body.appealType === 'verify_reference_answer' ? 'verify_reference_answer' : 'review_my_score';
+    res.json(
+      await runBlindGradeAppealForUser(user, {
+        questionId: req.params.id,
+        examId: typeof body.examId === 'string' ? body.examId : null,
+        examItemId: typeof body.examItemId === 'string' ? body.examItemId : null,
+        appealType,
+        force: body.force === true,
+      })
+    );
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/:id/grade-appeals', (req, res, next) => {
+  try {
+    const user = requireAuthUser(req);
+    const examItemId = typeof req.query.examItemId === 'string' ? req.query.examItemId : undefined;
+    res.json({ appeals: listGradeAppealsForUser(user.id, { questionId: req.params.id, examItemId }) });
   } catch (err) {
     next(err);
   }

@@ -800,7 +800,9 @@ export function updateDrillExamItemRow(params: {
     SET user_answer = ?, is_correct = ?, earned_score = ?,
         ai_feedback_markdown = ?, rubric_breakdown_json = ?, knowledge_review_markdown = ?,
         grading_status = ?, grading_error = ?, sub_scores_json = ?,
-        user_image_data = ?, user_diagram_code = ?
+        user_image_data = ?, user_diagram_code = ?,
+        grading_tier = ?, grading_duration_ms = ?, grading_basis_json = ?,
+        original_earned_score = COALESCE(original_earned_score, ?)
     WHERE id = ?
   `).run(
     params.serializedAnswer,
@@ -814,6 +816,10 @@ export function updateDrillExamItemRow(params: {
     JSON.stringify(params.result.subScores || []),
     params.userImageData,
     params.userDiagramCode,
+    params.result.gradingTier || '',
+    params.result.gradingDurationMs ?? null,
+    JSON.stringify(params.result.gradingBasis || {}),
+    params.result.earnedScore,
     params.examItemId
   );
 }
@@ -854,9 +860,10 @@ export function insertDrillExamAndItem(params: {
     INSERT INTO exam_items (
       id, exam_id, question_id, idx, max_score, user_answer, is_correct, earned_score,
       ai_feedback_markdown, rubric_breakdown_json, knowledge_review_markdown,
-      flagged, mastered_mistake, grading_status, grading_error, sub_scores_json, user_image_data, user_diagram_code
+      flagged, mastered_mistake, grading_status, grading_error, sub_scores_json, user_image_data, user_diagram_code,
+      grading_tier, grading_duration_ms, grading_basis_json, original_earned_score
     )
-    VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     params.examItemId,
     params.examId,
@@ -872,6 +879,10 @@ export function insertDrillExamAndItem(params: {
     params.result.gradingError || '',
     JSON.stringify(params.result.subScores || []),
     params.userImageData,
-    params.userDiagramCode
+    params.userDiagramCode,
+    params.result.gradingTier || '',
+    params.result.gradingDurationMs ?? null,
+    JSON.stringify(params.result.gradingBasis || {}),
+    params.result.earnedScore
   );
 }

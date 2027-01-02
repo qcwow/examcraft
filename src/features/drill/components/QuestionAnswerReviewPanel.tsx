@@ -11,6 +11,7 @@ import {
   MessageSquareText,
   NotebookPen,
   RefreshCw,
+  Scale,
   Sparkles,
   XCircle,
 } from 'lucide-react';
@@ -21,6 +22,8 @@ import { QuestionMedia } from '../../../shared/components/QuestionMedia';
 import { QuestionVerifyBar } from '../../../components/QuestionVerifyBar';
 import { MaterialSubScoresView } from '../../../components/MaterialAnalysisSection';
 import { emitPersonalNoteChanged, personalNotesApi } from '../../notes';
+import { drillApi } from '../api';
+import { GradeAppealModal } from '../../exam/components/GradeAppealModal';
 
 export interface QuestionAnswerReviewPanelProps {
   mode: 'normal' | 'skim';
@@ -44,6 +47,7 @@ export interface QuestionAnswerReviewPanelProps {
   onGenerateVariant?: () => void;
   creatingVariant?: boolean;
   formatAttemptTime?: (iso?: string) => string;
+  onAppealRevisionApplied?: (updated: { earnedScore: number; isCorrect: boolean }) => void;
 }
 
 export const QuestionAnswerReviewPanel: React.FC<QuestionAnswerReviewPanelProps> = ({
@@ -66,12 +70,34 @@ export const QuestionAnswerReviewPanel: React.FC<QuestionAnswerReviewPanelProps>
   onGenerateVariant,
   creatingVariant = false,
   formatAttemptTime,
+  onAppealRevisionApplied,
 }) => {
   const isSkim = mode === 'skim';
   const [savingExplanationToNote, setSavingExplanationToNote] = useState(false);
   const [savedExplanationOk, setSavedExplanationOk] = useState(false);
+  const [appealOpen, setAppealOpen] = useState(false);
+  const [loadingDetailExplain, setLoadingDetailExplain] = useState(false);
+  const [onDemandDetail, setOnDemandDetail] = useState('');
   const standardAnswer = question.answer || gradeResult?.standardAnswer || '（本题暂未录入标准答案）';
-  const explanation = question.explanation || gradeResult?.explanation || '';
+  const explanation = onDemandDetail || question.explanation || gradeResult?.explanation || '';
+
+  const handleGenerateOnDemandDetail = async () => {
+    if (loadingDetailExplain) return;
+    setLoadingDetailExplain(true);
+    try {
+      const res = await drillApi.explainGrade(question.id, {
+        examItemId: gradeResult?.examItemId,
+        userAnswer,
+        earnedScore: gradeResult?.earnedScore,
+        maxScore: gradeResult?.maxScore ?? defaultMaxScore,
+      });
+      setOnDemandDetail(res.explanationMarkdown);
+    } catch {
+      // non-fatal
+    } finally {
+      setLoadingDetailExplain(false);
+    }
+  };
 
   const handleSaveExplanationToNote = async () => {
     if (savingExplanationToNote) return;
@@ -215,7 +241,18 @@ export const QuestionAnswerReviewPanel: React.FC<QuestionAnswerReviewPanelProps>
                 </>
               )}
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {gradeResult.gradingBasis?.methodLabel && (
+                <span
+                  data-testid="drill-grading-tier-badge"
+                  className="rounded-full bg-white border border-slate-200 px-2.5 py-0.5 text-[11px] font-semibold text-slate-600"
+                >
+                  {gradeResult.gradingBasis.methodLabel}
+                  {gradeResult.gradingDurationMs !== undefined
+                    ? ` · ${gradeResult.gradingDurationMs < 1000 ? `${gradeResult.gradingDurationMs}ms` : `${(gradeResult.gradingDurationMs / 1000).toFixed(1)}s`}`
+                    : ''}
+                </span>
+              )}
               {gradeResult.attemptedAt && formatAttemptTime && (
                 <span className="text-[11px] text-slate-500">提交时间：{formatAttemptTime(gradeResult.attemptedAt)}</span>
               )}
@@ -473,6 +510,19 @@ export const QuestionAnswerReviewPanel: React.FC<QuestionAnswerReviewPanelProps>
           />
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
+          {!isSkim && gradeResult && (
+            <button
+              type="button"
+              data-testid="drill-grade-appeal-btn"
+              onClick={() => setAppealOpen(true)}
+              className={`inline-flex items-center gap-1 rounded-xl border border-amber-300 bg-amber-50 ${
+                compact ? 'px-2.5 py-1.5' : 'px-3 py-2'
+              } text-xs font-bold text-amber-800 hover:bg-amber-100 whitespace-nowrap shrink-0`}
+              title="对本题参考答案或评分有异议？发起独立 AI 盲审"
+            >
+              <Scale className="h-3.5 w-3.5" /> 对评分有异议
+            </button>
+          )}
           {onGenerateVariant && (
             <button
               type="button"
@@ -547,12 +597,48 @@ export const QuestionAnswerReviewPanel: React.FC<QuestionAnswerReviewPanelProps>
             ))}
           </div>
         )}
-        {gradeResult?.knowledgeReviewMarkdown ? (
-          <RichContent content={gradeResult.knowledgeReviewMarkdown} className="text-xs" />
+        {gradeResult?.knowledgeReviewMarkdown || onDemandDetail ? (
+          <RichContent content={onDemandDetail || gradeResult?.knowledgeReviewMarkdown || ''} className="text-xs" />
+        ) : !isSkim && gradeResult?.canGenerateDetail ? (
+          <div className="pt-1">
+            <button
+              type="button"
+              onClick={() => void handleGenerateOnDemandDetail()}
+              disabled={loadingDetailExplain}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-white px-3 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-50 disabled:opacity-50"
+            >
+              {loadingDetailExplain ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+              按需生成详细讲解与避坑指南
+            </button>
+          </div>
         ) : question.sourceBasis ? (
           <div className="text-xs text-indigo-900/80">来源依据：{question.sourceBasis}</div>
         ) : null}
       </div>
+
+      {appealOpen && gradeResult && (
+        <GradeAppealModal
+          open={appealOpen}
+          onClose={() => setAppealOpen(false)}
+          questionId={question.id}
+          questionLabel="当前练习题"
+          examId={gradeResult.examId || null}
+          examItemId={gradeResult.examItemId || null}
+          currentScore={gradeResult.earnedScore}
+          originalScore={gradeResult.earnedScore}
+          maxScore={effectiveMax}
+          isObjective={isSimpleObjective}
+          onRevisionApplied={({ appeal }) => {
+            if (appeal.suggestedScore !== null && onAppealRevisionApplied) {
+              const threshold = Math.round(effectiveMax * 0.6 * 2) / 2;
+              onAppealRevisionApplied({
+                earnedScore: appeal.suggestedScore,
+                isCorrect: appeal.suggestedScore >= threshold,
+              });
+            }
+          }}
+        />
+      )}
     </div>
   );
 };

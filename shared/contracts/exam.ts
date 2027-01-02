@@ -1,7 +1,8 @@
-import type { GradingStatus, RubricPointResult, SubScoreResult } from './grading.ts';
+import type { GradeAppealRecord, GradingBasis, GradingStatus, GradingTier, RubricPointResult, SubScoreResult } from './grading.ts';
 import type { Question } from './question.ts';
 
 export type ExamStatus = 'in_progress' | 'submitted' | 'partially_graded' | 'graded';
+export type ExamSummaryStatus = 'idle' | 'generating' | 'completed' | 'failed';
 export type ExamTimingMode = 'timed' | 'untimed';
 export type ExamGradingJobStatus = 'idle' | 'running' | 'recovering' | 'completed' | 'needs_manual_review';
 export type ExamPaperKind = 'past_exam' | 'ai_fresh' | 'bank_only' | 'hybrid' | 'user_shared';
@@ -144,17 +145,37 @@ export interface PastPaperOriginalFileInfo {
   pageCount: number;
 }
 
+export interface ExamGradingStageProgress {
+  total: number;
+  completed: number;
+  pending: number;
+  failed: number;
+  retrying: number;
+}
+
 export interface ExamGradingProgress {
   totalItems: number;
   gradedItems: number;
   pendingItems: number;
   remainingItems: number;
+  failedItems?: number;
+  retryingItems?: number;
   jobStatus: ExamGradingJobStatus;
   retryCount: number;
   maxRetries: number;
   lastError: string;
   startedAt: string | null;
   heartbeatAt: string | null;
+  elapsedMs?: number;
+  currentStage?: string;
+  confirmedScore?: number;
+  pendingMaxScore?: number;
+  stages?: {
+    objective: ExamGradingStageProgress;
+    shortAnswer: ExamGradingStageProgress;
+    calculation: ExamGradingStageProgress;
+    vision: ExamGradingStageProgress;
+  };
 }
 
 export interface ExamListItem {
@@ -540,6 +561,12 @@ export interface ExamItemDetail {
   aiFeedbackMarkdown: string;
   rubricBreakdown: RubricPointResult[];
   knowledgeReviewMarkdown: string;
+  gradingTier?: GradingTier | '';
+  gradingDurationMs?: number | null;
+  gradingBasis?: GradingBasis | null;
+  originalEarnedScore?: number | null;
+  appealRevisionCount?: number;
+  latestAppeal?: GradeAppealRecord | null;
   flagged: boolean;
   masteredMistake: boolean;
   question: Question;
@@ -583,7 +610,11 @@ export interface ExamDetail {
   draftVersion?: number;
   draftUpdatedAt?: string;
   pendingGradeCount?: number;
+  confirmedScore?: number;
+  pendingMaxScore?: number;
   gradingProgress?: ExamGradingProgress;
+  summaryStatus?: ExamSummaryStatus;
+  summaryError?: string;
   aiSummaryMarkdown: string;
   startedAt: string;
   submittedAt: string | null;

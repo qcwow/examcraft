@@ -27,6 +27,8 @@ import {
   History,
   Lock,
   ListChecks,
+  RefreshCw,
+  Scale,
   X,
 } from 'lucide-react';
 import { setOverlayDrawerActive } from '../shared/hooks/useResponsiveLayout';
@@ -34,6 +36,8 @@ import {
   examApi,
   examDraftStorage,
   ExamAutoSaveCoordinator,
+  ExamGradingProgressCard,
+  GradeAppealModal,
   getTemplatePaperKindMeta,
   invalidatePastPaperListCache,
   mergeExamSnapshotsThreeWay,
@@ -48,6 +52,7 @@ import {
   type MockPreflightResult,
   type ExamPublishPreflightResult,
 } from '../features/exam';
+import { drillApi } from '../features/drill';
 import {
   QUESTION_TYPE_META,
   type Course,
@@ -171,6 +176,19 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
   } | null>(null);
   const [focusedExamItemIdx, setFocusedExamItemIdx] = useState<number | null>(null);
   const [examSheetDrawerOpen, setExamSheetDrawerOpen] = useState(false);
+  const [retryingSummary, setRetryingSummary] = useState(false);
+  const [explainingItems, setExplainingItems] = useState<Record<string, boolean>>({});
+  const [onDemandExplanations, setOnDemandExplanations] = useState<Record<string, string>>({});
+  const [appealTarget, setAppealTarget] = useState<{
+    questionId: string;
+    questionLabel: string;
+    examId: string;
+    examItemId: string;
+    currentScore: number | null;
+    originalScore: number | null;
+    maxScore: number;
+    isObjective: boolean;
+  } | null>(null);
   const liftedHwExportMapRef = useRef<Map<string, Set<string>>>(new Map());
 
   useEffect(() => {
@@ -428,40 +446,76 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
     }
   }, [initialExamId]);
 
-  // Auto-poll server grading progress while exam is in `submitted` state (survives page refresh cleanly!)
+  // Lightweight background polling ONLY while decoupled post-exam AI diagnostic summary is generating
   useEffect(() => {
-    if (!activeExam || activeExam.status !== 'submitted') return;
+    if (!activeExam || (activeExam.status !== 'graded' && activeExam.status !== 'partially_graded')) return;
+    if (activeExam.summaryStatus !== 'generating') return;
     let cancelled = false;
     const examId = activeExam.id;
-    const poll = async () => {
+    const pollSummary = async () => {
       try {
-        const fresh = await examApi.getDetail(examId);
+        const snap = await examApi.getGradingStatus(examId);
         if (cancelled) return;
-        setActiveExam(fresh);
-        if (fresh.status !== 'submitted') {
-          rememberActiveExam(null);
-          const snap = extractServerSnapshot(fresh);
-          setLocalAnswers(snap.answers);
-          setPhotos(snap.photos);
-          setLocalFlags(snap.flags);
-          latestAnswersRef.current = snap.answers;
-          latestPhotosRef.current = snap.photos;
-          latestFlagsRef.current = snap.flags;
-          loadExams();
-          onRefreshCourse();
-        }
+        setActiveExam((prev) =>
+          prev && prev.id === examId
+            ? {
+                ...prev,
+                summaryStatus: snap.summaryStatus,
+                summaryError: snap.summaryError,
+                aiSummaryMarkdown: snap.aiSummaryMarkdown ?? prev.aiSummaryMarkdown,
+              }
+            : prev
+        );
       } catch {
-        // transient network hiccup — next interval retries cleanly
+        // non-fatal
       }
     };
-    const timer = window.setInterval(() => {
-      void poll();
-    }, 2500);
+    const timer = window.setInterval(() => void pollSummary(), 2000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [activeExam?.id, activeExam?.status]);
+  }, [activeExam?.id, activeExam?.status, activeExam?.summaryStatus]);
+
+  const handleRetrySummary = async () => {
+    if (!activeExam || retryingSummary) return;
+    setRetryingSummary(true);
+    try {
+      const snap = await examApi.retrySummary(activeExam.id);
+      setActiveExam((prev) =>
+        prev
+          ? {
+              ...prev,
+              summaryStatus: snap.summaryStatus,
+              summaryError: snap.summaryError,
+              aiSummaryMarkdown: snap.aiSummaryMarkdown ?? prev.aiSummaryMarkdown,
+            }
+          : prev
+      );
+    } catch (err) {
+      setError((err as Error).message || '重试生成考后诊断报告失败');
+    } finally {
+      setRetryingSummary(false);
+    }
+  };
+
+  const handleGenerateItemExplanation = async (item: ExamDetail['items'][number]) => {
+    if (explainingItems[item.id]) return;
+    setExplainingItems((p) => ({ ...p, [item.id]: true }));
+    try {
+      const res = await drillApi.explainGrade(item.questionId, {
+        examItemId: item.id,
+        userAnswer: item.userAnswer,
+        earnedScore: item.earnedScore,
+        maxScore: item.maxScore,
+      });
+      setOnDemandExplanations((p) => ({ ...p, [item.id]: res.explanationMarkdown }));
+    } catch (err) {
+      setError((err as Error).message || '按需生成详细解析失败');
+    } finally {
+      setExplainingItems((p) => ({ ...p, [item.id]: false }));
+    }
+  };
 
   // Drift-free countdown anchored to server `expiresAtMs` (survives background tabs & sleep)
   useEffect(() => {
@@ -1338,46 +1392,47 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
           </div>
         )}
 
-        {/* Submitted Read-Only Grading Progress Banner */}
+        {/* Submitted Read-Only Real-Time Grading Progress Card (SSE + Polling Fallback) */}
         {isSubmitted && (
-          <div className="rounded-2xl border border-indigo-200 bg-gradient-to-r from-indigo-50 via-white to-violet-50 p-5 space-y-3 shadow-xs">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5">
-                <Loader2 className="h-5 w-5 animate-spin text-indigo-600 shrink-0" />
-                <div>
-                  <h3 className="text-sm font-bold text-slate-900">
-                    {activeExam.gradingProgress?.jobStatus === 'recovering'
-                      ? `检测到阅卷中断，服务端正在自动恢复第 ${activeExam.gradingProgress.retryCount}/${activeExam.gradingProgress.maxRetries} 次阅卷（只读模式）`
-                      : '试卷已锁定交卷，AI 正在逐题阅卷与生成考情诊断（只读模式）'}
-                  </h3>
-                  <p className="text-xs text-slate-600 mt-0.5">
-                    页面每 2.5 秒自动同步最新阅卷进度；已批改题目不会重复扣费或重复计分，刷新页面也会自动恢复当前状态。
-                  </p>
-                </div>
-              </div>
-              <span className="rounded-xl bg-white border border-indigo-200 px-3.5 py-1.5 text-xs font-extrabold text-indigo-700">
-                已阅 {gradedItemCount} / {activeExam.items.length} 题
-              </span>
-            </div>
-            {activeExam.gradingProgress?.lastError && (
-              <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
-                当前恢复状态说明：{activeExam.gradingProgress.lastError}
-              </div>
-            )}
-            <div className="h-2 w-full overflow-hidden rounded-full bg-indigo-100">
-              <div
-                className="h-full rounded-full bg-indigo-600 transition-all duration-500"
-                style={{
-                  width: `${Math.max(8, Math.round((gradedItemCount / Math.max(1, activeExam.items.length)) * 100))}%`,
-                }}
-              />
-            </div>
-          </div>
+          <ExamGradingProgressCard
+            exam={activeExam}
+            onStatusUpdate={(snap) => {
+              setActiveExam((prev) =>
+                prev && prev.id === activeExam.id
+                  ? {
+                      ...prev,
+                      status: snap.status,
+                      earnedScore: snap.earnedScore ?? prev.earnedScore,
+                      confirmedScore: snap.confirmedScore,
+                      pendingMaxScore: snap.pendingMaxScore,
+                      pendingGradeCount: snap.pendingGradeCount,
+                      summaryStatus: snap.summaryStatus,
+                      summaryError: snap.summaryError,
+                      aiSummaryMarkdown: snap.aiSummaryMarkdown ?? prev.aiSummaryMarkdown,
+                      gradingProgress: snap.gradingProgress,
+                    }
+                  : prev
+              );
+            }}
+            onGradingSettled={() => {
+              rememberActiveExam(null);
+              void openExam(activeExam.id);
+              loadExams();
+              onRefreshCourse();
+            }}
+            onBackToList={() => {
+              setActiveExam(null);
+              loadExams();
+            }}
+          />
         )}
 
-        {/* Graded Summary Banner */}
+        {/* Graded Summary Banner (Scores immediately visible; AI Diagnostic Report decoupled in background!) */}
         {isGraded && (
-          <div className="rounded-2xl border border-indigo-200 bg-gradient-to-br from-indigo-50 via-white to-emerald-50/50 p-6 space-y-4">
+          <div
+            data-testid="exam-graded-summary-banner"
+            className="rounded-2xl border border-indigo-200 bg-gradient-to-br from-indigo-50 via-white to-emerald-50/50 p-6 space-y-4"
+          >
             {activeExam.gradingProgress?.jobStatus === 'needs_manual_review' && activeExam.gradingProgress.lastError && (
               <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs text-amber-900">
                 <strong>阅卷恢复提示：</strong>
@@ -1387,7 +1442,9 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-indigo-100 pb-4">
               <div>
                 <div className="text-xs font-semibold text-indigo-600">
-                  {pendingCount > 0 ? `部分已批改（尚有 ${pendingCount} 题待批改，未计 0 分）` : '全卷阅卷已完成'}
+                  {pendingCount > 0
+                    ? `已确认得分 ${activeExam.confirmedScore ?? activeExam.earnedScore ?? 0} 分（尚有 ${pendingCount} 题 / ${activeExam.pendingMaxScore ?? 0} 分待批改，未计 0 分）`
+                    : '全卷阅卷已完成 · 成绩已实时统计'}
                 </div>
                 <h3 className="text-xl font-bold text-slate-900 mt-0.5">{activeExam.title}</h3>
               </div>
@@ -1403,20 +1460,52 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
                   </button>
                 )}
                 <div className="flex items-baseline gap-1.5 rounded-2xl bg-white border border-indigo-100 px-5 py-3 shadow-xs">
-                  <span className="text-3xl font-extrabold text-indigo-600">{activeExam.earnedScore ?? 0}</span>
+                  <span className="text-3xl font-extrabold text-indigo-600 tabular-nums">{activeExam.earnedScore ?? 0}</span>
                   <span className="text-sm font-medium text-slate-400">/ {activeExam.totalScore} 分</span>
-                  <span className="ml-2 rounded-full bg-indigo-100 px-2.5 py-0.5 text-xs font-bold text-indigo-700">
+                  <span className="ml-2 rounded-full bg-indigo-100 px-2.5 py-0.5 text-xs font-bold text-indigo-700 tabular-nums">
                     {Math.round(((activeExam.earnedScore || 0) / Math.max(1, activeExam.totalScore)) * 100)}%
                   </span>
                 </div>
               </div>
             </div>
-            {activeExam.aiSummaryMarkdown && (
-              <div>
-                <div className="text-xs font-bold text-slate-500 mb-2">考后诊断与提分处方</div>
-                <RichContent content={activeExam.aiSummaryMarkdown} className="text-sm" />
+
+            {/* Decoupled Post-Exam AI Diagnostic Report Section */}
+            <div data-testid="exam-diagnostic-report-section" className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-bold text-slate-600">
+                  <span>考后诊断与提分处方</span>
+                  {activeExam.summaryStatus === 'generating' && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-indigo-100 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-700">
+                      <Loader2 className="h-3 w-3 animate-spin" /> 后台生成中（不影响查阅成绩）
+                    </span>
+                  )}
+                  {activeExam.summaryStatus === 'failed' && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800">
+                      生成失败（不影响成绩）
+                    </span>
+                  )}
+                </div>
+                {activeExam.summaryStatus === 'failed' && (
+                  <button
+                    type="button"
+                    onClick={() => void handleRetrySummary()}
+                    disabled={retryingSummary}
+                    className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-white px-2.5 py-1 text-xs font-semibold text-indigo-700 hover:bg-indigo-50 disabled:opacity-50"
+                  >
+                    {retryingSummary ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
+                    重试生成诊断报告
+                  </button>
+                )}
               </div>
-            )}
+              {activeExam.summaryStatus === 'failed' && activeExam.summaryError && (
+                <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs text-amber-800">
+                  {activeExam.summaryError}
+                </div>
+              )}
+              {activeExam.aiSummaryMarkdown && (
+                <RichContent content={activeExam.aiSummaryMarkdown} className="text-sm" />
+              )}
+            </div>
           </div>
         )}
 
@@ -1774,7 +1863,27 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
 
                       {item.aiFeedbackMarkdown && (
                         <div>
-                          <div className="text-xs font-bold text-indigo-700 mb-1">阅卷点评</div>
+                          <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                            <div className="text-xs font-bold text-indigo-700">阅卷点评</div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {item.gradingBasis?.methodLabel && (
+                                <span
+                                  data-testid="item-grading-tier-badge"
+                                  className="rounded-full bg-white border border-slate-200 px-2 py-0.5 text-[10px] font-semibold text-slate-600"
+                                >
+                                  {item.gradingBasis.methodLabel}
+                                  {item.gradingDurationMs !== null && item.gradingDurationMs !== undefined
+                                    ? ` · ${item.gradingDurationMs < 1000 ? `${item.gradingDurationMs}ms` : `${(item.gradingDurationMs / 1000).toFixed(1)}s`}`
+                                    : ''}
+                                </span>
+                              )}
+                              {(item.appealRevisionCount || 0) > 0 && item.originalEarnedScore !== null && item.originalEarnedScore !== undefined && (
+                                <span className="rounded-full bg-emerald-100 border border-emerald-200 px-2 py-0.5 text-[10px] font-bold text-emerald-700">
+                                  盲审修订（原 {item.originalEarnedScore} → {item.earnedScore} 分）
+                                </span>
+                              )}
+                            </div>
+                          </div>
                           <RichContent content={item.aiFeedbackMarkdown} className="text-xs" />
                         </div>
                       )}
@@ -1802,13 +1911,32 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
                         <ReferenceDiagram key={q.id} question={q} />
                       </div>
 
-                      {(item.knowledgeReviewMarkdown || q.explanation) && (
+                      {(item.knowledgeReviewMarkdown || q.explanation || onDemandExplanations[item.id]) ? (
                         <div className="border-t border-slate-200 pt-2.5">
                           <div className="text-xs font-bold text-slate-600 mb-1">解析与知识点回顾</div>
-                          <RichContent content={q.explanation || item.knowledgeReviewMarkdown || ''} className="text-xs" />
+                          <RichContent
+                            content={onDemandExplanations[item.id] || q.explanation || item.knowledgeReviewMarkdown || ''}
+                            className="text-xs"
+                          />
                           <QuestionMedia media={q.media} role="explanation" />
                         </div>
-                      )}
+                      ) : item.gradingBasis?.canGenerateDetail ? (
+                        <div className="border-t border-slate-200 pt-2.5">
+                          <button
+                            type="button"
+                            onClick={() => void handleGenerateItemExplanation(item)}
+                            disabled={explainingItems[item.id]}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-white px-3 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-50 disabled:opacity-50"
+                          >
+                            {explainingItems[item.id] ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Sparkles className="h-3.5 w-3.5" />
+                            )}
+                            按需生成详细解题讲解
+                          </button>
+                        </div>
+                      ) : null}
 
                       <div className="pt-1 flex flex-wrap items-center justify-between gap-2">
                         <div className="flex-1 min-w-[260px]">
@@ -1841,20 +1969,42 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
                             }}
                           />
                         </div>
-                        <button
-                          type="button"
-                          data-testid="mock-ask-teacher-btn"
-                          onClick={() =>
-                            openTeacher({
-                              targetQuestionId: item.questionId,
-                              pageContextOverride: buildContextForMockQuestion(item.questionId) || undefined,
-                            })
-                          }
-                          className="no-print inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-2 text-xs font-bold text-white hover:bg-indigo-700 whitespace-nowrap shrink-0"
-                          title="唤起 AI 私人老师精讲本题"
-                        >
-                          <MessageSquareText className="h-3.5 w-3.5 shrink-0" /> 问AI
-                        </button>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            data-testid="mock-grade-appeal-btn"
+                            onClick={() =>
+                              setAppealTarget({
+                                questionId: item.questionId,
+                                questionLabel: `第 ${item.rawNumber || idx + 1} 题`,
+                                examId: activeExam.id,
+                                examItemId: item.id,
+                                currentScore: item.earnedScore,
+                                originalScore: item.originalEarnedScore ?? item.earnedScore,
+                                maxScore: item.maxScore,
+                                isObjective: ['single_choice', 'multiple_choice', 'true_false'].includes(q.type),
+                              })
+                            }
+                            className="no-print inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-bold text-amber-800 hover:bg-amber-100 whitespace-nowrap shrink-0"
+                            title="发起独立 AI 盲审复核标准答案或我的得分"
+                          >
+                            <Scale className="h-3.5 w-3.5 shrink-0" /> 对评分有异议
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="mock-ask-teacher-btn"
+                            onClick={() =>
+                              openTeacher({
+                                targetQuestionId: item.questionId,
+                                pageContextOverride: buildContextForMockQuestion(item.questionId) || undefined,
+                              })
+                            }
+                            className="no-print inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-2 text-xs font-bold text-white hover:bg-indigo-700 whitespace-nowrap shrink-0"
+                            title="唤起 AI 私人老师精讲本题"
+                          >
+                            <MessageSquareText className="h-3.5 w-3.5 shrink-0" /> 问AI
+                          </button>
+                        </div>
                       </div>
                     </div>
                   )}
@@ -1978,6 +2128,26 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
           <OriginalPaperViewerModal
             templateId={activePaperViewerId}
             onClose={() => setActivePaperViewerId(null)}
+          />
+        )}
+
+        {appealTarget && (
+          <GradeAppealModal
+            open={true}
+            onClose={() => setAppealTarget(null)}
+            questionId={appealTarget.questionId}
+            questionLabel={appealTarget.questionLabel}
+            examId={appealTarget.examId}
+            examItemId={appealTarget.examItemId}
+            currentScore={appealTarget.currentScore}
+            originalScore={appealTarget.originalScore}
+            maxScore={appealTarget.maxScore}
+            isObjective={appealTarget.isObjective}
+            onRevisionApplied={() => {
+              void openExam(activeExam.id);
+              loadExams();
+              onRefreshCourse();
+            }}
           />
         )}
 

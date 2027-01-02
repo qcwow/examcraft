@@ -1,4 +1,13 @@
-import type { AuthUser, ExamGradingJobStatus } from '../../../shared/contracts/index.ts';
+import type {
+  AuthUser,
+  ExamGradingJobStatus,
+  ExamGradingProgress,
+  ExamGradingStageProgress,
+  ExamStatus,
+  ExamSummaryStatus,
+  GradingBasis,
+  GradingTier,
+} from '../../../shared/contracts/index.ts';
 import {
   DEFAULT_BLUEPRINT,
   getAISettings,
@@ -39,12 +48,23 @@ import { assertExamOwned, HttpError } from '../../services/permissions.ts';
 import { buildScopePromptInstruction, isQuestionAllowedInExamSlot } from '../../services/scopeEngine.ts';
 import { computeDaysUntilShanghai, getShanghaiDate } from '../../services/time.ts';
 import {
+  classifyGradingBucket,
+  evaluateCalculationLocally,
   gradeSingleAnswer,
+  isObjectiveQuestionType,
+  listGradeAppealsForUser,
   requestShareQuestionForUser,
   reviewShareQuestionByAdmin,
   serializeQuestion,
+  tryLocalTextExactOrMultiBlankGrade,
   type SerializedQuestion,
 } from '../question/index.ts';
+import {
+  emitExamGradingProgress,
+  scheduleGradingTask,
+  subscribeExamGradingProgress,
+  type LiveExamGradingSnapshot,
+} from './gradingScheduler.service.ts';
 import {
   claimExamGradingRecoveryTransaction,
   countPendingExamItems,
@@ -77,10 +97,12 @@ import {
   recordExamGradingFailure,
   touchExamGradingHeartbeat,
   updateExamFinalSummary,
+  updateExamGradingProgressSnapshot,
   updateExamItemGradeRow,
   updateExamItemGradingError,
   updateExamPausedAt,
   updateExamResumed,
+  updateExamSummaryStatus,
 } from './exam.repository.ts';
 import { computeExamTimingState } from './exam.timing.ts';
 import {
@@ -170,17 +192,65 @@ export function listCourseExamsForUser(userId: string, courseId: string) {
   return listCourseExamRows(userId, courseId);
 }
 
-export function getExamDetailForUser(userId: string, examId: string) {
-  const exam = assertExamOwned(examId, userId);
-  const items = findExamItemsWithQuestions(examId);
-  const showAnswers = exam.status === 'graded' || exam.status === 'partially_graded';
-  const timing = computeExamTimingState(exam);
+function computeStagesAndScoreSummary(
+  exam: Record<string, unknown>,
+  items: Array<Record<string, unknown>>
+): {
+  gradingProgress: ExamGradingProgress;
+  confirmedScore: number;
+  pendingMaxScore: number;
+  pendingItems: number;
+} {
+  const emptyStage = (): ExamGradingStageProgress => ({
+    total: 0,
+    completed: 0,
+    pending: 0,
+    failed: 0,
+    retrying: 0,
+  });
+  const stages = {
+    objective: emptyStage(),
+    shortAnswer: emptyStage(),
+    calculation: emptyStage(),
+    vision: emptyStage(),
+  };
 
-  const pendingItems = items.filter((i) => i.grading_status === 'pending_grade').length;
-  const gradedItems = items.filter(
-    (i) => i.grading_status === 'graded' || i.grading_status === 'manual_graded'
-  ).length;
-  const remainingItems = items.filter((i) => !i.grading_status || i.grading_status === 'not_graded').length;
+  let gradedItems = 0;
+  let pendingItems = 0;
+  let remainingItems = 0;
+  let confirmedScore = 0;
+  let pendingMaxScore = 0;
+
+  for (const row of items) {
+    const bucket = classifyGradingBucket({
+      type: String(row.type || ''),
+      userAnswer: String(row.user_answer || ''),
+      userImageData: String(row.user_image_data || ''),
+      userDiagramCode: String(row.user_diagram_code || ''),
+    });
+    const st = stages[bucket];
+    st.total += 1;
+
+    const status = String(row.grading_status || (row.earned_score !== null && row.earned_score !== undefined ? 'graded' : 'not_graded'));
+    const maxScore = Math.max(0.5, Number(row.max_score) || 5);
+    if (status === 'graded' || status === 'manual_graded') {
+      gradedItems += 1;
+      st.completed += 1;
+      confirmedScore += Number(row.earned_score ?? 0);
+    } else if (status === 'pending_grade') {
+      pendingItems += 1;
+      st.failed += 1;
+      pendingMaxScore += maxScore;
+    } else {
+      remainingItems += 1;
+      st.pending += 1;
+      pendingMaxScore += maxScore;
+    }
+  }
+
+  confirmedScore = Math.round(confirmedScore * 10) / 10;
+  pendingMaxScore = Math.round(pendingMaxScore * 10) / 10;
+
   const rawJobStatus = String(exam.grading_job_status || 'idle');
   const jobStatus: ExamGradingJobStatus =
     rawJobStatus === 'running' ||
@@ -189,6 +259,106 @@ export function getExamDetailForUser(userId: string, examId: string) {
     rawJobStatus === 'needs_manual_review'
       ? rawJobStatus
       : 'idle';
+
+  const startedAt = exam.grading_started_at ? String(exam.grading_started_at) : null;
+  const elapsedMs =
+    startedAt && Number.isFinite(Date.parse(startedAt))
+      ? Math.max(0, Date.now() - Date.parse(startedAt))
+      : 0;
+
+  const storedProgress = safeJsonParse<Record<string, unknown>>(String(exam.grading_progress_json || '{}'), {});
+  let currentStage = String(storedProgress.currentStage || '');
+  if (!currentStage) {
+    if (remainingItems === 0 && pendingItems === 0) currentStage = '全卷阅卷完成';
+    else if (stages.objective.pending > 0) currentStage = '正在核对客观题标准答案';
+    else if (stages.vision.pending > 0 && (stages.shortAnswer.pending > 0 || stages.calculation.pending > 0)) {
+      currentStage = '正在并发批阅文本主观题与手写答卷';
+    } else if (stages.vision.pending > 0) currentStage = '正在识别手写答卷并评估步骤';
+    else if (stages.calculation.pending > 0) currentStage = '正在核验计算步骤与过程分';
+    else if (stages.shortAnswer.pending > 0) currentStage = '正在进行简答题语义评分';
+    else if (pendingItems > 0) currentStage = `有 ${pendingItems} 题待批改或人工核验`;
+  }
+
+  const retryingItems = jobStatus === 'recovering' ? remainingItems : 0;
+
+  return {
+    confirmedScore,
+    pendingMaxScore,
+    pendingItems,
+    gradingProgress: {
+      totalItems: items.length,
+      gradedItems,
+      pendingItems,
+      remainingItems,
+      failedItems: pendingItems,
+      retryingItems,
+      jobStatus,
+      retryCount: Number(exam.grading_retry_count || 0),
+      maxRetries: MAX_GRADING_RECOVERY_RETRIES,
+      lastError: String(exam.grading_last_error || ''),
+      startedAt,
+      heartbeatAt: exam.grading_heartbeat_at ? String(exam.grading_heartbeat_at) : null,
+      elapsedMs,
+      currentStage,
+      confirmedScore,
+      pendingMaxScore,
+      stages,
+    },
+  };
+}
+
+export function getExamGradingStatusForUser(userId: string, examId: string): LiveExamGradingSnapshot {
+  const exam = assertExamOwned(examId, userId);
+  const items = findExamItemsWithQuestions(examId);
+  const { gradingProgress, confirmedScore, pendingMaxScore, pendingItems } = computeStagesAndScoreSummary(exam, items);
+  const rawSummaryStatus = String(exam.summary_status || 'idle');
+  const summaryStatus: ExamSummaryStatus =
+    rawSummaryStatus === 'generating' || rawSummaryStatus === 'completed' || rawSummaryStatus === 'failed'
+      ? rawSummaryStatus
+      : String(exam.ai_summary_markdown || '').trim()
+        ? 'completed'
+        : 'idle';
+
+  return {
+    examId,
+    status: String(exam.status || 'in_progress') as ExamStatus,
+    earnedScore: exam.earned_score !== null && exam.earned_score !== undefined ? Number(exam.earned_score) : null,
+    totalScore: Number(exam.total_score || 100),
+    confirmedScore,
+    pendingMaxScore,
+    pendingGradeCount: pendingItems,
+    summaryStatus,
+    summaryError: String(exam.summary_error || ''),
+    aiSummaryMarkdown: String(exam.ai_summary_markdown || ''),
+    gradingProgress,
+    updatedAt: nowIso(),
+  };
+}
+
+export function subscribeExamGradingStreamForUser(
+  userId: string,
+  examId: string,
+  listener: (snapshot: LiveExamGradingSnapshot) => void
+): { initial: LiveExamGradingSnapshot; unsubscribe: () => void } {
+  const initial = getExamGradingStatusForUser(userId, examId);
+  const unsubscribe = subscribeExamGradingProgress(examId, listener);
+  return { initial, unsubscribe };
+}
+
+export function getExamDetailForUser(userId: string, examId: string) {
+  const exam = assertExamOwned(examId, userId);
+  const items = findExamItemsWithQuestions(examId);
+  const showAnswers = exam.status === 'graded' || exam.status === 'partially_graded';
+  const timing = computeExamTimingState(exam);
+
+  const { gradingProgress, confirmedScore, pendingMaxScore, pendingItems } = computeStagesAndScoreSummary(exam, items);
+  const rawSummaryStatus = String(exam.summary_status || 'idle');
+  const summaryStatus: ExamSummaryStatus =
+    rawSummaryStatus === 'generating' || rawSummaryStatus === 'completed' || rawSummaryStatus === 'failed'
+      ? rawSummaryStatus
+      : String(exam.ai_summary_markdown || '').trim()
+        ? 'completed'
+        : 'idle';
 
   const configObj = safeJsonParse<Record<string, unknown>>(String(exam.config_json || '{}'), {});
   const itemMetaList = Array.isArray(configObj.paperItemMeta)
@@ -217,6 +387,13 @@ export function getExamDetailForUser(userId: string, examId: string) {
     items.map((row) => String(row.question_id)),
     showAnswers
   );
+  const examAppeals = showAnswers ? listGradeAppealsForUser(userId, { examId }) : [];
+  const latestAppealByItem = new Map<string, (typeof examAppeals)[number]>();
+  for (const ap of examAppeals) {
+    if (ap.examItemId && !latestAppealByItem.has(ap.examItemId)) {
+      latestAppealByItem.set(ap.examItemId, ap);
+    }
+  }
 
   return {
     id: exam.id,
@@ -260,20 +437,15 @@ export function getExamDetailForUser(userId: string, examId: string) {
     draftVersion: Number(exam.draft_version || 0),
     draftUpdatedAt: String(exam.draft_updated_at || ''),
     pendingGradeCount: pendingItems,
-    gradingProgress: {
-      totalItems: items.length,
-      gradedItems,
-      pendingItems,
-      remainingItems,
-      jobStatus,
-      retryCount: Number(exam.grading_retry_count || 0),
-      maxRetries: MAX_GRADING_RECOVERY_RETRIES,
-      lastError: String(exam.grading_last_error || ''),
-      startedAt: exam.grading_started_at ? String(exam.grading_started_at) : null,
-      heartbeatAt: exam.grading_heartbeat_at ? String(exam.grading_heartbeat_at) : null,
-    },
+    confirmedScore,
+    pendingMaxScore,
+    summaryStatus,
+    summaryError: String(exam.summary_error || ''),
+    gradingProgress,
     items: items.map((row, idx) => {
       const meta = itemMetaList[idx];
+      const rawBasis = safeJsonParse<GradingBasis | null>(String(row.grading_basis_json || '{}'), null);
+      const gradingBasis = rawBasis && rawBasis.tier ? rawBasis : null;
       return {
         id: row.id,
         examId: row.exam_id,
@@ -294,6 +466,18 @@ export function getExamDetailForUser(userId: string, examId: string) {
         aiFeedbackMarkdown: row.ai_feedback_markdown || '',
         rubricBreakdown: safeJsonParse(String(row.rubric_breakdown_json || '[]'), []),
         knowledgeReviewMarkdown: row.knowledge_review_markdown || '',
+        gradingTier: String(row.grading_tier || '') as GradingTier | '',
+        gradingDurationMs:
+          row.grading_duration_ms !== null && row.grading_duration_ms !== undefined
+            ? Number(row.grading_duration_ms)
+            : null,
+        gradingBasis,
+        originalEarnedScore:
+          row.original_earned_score !== null && row.original_earned_score !== undefined
+            ? Number(row.original_earned_score)
+            : null,
+        appealRevisionCount: Number(row.appeal_revision_count || 0),
+        latestAppeal: latestAppealByItem.get(String(row.id)) || null,
         flagged: Boolean(row.flagged),
         masteredMistake: Boolean(row.mastered_mistake),
         question: {
@@ -1527,11 +1711,262 @@ async function runWithTimeoutAbort<T>(
   }
 }
 
+function persistAndEmitExamProgress(userId: string, examId: string, currentStage: string): void {
+  try {
+    const snap = getExamGradingStatusForUser(userId, examId);
+    snap.gradingProgress.currentStage = currentStage;
+    updateExamGradingProgressSnapshot({
+      examId,
+      userId,
+      progressJson: JSON.stringify({
+        currentStage,
+        stages: snap.gradingProgress.stages,
+        confirmedScore: snap.confirmedScore,
+        pendingMaxScore: snap.pendingMaxScore,
+      }),
+      heartbeatAt: nowIso(),
+    });
+    emitExamGradingProgress(snap);
+  } catch {
+    // non-fatal telemetry update
+  }
+}
+
+function canFinishInLocalPhase1(row: Record<string, unknown>, q: SerializedQuestion): boolean {
+  const userAnswer = String(row.user_answer || '').trim();
+  const userImageData = String(row.user_image_data || '').trim();
+  const userDiagramCode = String(row.user_diagram_code || '').trim();
+  // Unanswered -> local deterministic
+  if (!userAnswer && !userImageData && !userDiagramCode) return true;
+  // Objective -> ALWAYS 100% local
+  if (isObjectiveQuestionType(q.type)) return true;
+  // Deterministic local calculation check
+  if (q.type === 'calculation' && userAnswer) {
+    const dec = evaluateCalculationLocally({
+      question: q,
+      userAnswer,
+      hasFormalHandwriting: Boolean(userImageData),
+      maxScore: Math.max(0.5, Number(row.max_score) || 5),
+    });
+    if (dec.decision === 'resolved') return true;
+  }
+  // Exact normalized / multi-blank text check
+  if (userAnswer && ['fill_blank', 'short_answer', 'code_reading', 'code_fill'].includes(q.type) && !userDiagramCode) {
+    const localMatch = tryLocalTextExactOrMultiBlankGrade({
+      question: q,
+      userAnswer,
+      maxScore: Math.max(0.5, Number(row.max_score) || 5),
+    });
+    if (localMatch) return true;
+  }
+  return false;
+}
+
+async function gradeAndPersistSingleExamRow(params: {
+  userId: string;
+  examId: string;
+  examRow: Record<string, unknown>;
+  row: Record<string, unknown>;
+  question: SerializedQuestion;
+  courseName: string;
+  submittedAt: string;
+  itemTimeoutMs: number;
+}) {
+  const { userId, examId, examRow, row, question, courseName, submittedAt, itemTimeoutMs } = params;
+  const maxScore = Math.max(0.5, Number(row.max_score) || 5);
+  const userAnswer = String(row.user_answer || '');
+  const userImageData = String(row.user_image_data || '');
+  const userDiagramCode = String(row.user_diagram_code || '');
+
+  let subAnswers: Record<string, string> | undefined;
+  if (question.type === 'material_analysis' && question.subQuestions.length > 0) {
+    const parsed = parseStoredSubAnswers(userAnswer, question.subQuestions);
+    if (parsed.structured) subAnswers = parsed.structured;
+  }
+
+  let graded;
+  try {
+    graded = await runWithTimeoutAbort(
+      (signal) =>
+        gradeSingleAnswer({
+          question,
+          userAnswer,
+          maxScore,
+          courseName,
+          userImageData,
+          userDiagramCode,
+          subAnswers,
+          signal,
+          timeoutMs: itemTimeoutMs,
+          examId,
+          examItemId: String(row.item_id),
+        }),
+      itemTimeoutMs,
+      `单题 AI 阅卷超时（>${Math.max(1, Math.round(itemTimeoutMs / 1000))}s），已取消底层请求并转为待批改`
+    );
+  } catch (gradeErr) {
+    graded = makePendingOutcome({
+      maxScore,
+      category: 'network_or_api_error',
+      error: (gradeErr as Error).message,
+      fallbackReview: question.explanation,
+    });
+  }
+
+  runInTransaction(() => {
+    updateExamItemGradeRow({
+      itemId: String(row.item_id),
+      isCorrect: graded.isCorrect,
+      earnedScore: graded.earnedScore,
+      gradingStatus: graded.gradingStatus,
+      gradingError: graded.gradingError || '',
+      aiFeedbackMarkdown: graded.aiFeedbackMarkdown,
+      rubricBreakdownJson: JSON.stringify(graded.rubricBreakdown),
+      subScoresJson: JSON.stringify(graded.subScores || []),
+      knowledgeReviewMarkdown: graded.knowledgeReviewMarkdown,
+      gradingTier: graded.gradingTier || '',
+      gradingDurationMs: graded.gradingDurationMs ?? null,
+      gradingBasisJson: JSON.stringify(graded.gradingBasis || {}),
+    });
+
+    recordQuestionAttempt({
+      userId,
+      courseId: String(examRow.course_id),
+      questionId: question.id,
+      examId,
+      examItemId: String(row.item_id),
+      sourceMode: String(examRow.mode || 'mock_exam'),
+      earnedScore: graded.earnedScore,
+      maxScore,
+      isCorrect: graded.isCorrect,
+      difficulty: question.difficulty,
+      gradingStatus: graded.gradingStatus,
+      attemptedAt: submittedAt,
+    });
+  });
+
+  return graded;
+}
+
 /**
- * Idempotent grading pipeline for an already-locked `submitted` exam.
- * - Skips any item already `graded`, `manual_graded`, or (during recovery) `pending_grade`.
- * - Refreshes durable heartbeat in SQLite before and after every item so crashes/restarts are detectable.
- * - Uses `runWithAiContext({ userId })` so background recovery bills & isolates strictly under the exam owner.
+ * Decoupled post-exam AI diagnostic summary generator.
+ * Runs asynchronously AFTER scores are finalized & visible so students NEVER wait for the report to see grades.
+ * Failure or timeout NEVER alters exam scores or status.
+ */
+async function generateExamSummaryAsync(params: {
+  userId: string;
+  examId: string;
+  examRow: Record<string, unknown>;
+  earnedScore: number;
+  totalScore: number;
+  summaryLines: string[];
+  summaryTimeoutMs: number;
+}): Promise<void> {
+  const { userId, examId, examRow, earnedScore, totalScore, summaryLines, summaryTimeoutMs } = params;
+  const courseName = findCourseName(String(examRow.course_id));
+  updateExamSummaryStatus({ examId, userId, summaryStatus: 'generating', summaryError: '' });
+  persistAndEmitExamProgress(userId, examId, '成绩已出分，正在生成考后诊断报告');
+
+  const courseRow = getCourseRowById(String(examRow.course_id));
+  const effConfig = courseRow ? getEffectiveCourseConfigForUser(userId, courseRow) : null;
+  const effectiveExamDate = getEffectiveExamDateForUser(userId, String(examRow.course_id));
+  const daysLeft = computeDaysUntilShanghai(effectiveExamDate);
+  const personalGoalLine = effConfig
+    ? `个人考试日期：${effectiveExamDate || '未设置'}${daysLeft !== null ? `（距考试 ${daysLeft} 天）` : ''} ｜ 个人目标分：${effConfig.targetScore} 分`
+    : '';
+
+  try {
+    const aiSummary = await runWithAiContext({ userId }, () =>
+      runWithTimeoutAbort(
+        (signal) =>
+          chatCompletion(
+            [
+              { role: 'system', content: STEM_SYSTEM_PROMPT },
+              {
+                role: 'user',
+                content: `学生刚完成《${courseName}》模拟卷《${examRow.title}》，得分 **${earnedScore} / ${totalScore}**。
+${personalGoalLine}
+各题得分情况如下：
+${summaryLines.join('\n')}
+
+请用简洁有力的 Markdown 写一份**考后诊断与提分处方**（300~500字），包含：
+1. 总体水平定位（对照个人目标分）与各题型表现亮点/短板；
+2. 失分最集中的 Top 3 薄弱知识点；
+3. 结合个人剩余备考天数，给出接下来最有性价比的复习行动建议。`,
+              },
+            ],
+            {
+              maxTokens: 1200,
+              temperature: 0.4,
+              signal,
+              timeoutMs: summaryTimeoutMs,
+              usageContext: { userId, feature: 'exam_grade', courseId: String(examRow.course_id) },
+            }
+          ),
+        summaryTimeoutMs,
+        `整卷 AI 诊断总结超时（>${Math.max(1, Math.round(summaryTimeoutMs / 1000))}s），已取消请求并保留基础成绩汇总`
+      )
+    );
+
+    if (aiSummary && aiSummary.trim()) {
+      updateExamSummaryStatus({
+        examId,
+        userId,
+        summaryStatus: 'completed',
+        aiSummaryMarkdown: aiSummary.trim(),
+        summaryError: '',
+      });
+    } else {
+      updateExamSummaryStatus({
+        examId,
+        userId,
+        summaryStatus: 'failed',
+        summaryError: 'AI 诊断报告返回内容为空，已保留基础成绩统计',
+      });
+    }
+  } catch (err) {
+    updateExamSummaryStatus({
+      examId,
+      userId,
+      summaryStatus: 'failed',
+      summaryError: (err as Error)?.message || '考后诊断报告生成失败，可点击重试（不影响本次成绩）',
+    });
+  } finally {
+    persistAndEmitExamProgress(userId, examId, '全卷阅卷完成');
+  }
+}
+
+export async function retryExamSummaryForUser(userId: string, examId: string) {
+  const examRow = assertExamOwned(examId, userId);
+  if (examRow.status !== 'graded' && examRow.status !== 'partially_graded') {
+    throw new HttpError(409, '请等待试卷阅卷完成后再生成考后诊断报告', 'EXAM_NOT_GRADED');
+  }
+  const rows = findExamItemsForGrading(examId);
+  const summaryLines = rows.map((r, i) => {
+    const q = serializeQuestion(r);
+    const maxScore = Math.max(0.5, Number(r.max_score) || 5);
+    return String(r.grading_status) === 'pending_grade'
+      ? `第${i + 1}题 [${QUESTION_TYPE_LABELS[q.type] || q.type}] 状态：待批改（暂不计分）`
+      : `第${i + 1}题 [${QUESTION_TYPE_LABELS[q.type] || q.type}] 得分 ${Number(r.earned_score ?? 0)}/${maxScore} | 知识点: ${q.knowledgePoints.join('、') || '综合'} | 结果: ${r.is_correct ? '通过' : '失分'}`;
+  });
+  await generateExamSummaryAsync({
+    userId,
+    examId,
+    examRow,
+    earnedScore: Number(examRow.earned_score ?? 0),
+    totalScore: Number(examRow.total_score || 100),
+    summaryLines,
+    summaryTimeoutMs: GRADING_ITEM_TIMEOUT_MS,
+  });
+  return getExamGradingStatusForUser(userId, examId);
+}
+
+/**
+ * 3-Phase Concurrent Idempotent Exam Grading Pipeline:
+ *  - Phase 1: Batch-grades all local objective, unanswered, and deterministic calculation/exact-text items synchronously (<10ms).
+ *  - Phase 2 & 3: Concurrently grades text AI items (pool 4) and vision/handwriting items (pool 2) in parallel via fair scheduler.
+ *  - Immediate Score Finalization: Persists & publishes final score/status as soon as all items settle.
+ *  - Decoupled Diagnostic Report: Runs `generateExamSummaryAsync` in the background (or awaited only if `waitForSummary=true`).
  */
 async function runExamGradingPipeline(params: {
   userId: string;
@@ -1541,177 +1976,171 @@ async function runExamGradingPipeline(params: {
   isRecovery?: boolean;
   itemTimeoutMs?: number;
   summaryTimeoutMs?: number;
+  waitForSummary?: boolean;
+  skipPhase1?: boolean;
 }) {
-  const { userId, examId, examRow, submittedAt, isRecovery = false } = params;
+  const {
+    userId,
+    examId,
+    examRow,
+    submittedAt,
+    isRecovery = false,
+    waitForSummary = false,
+    skipPhase1 = false,
+  } = params;
   const itemTimeoutMs = params.itemTimeoutMs ?? GRADING_ITEM_TIMEOUT_MS;
   const summaryTimeoutMs = params.summaryTimeoutMs ?? itemTimeoutMs;
 
   return runWithAiContext({ userId }, async () => {
     const courseName = findCourseName(String(examRow.course_id));
     const rows = findExamItemsForGrading(examId);
-    const summaryLines: string[] = [];
+
+    const localBatch: Array<{ idx: number; row: Record<string, unknown>; question: SerializedQuestion }> = [];
+    const textAiBatch: Array<{ idx: number; row: Record<string, unknown>; question: SerializedQuestion }> = [];
+    const visionAiBatch: Array<{ idx: number; row: Record<string, unknown>; question: SerializedQuestion }> = [];
 
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i];
       const existingStatus = String(r.grading_status || 'not_graded');
+      if (existingStatus === 'manual_graded' || existingStatus === 'graded') continue;
+      if (isRecovery && existingStatus === 'pending_grade') continue;
+
       const q: SerializedQuestion = serializeQuestion(r);
-      const maxScore = Math.max(0.5, Number(r.max_score) || 5);
-
-      // NEVER re-grade or re-bill already graded or manually graded items!
-      if (existingStatus === 'manual_graded' || existingStatus === 'graded') {
-        summaryLines.push(
-          `第${i + 1}题 [${QUESTION_TYPE_LABELS[q.type] || q.type}] 得分 ${Number(r.earned_score ?? 0)}/${maxScore} | 知识点: ${q.knowledgePoints.join('、') || '综合'} | 结果: ${r.is_correct ? '通过' : '失分'}`
-        );
-        continue;
+      if (!skipPhase1 && canFinishInLocalPhase1(r, q)) {
+        localBatch.push({ idx: i, row: r, question: q });
+      } else {
+        const hasImg = Boolean(String(r.user_image_data || '').trim());
+        if (hasImg) visionAiBatch.push({ idx: i, row: r, question: q });
+        else textAiBatch.push({ idx: i, row: r, question: q });
       }
-      // During automatic crash recovery, do not silently re-bill items already escalated to pending_grade
-      if (isRecovery && existingStatus === 'pending_grade') {
-        summaryLines.push(`第${i + 1}题 [${QUESTION_TYPE_LABELS[q.type] || q.type}] 状态：待批改（暂不计分）`);
-        continue;
-      }
+    }
 
-      touchExamGradingHeartbeat(examId, userId, nowIso());
-
-      const userAnswer = String(r.user_answer || '');
-      const userImageData = String(r.user_image_data || '');
-      const userDiagramCode = String(r.user_diagram_code || '');
-
-      let subAnswers: Record<string, string> | undefined;
-      if (q.type === 'material_analysis' && q.subQuestions.length > 0) {
-        const parsed = parseStoredSubAnswers(userAnswer, q.subQuestions);
-        if (parsed.structured) subAnswers = parsed.structured;
-      }
-
-      let graded;
-      try {
-        graded = await runWithTimeoutAbort(
-          (signal) =>
-            gradeSingleAnswer({
-              question: q,
-              userAnswer,
-              maxScore,
-              courseName,
-              userImageData,
-              userDiagramCode,
-              subAnswers,
-              signal,
-              timeoutMs: itemTimeoutMs,
-              examId,
-              examItemId: String(r.item_id),
-            }),
-          itemTimeoutMs,
-          `单题 AI 阅卷超时（>${Math.max(1, Math.round(itemTimeoutMs / 1000))}s），已取消底层请求并转为待批改`
-        );
-      } catch (gradeErr) {
-        graded = makePendingOutcome({
-          maxScore,
-          category: 'network_or_api_error',
-          error: (gradeErr as Error).message,
-          fallbackReview: q.explanation,
-        });
-      }
-
-      runInTransaction(() => {
-        updateExamItemGradeRow({
-          itemId: String(r.item_id),
-          isCorrect: graded.isCorrect,
-          earnedScore: graded.earnedScore,
-          gradingStatus: graded.gradingStatus,
-          gradingError: graded.gradingError || '',
-          aiFeedbackMarkdown: graded.aiFeedbackMarkdown,
-          rubricBreakdownJson: JSON.stringify(graded.rubricBreakdown),
-          subScoresJson: JSON.stringify(graded.subScores || []),
-          knowledgeReviewMarkdown: graded.knowledgeReviewMarkdown,
-        });
-
-        recordQuestionAttempt({
+    // ===== Phase 1: Synchronous Fast Local Batch (Objective + Unanswered + Deterministic Calc/Blank) =====
+    if (localBatch.length > 0) {
+      persistAndEmitExamProgress(userId, examId, '正在极速核对客观题与确定性计算题');
+      for (const task of localBatch) {
+        await gradeAndPersistSingleExamRow({
           userId,
-          courseId: String(examRow.course_id),
-          questionId: q.id,
           examId,
-          examItemId: String(r.item_id),
-          sourceMode: String(examRow.mode || 'mock_exam'),
-          earnedScore: graded.earnedScore,
-          maxScore,
-          isCorrect: graded.isCorrect,
-          difficulty: q.difficulty,
-          gradingStatus: graded.gradingStatus,
-          attemptedAt: submittedAt,
+          examRow,
+          row: task.row,
+          question: task.question,
+          courseName,
+          submittedAt,
+          itemTimeoutMs,
         });
-      });
-
-      touchExamGradingHeartbeat(examId, userId, nowIso());
-
-      summaryLines.push(
-        graded.gradingStatus === 'pending_grade'
-          ? `第${i + 1}题 [${QUESTION_TYPE_LABELS[q.type] || q.type}] 状态：待批改（暂不计分）`
-          : `第${i + 1}题 [${QUESTION_TYPE_LABELS[q.type] || q.type}] 得分 ${graded.earnedScore}/${maxScore} | 知识点: ${q.knowledgePoints.join('、') || '综合'} | 结果: ${graded.isCorrect ? '通过' : '失分'}`
+      }
+      persistAndEmitExamProgress(
+        userId,
+        examId,
+        textAiBatch.length > 0 || visionAiBatch.length > 0
+          ? '客观题已出分，正在并发批阅主观题与手写卷'
+          : '全卷题目核对完成，正在汇总成绩'
       );
     }
+
+    // ===== Phase 2 & Phase 3: Concurrent Text Pool (4) + Vision Pool (2) running IN PARALLEL =====
+    const concurrentJobs: Array<Promise<void>> = [];
+
+    for (const task of textAiBatch) {
+      concurrentJobs.push(
+        scheduleGradingTask('text', userId, async () => {
+          touchExamGradingHeartbeat(examId, userId, nowIso());
+          await gradeAndPersistSingleExamRow({
+            userId,
+            examId,
+            examRow,
+            row: task.row,
+            question: task.question,
+            courseName,
+            submittedAt,
+            itemTimeoutMs,
+          });
+          persistAndEmitExamProgress(userId, examId, '正在并发批阅主观题与计算步骤');
+        })
+      );
+    }
+
+    for (const task of visionAiBatch) {
+      concurrentJobs.push(
+        scheduleGradingTask('vision', userId, async () => {
+          touchExamGradingHeartbeat(examId, userId, nowIso());
+          await gradeAndPersistSingleExamRow({
+            userId,
+            examId,
+            examRow,
+            row: task.row,
+            question: task.question,
+            courseName,
+            submittedAt,
+            itemTimeoutMs,
+          });
+          persistAndEmitExamProgress(userId, examId, '正在识别手写答卷并评估过程分');
+        })
+      );
+    }
+
+    if (concurrentJobs.length > 0) {
+      await Promise.allSettled(concurrentJobs);
+    }
+
+    // ===== Immediate Score Finalization (Preserve original paper order for summary lines) =====
+    const refreshedRows = findExamItemsForGrading(examId);
+    const summaryLines: string[] = refreshedRows.map((r, i) => {
+      const q = serializeQuestion(r);
+      const maxScore = Math.max(0.5, Number(r.max_score) || 5);
+      return String(r.grading_status) === 'pending_grade'
+        ? `第${i + 1}题 [${QUESTION_TYPE_LABELS[q.type] || q.type}] 状态：待批改（暂不计分）`
+        : `第${i + 1}题 [${QUESTION_TYPE_LABELS[q.type] || q.type}] 得分 ${Number(r.earned_score ?? 0)}/${maxScore} | 知识点: ${q.knowledgePoints.join('、') || '综合'} | 结果: ${r.is_correct ? '通过' : '失分'}`;
+    });
 
     const { earnedScore, pendingCount, status } = recomputeExamSummaryScore(examId);
     const totalScore = Number(examRow.total_score) || 100;
     const existingSummary = String(examRow.ai_summary_markdown || '').trim();
-
-    let aiSummary =
+    const fallbackSummary =
       existingSummary ||
       (pendingCount > 0
         ? `当前已批改得分 **${earnedScore} / ${totalScore}**，另有 **${pendingCount} 道主观题处于「待批改」状态**（未按 0 分计算）。完成重新批改或人工自评后将自动汇总最终成绩。`
         : `本次考试总分 **${earnedScore} / ${totalScore}**（得分率 **${Math.round((earnedScore / Math.max(1, totalScore)) * 100)}%**）。`);
 
-    if (pendingCount === 0 && !existingSummary) {
-      const courseRow = getCourseRowById(String(examRow.course_id));
-      const effConfig = courseRow ? getEffectiveCourseConfigForUser(userId, courseRow) : null;
-      const effectiveExamDate = getEffectiveExamDateForUser(userId, String(examRow.course_id));
-      const daysLeft = computeDaysUntilShanghai(effectiveExamDate);
-      const personalGoalLine = effConfig
-        ? `个人考试日期：${effectiveExamDate || '未设置'}${daysLeft !== null ? `（距考试 ${daysLeft} 天）` : ''} ｜ 个人目标分：${effConfig.targetScore} 分`
-        : '';
-      try {
-        aiSummary = await runWithTimeoutAbort(
-          (signal) =>
-            chatCompletion(
-              [
-                { role: 'system', content: STEM_SYSTEM_PROMPT },
-                {
-                  role: 'user',
-                  content: `学生刚完成《${courseName}》模拟卷《${examRow.title}》，得分 **${earnedScore} / ${totalScore}**。
-${personalGoalLine}
-各题得分情况如下：
-${summaryLines.join('\n')}
+    const shouldGenerateAiSummary = pendingCount === 0 && !existingSummary;
 
-请用简洁有力的 Markdown 写一份**考后诊断与提分处方**（300~500字），包含：
-1. 总体水平定位（对照个人目标分）与各题型表现亮点/短板；
-2. 失分最集中的 Top 3 薄弱知识点；
-3. 结合个人剩余备考天数，给出接下来最有性价比的复习行动建议。`,
-                },
-              ],
-              {
-                maxTokens: 1200,
-                temperature: 0.4,
-                signal,
-                timeoutMs: summaryTimeoutMs,
-                usageContext: { userId, feature: 'exam_grade', courseId: String(examRow.course_id) },
-              }
-            ),
-          summaryTimeoutMs,
-          `整卷 AI 诊断总结超时（>${Math.max(1, Math.round(summaryTimeoutMs / 1000))}s），已取消请求并使用确定性总结`
-        );
-      } catch {
-        // keep deterministic fallback
-      }
-    }
-
+    // Immediately publish score & graded status BEFORE slow diagnostic report!
     updateExamFinalSummary({
       examId,
       earnedScore,
       status,
-      aiSummaryMarkdown: aiSummary,
+      aiSummaryMarkdown: fallbackSummary,
       submittedAt,
       gradingJobStatus: pendingCount > 0 ? 'needs_manual_review' : 'completed',
       gradingLastError: pendingCount > 0 ? `有 ${pendingCount} 道题暂未完成 AI 批改，支持重试或人工自评` : '',
       heartbeatAt: nowIso(),
+      summaryStatus: shouldGenerateAiSummary ? 'generating' : 'completed',
+      summaryError: '',
     });
+
+    persistAndEmitExamProgress(
+      userId,
+      examId,
+      shouldGenerateAiSummary ? '全部题目已出分，考后诊断报告后台生成中' : '全卷阅卷完成'
+    );
+
+    if (shouldGenerateAiSummary) {
+      const summaryPromise = generateExamSummaryAsync({
+        userId,
+        examId,
+        examRow,
+        earnedScore,
+        totalScore,
+        summaryLines,
+        summaryTimeoutMs,
+      });
+      if (waitForSummary) {
+        await summaryPromise;
+      } else {
+        void summaryPromise.catch(() => {});
+      }
+    }
 
     return { earnedScore, totalScore, pendingCount, status };
   });
@@ -1721,9 +2150,10 @@ export async function submitExamForUser(
   userId: string,
   examId: string,
   incomingItems?: Array<{ id: string; userAnswer?: string; flagged?: boolean; userImageData?: string; userDiagramCode?: string }>,
-  options?: { draftVersion?: number; itemTimeoutMs?: number; summaryTimeoutMs?: number }
+  options?: { draftVersion?: number; itemTimeoutMs?: number; summaryTimeoutMs?: number; async?: boolean }
 ) {
   let acquired = false;
+  let handoffToBackground = false;
   try {
     const exam = assertExamOwned(examId, userId);
 
@@ -1741,6 +2171,20 @@ export async function submitExamForUser(
     }
 
     if (inFlightExamSubmits.has(examId)) {
+      if (options?.async) {
+        const snap = getExamGradingStatusForUser(userId, examId);
+        return {
+          ok: true,
+          idempotent: true,
+          async: true,
+          examId,
+          status: snap.status,
+          earnedScore: snap.earnedScore,
+          totalScore: snap.totalScore,
+          pendingCount: snap.pendingGradeCount,
+          gradingProgress: snap.gradingProgress,
+        };
+      }
       throw new HttpError(409, '该试卷正在交卷阅卷中，请勿重复提交', 'SUBMIT_IN_PROGRESS');
     }
 
@@ -1812,6 +2256,98 @@ export async function submitExamForUser(
     }
 
     const activeRow = lockRes.row;
+
+    // Async non-blocking submit path (used by HTTP API & real browser):
+    // 1. Run Phase 1 local objective & deterministic grading immediately (<10ms).
+    // 2. If ZERO AI items remain, finalize immediately & launch diagnostic summary asynchronously -> return `status: 'graded'` right away!
+    // 3. If AI items remain, launch concurrent Phase 2+3 in background -> return `status: 'submitted'` immediately!
+    if (options?.async) {
+      const courseName = findCourseName(String(activeRow.course_id));
+      const allRows = findExamItemsForGrading(examId);
+      const isRecovery = lockRes.outcome === 'already_submitted';
+      let remainingAiCount = 0;
+
+      for (const r of allRows) {
+        const st = String(r.grading_status || 'not_graded');
+        if (st === 'graded' || st === 'manual_graded') continue;
+        if (isRecovery && st === 'pending_grade') continue;
+        const q = serializeQuestion(r);
+        if (canFinishInLocalPhase1(r, q)) {
+          await gradeAndPersistSingleExamRow({
+            userId,
+            examId,
+            examRow: activeRow,
+            row: r,
+            question: q,
+            courseName,
+            submittedAt,
+            itemTimeoutMs: options.itemTimeoutMs ?? GRADING_ITEM_TIMEOUT_MS,
+          });
+        } else {
+          remainingAiCount += 1;
+        }
+      }
+
+      if (remainingAiCount === 0) {
+        // Pure objective / locally-gradable exam -> instant finalization + async diagnostic report!
+        const summary = await runExamGradingPipeline({
+          userId,
+          examId,
+          examRow: activeRow,
+          submittedAt,
+          isRecovery,
+          itemTimeoutMs: options.itemTimeoutMs,
+          summaryTimeoutMs: options.summaryTimeoutMs,
+          waitForSummary: false,
+          skipPhase1: true,
+        });
+        return {
+          ok: true,
+          idempotent: false,
+          async: false,
+          examId,
+          ...summary,
+          gradingProgress: getExamGradingStatusForUser(userId, examId).gradingProgress,
+        };
+      }
+
+      // AI items remain -> emit Phase 1 progress and fire concurrent background pipeline immediately!
+      persistAndEmitExamProgress(userId, examId, '客观题已核对完成，AI 正在并发批阅主观题与手写卷');
+      handoffToBackground = true;
+      void runExamGradingPipeline({
+        userId,
+        examId,
+        examRow: activeRow,
+        submittedAt,
+        isRecovery,
+        itemTimeoutMs: options.itemTimeoutMs,
+        summaryTimeoutMs: options.summaryTimeoutMs,
+        waitForSummary: false,
+        skipPhase1: true,
+      })
+        .catch((bgErr) => {
+          recordExamGradingFailure(examId, userId, (bgErr as Error)?.message || '后台阅卷任务异常中断');
+        })
+        .finally(() => {
+          inFlightExamSubmits.delete(examId);
+        });
+
+      const snap = getExamGradingStatusForUser(userId, examId);
+      return {
+        ok: true,
+        idempotent: false,
+        async: true,
+        examId,
+        status: 'submitted',
+        earnedScore: null,
+        confirmedScore: snap.confirmedScore,
+        totalScore: snap.totalScore,
+        pendingCount: snap.pendingGradeCount,
+        gradingProgress: snap.gradingProgress,
+      };
+    }
+
+    // Synchronous path (direct service callers & legacy sync tests)
     const summary = await runExamGradingPipeline({
       userId,
       examId,
@@ -1820,16 +2356,17 @@ export async function submitExamForUser(
       isRecovery: lockRes.outcome === 'already_submitted',
       itemTimeoutMs: options?.itemTimeoutMs,
       summaryTimeoutMs: options?.summaryTimeoutMs,
+      waitForSummary: true,
     });
 
     return { ok: true, idempotent: false, examId, ...summary };
   } catch (err) {
-    if (acquired && !(err instanceof HttpError)) {
+    if (acquired && !handoffToBackground && !(err instanceof HttpError)) {
       recordExamGradingFailure(examId, userId, (err as Error)?.message || '阅卷任务异常中断');
     }
     throw err;
   } finally {
-    if (acquired) inFlightExamSubmits.delete(examId);
+    if (acquired && !handoffToBackground) inFlightExamSubmits.delete(examId);
   }
 }
 
@@ -1918,6 +2455,7 @@ export async function recoverInterruptedExamGradingJobs(options?: {
         isRecovery: true,
         itemTimeoutMs: options?.itemTimeoutMs,
         summaryTimeoutMs: options?.summaryTimeoutMs,
+        waitForSummary: true,
       });
       summary.recovered += 1;
       summary.examIds.push(cand.id);

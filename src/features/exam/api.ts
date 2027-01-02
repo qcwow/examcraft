@@ -380,8 +380,49 @@ export const examApi = {
   submit: (examId: string, items: Array<Record<string, unknown>>, draftVersion?: number) =>
     api.post<Record<string, unknown>>(
       `/api/exams/${examId}/submit`,
-      draftVersion !== undefined ? { items, draftVersion } : { items }
+      draftVersion !== undefined ? { items, draftVersion, async: true } : { items, async: true }
     ),
+  getGradingStatus: (examId: string) =>
+    api.get<{
+      examId: string;
+      status: ExamDetail['status'];
+      earnedScore: number | null;
+      totalScore: number;
+      confirmedScore: number;
+      pendingMaxScore: number;
+      pendingGradeCount: number;
+      summaryStatus: NonNullable<ExamDetail['summaryStatus']>;
+      summaryError: string;
+      aiSummaryMarkdown?: string;
+      gradingProgress: NonNullable<ExamDetail['gradingProgress']>;
+      updatedAt: string;
+    }>(`/api/exams/${examId}/grading-status`),
+  retrySummary: (examId: string) =>
+    api.post<{
+      examId: string;
+      summaryStatus: NonNullable<ExamDetail['summaryStatus']>;
+      summaryError: string;
+      aiSummaryMarkdown?: string;
+    }>(`/api/exams/${examId}/retry-summary`, {}),
+  appealItem: (
+    examId: string,
+    itemId: string,
+    appealType: 'verify_reference_answer' | 'review_my_score',
+    force = false
+  ) =>
+    api.post<import('../../../shared/contracts/grading').GradeAppealRecord>(
+      `/api/exams/${examId}/items/${itemId}/appeal`,
+      { appealType, force }
+    ),
+  listItemAppeals: (examId: string, itemId: string) =>
+    api.get<{ appeals: import('../../../shared/contracts/grading').GradeAppealRecord[] }>(
+      `/api/exams/${examId}/items/${itemId}/appeals`
+    ),
+  applyItemAppeal: (examId: string, itemId: string, appealId: string) =>
+    api.post<{
+      appeal: import('../../../shared/contracts/grading').GradeAppealRecord;
+      examSummary: { earnedScore: number; totalScore: number; pendingCount: number; status: string };
+    }>(`/api/exams/${examId}/items/${itemId}/appeal/apply`, { appealId }),
   regrade: (examId: string, itemId?: string) =>
     api.post<Record<string, unknown>>(`/api/exams/${examId}/regrade`, itemId ? { itemId } : {}),
   manualGradeItem: (examId: string, itemId: string, earnedScore: number, comment?: string) =>

@@ -1468,7 +1468,7 @@ describe('P1 #2: Mock Exam Auto-Save Race Condition & Dual-Key Draft Recovery', 
         VALUES
           (?, ?, 'arch-q-1', 0, 5, 'A', 1, 5, '已阅客观题', '[]', '', 0, 0, 'graded', ''),
           (?, ?, ?, 1, 5, '人工已评答卷', 1, 4, '人工自评', '[]', '', 0, 0, 'manual_graded', ''),
-          (?, ?, ?, 2, 5, '互斥、占有并等待、非抢占、循环等待', NULL, NULL, '', '[]', '', 0, 0, 'not_graded', '')
+          (?, ?, ?, 2, 5, '互斥条件、占有且等待、不可抢占以及循环等待', NULL, NULL, '', '[]', '', 0, 0, 'not_graded', '')
       `).run(itemA1, examAId, itemA2, examAId, subjQ1, itemA3, examAId, subjQ2);
       db.prepare(`
         INSERT INTO question_attempts (id, user_id, course_id, question_id, exam_id, exam_item_id, source_mode, score_ratio, earned_score, max_score, is_correct, difficulty, grading_status, attempted_at, shanghai_date)
@@ -1681,7 +1681,7 @@ describe('P1 #2: Mock Exam Auto-Save Race Condition & Dual-Key Draft Recovery', 
       `).run(examSlowItemId, userA.id, courseId, now);
       db.prepare(`
         INSERT INTO exam_items (id, exam_id, question_id, idx, max_score, user_answer, is_correct, earned_score, ai_feedback_markdown, rubric_breakdown_json, knowledge_review_markdown, flagged, mastered_mistake, grading_status, grading_error)
-        VALUES (?, ?, ?, 0, 5, 'SYN, SYN+ACK, ACK', NULL, NULL, '', '[]', '', 0, 0, 'not_graded', '')
+        VALUES (?, ?, ?, 0, 5, '客户端发送SYN，服务端回复SYN+ACK，客户端再发ACK完成连接', NULL, NULL, '', '[]', '', 0, 0, 'not_graded', '')
       `).run(itemSlowId, examSlowItemId, subjQId);
 
       const timeoutLogsBefore = (
@@ -1692,7 +1692,7 @@ describe('P1 #2: Mock Exam Auto-Save Race Condition & Dual-Key Draft Recovery', 
       const subRes = await submitExamForUser(
         userA.id,
         examSlowItemId,
-        [{ id: itemSlowId, userAnswer: 'SYN, SYN+ACK, ACK' }],
+        [{ id: itemSlowId, userAnswer: '客户端发送SYN，服务端回复SYN+ACK，客户端再发ACK完成连接' }],
         { draftVersion: 0, itemTimeoutMs: 120, summaryTimeoutMs: 120 }
       );
       await new Promise((r) => setTimeout(r, 40));

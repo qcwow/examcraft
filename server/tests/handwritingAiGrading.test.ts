@@ -106,6 +106,7 @@ before(async () => {
       const userParts = (body.contents?.[0]?.parts || []) as Array<Record<string, any>>;
       const promptText = userParts.map((p) => String(p.text || '')).join('\n');
       const isStage1 = promptText.includes('高精度手写答卷视觉识别专家');
+      const isSinglePass = promptText.includes('单次多模态阅卷专家');
 
       if (geminiMode === 'vision_400_unsupported') {
         res.statusCode = 400;
@@ -114,7 +115,7 @@ before(async () => {
         return;
       }
 
-      if (geminiMode === 'stage1_500_fail' && isStage1) {
+      if (geminiMode === 'stage1_500_fail' && (isStage1 || isSinglePass)) {
         res.statusCode = 500;
         res.setHeader('Content-Type', 'application/json');
         res.end(JSON.stringify({ error: { message: 'Internal model failure' } }));
@@ -122,7 +123,7 @@ before(async () => {
       }
 
       let payloadObj: Record<string, unknown>;
-      if (isStage1) {
+      if (isStage1 || (isSinglePass && (geminiMode === 'blank_sheet' || geminiMode === 'illegible_sheet'))) {
         if (geminiMode === 'blank_sheet') {
           payloadObj = {
             legibility: 'blank',

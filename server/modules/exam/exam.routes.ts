@@ -4,6 +4,11 @@ import { buildCourseContext } from '../../services/courseContext.ts';
 import { HttpError, requireAuthUser } from '../../services/permissions.ts';
 import { getReqUserId, requireAdmin } from '../../shared/authContext.ts';
 import {
+  applyGradeAppealRevisionForUser,
+  listGradeAppealsForUser,
+  runBlindGradeAppealForUser,
+} from '../question/index.ts';
+import {
   buildTemplateFromPublishedImportJobByAdmin,
   getPastPaperViewForUser,
   resolveOriginalFileDownloadForUser,
@@ -41,6 +46,7 @@ import {
   deleteExamForUser,
   exportExamMarkdownForUser,
   getExamDetailForUser,
+  getExamGradingStatusForUser,
   getExamPublishPreflightForUser,
   listCourseExamsForUser,
   listCourseExamTemplatesForUser,
@@ -49,10 +55,12 @@ import {
   publishExamAsTemplateForUser,
   regradeExamPendingItemsForUser,
   resumeExamForUser,
+  retryExamSummaryForUser,
   runMockPreflightForUser,
   saveExamDraftForUser,
   startExamFromTemplateForUser,
   submitExamForUser,
+  subscribeExamGradingStreamForUser,
   updateExamTemplateStatusByManager,
 } from './exam.service.ts';
 
@@ -526,16 +534,91 @@ router.put('/:id/progress', (req, res, next) => {
   }
 });
 
+router.get('/:id/grading-status', (req, res, next) => {
+  try {
+    const userId = getReqUserId(req);
+    res.json(getExamGradingStatusForUser(userId, req.params.id));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/:id/grading-stream', (req, res, next) => {
+  try {
+    const userId = getReqUserId(req);
+    const examId = req.params.id;
+    const { initial, unsubscribe } = subscribeExamGradingStreamForUser(userId, examId, (snapshot) => {
+      if (res.writableEnded) return;
+      res.write(`data: ${JSON.stringify(snapshot)}\n\n`);
+      if (
+        (snapshot.status === 'graded' || snapshot.status === 'partially_graded') &&
+        snapshot.summaryStatus !== 'generating'
+      ) {
+        cleanup();
+        res.end();
+      }
+    });
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    let closed = false;
+    const pingTimer = setInterval(() => {
+      if (!closed && !res.writableEnded) {
+        res.write(': ping\n\n');
+      }
+    }, 15_000);
+    pingTimer.unref?.();
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      clearInterval(pingTimer);
+      unsubscribe();
+    };
+
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+
+    res.write(`data: ${JSON.stringify(initial)}\n\n`);
+    if (
+      (initial.status === 'graded' || initial.status === 'partially_graded') &&
+      initial.summaryStatus !== 'generating'
+    ) {
+      cleanup();
+      res.end();
+    }
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/:id/retry-summary', async (req, res, next) => {
+  try {
+    const userId = getReqUserId(req);
+    res.json(await retryExamSummaryForUser(userId, req.params.id));
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.post('/:id/submit', async (req, res, next) => {
   try {
     const userId = getReqUserId(req);
-    const { items, draftVersion } = (req.body || {}) as {
+    const { items, draftVersion, async: asyncFlag, waitForGrading } = (req.body || {}) as {
       items?: Array<{ id: string; userAnswer?: string; flagged?: boolean; userImageData?: string; userDiagramCode?: string }>;
       draftVersion?: number;
+      async?: boolean;
+      waitForGrading?: boolean;
     };
+    const useAsync = waitForGrading === true ? false : asyncFlag !== false;
     res.json(
       await submitExamForUser(userId, req.params.id, items, {
         draftVersion: typeof draftVersion === 'number' ? draftVersion : undefined,
+        async: useAsync,
       })
     );
   } catch (err) {
@@ -562,6 +645,55 @@ router.put('/:id/items/:itemId/manual-grade', (req, res, next) => {
     const userId = getReqUserId(req);
     const { earnedScore, comment = '' } = req.body as { earnedScore?: number; comment?: string };
     res.json(manualGradeExamItemForUser(userId, req.params.id, req.params.itemId, earnedScore, comment));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/:id/items/:itemId/appeal', async (req, res, next) => {
+  try {
+    const user = requireAuthUser(req);
+    const detail = getExamDetailForUser(user.id, req.params.id);
+    const item = detail.items.find((it) => String(it.id) === req.params.itemId);
+    if (!item) {
+      res.status(404).json({ error: '试卷题目不存在' });
+      return;
+    }
+    const body = (req.body || {}) as Record<string, unknown>;
+    const appealType =
+      body.appealType === 'verify_reference_answer' ? 'verify_reference_answer' : 'review_my_score';
+    res.json(
+      await runBlindGradeAppealForUser(user, {
+        questionId: String(item.questionId),
+        examId: req.params.id,
+        examItemId: req.params.itemId,
+        appealType,
+        force: body.force === true,
+      })
+    );
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/:id/items/:itemId/appeals', (req, res, next) => {
+  try {
+    const user = requireAuthUser(req);
+    res.json({ appeals: listGradeAppealsForUser(user.id, { examId: req.params.id, examItemId: req.params.itemId }) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/:id/items/:itemId/appeal/apply', (req, res, next) => {
+  try {
+    const user = requireAuthUser(req);
+    const { appealId } = (req.body || {}) as { appealId?: string };
+    if (!appealId) {
+      res.status(400).json({ error: '请提供 appealId' });
+      return;
+    }
+    res.json(applyGradeAppealRevisionForUser(user, appealId));
   } catch (err) {
     next(err);
   }

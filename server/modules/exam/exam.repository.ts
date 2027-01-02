@@ -687,11 +687,18 @@ export function updateExamItemGradeRow(params: {
   rubricBreakdownJson: string;
   subScoresJson: string;
   knowledgeReviewMarkdown: string;
+  gradingTier?: string;
+  gradingDurationMs?: number | null;
+  gradingBasisJson?: string;
 }) {
   db.prepare(`
     UPDATE exam_items
     SET is_correct = ?, earned_score = ?, grading_status = ?, grading_error = ?,
-        ai_feedback_markdown = ?, rubric_breakdown_json = ?, sub_scores_json = ?, knowledge_review_markdown = ?
+        ai_feedback_markdown = ?, rubric_breakdown_json = ?, sub_scores_json = ?, knowledge_review_markdown = ?,
+        grading_tier = COALESCE(?, grading_tier),
+        grading_duration_ms = COALESCE(?, grading_duration_ms),
+        grading_basis_json = COALESCE(?, grading_basis_json),
+        original_earned_score = COALESCE(original_earned_score, ?)
     WHERE id = ?
   `).run(
     params.isCorrect === null ? null : params.isCorrect ? 1 : 0,
@@ -702,8 +709,48 @@ export function updateExamItemGradeRow(params: {
     params.rubricBreakdownJson,
     params.subScoresJson,
     params.knowledgeReviewMarkdown,
+    params.gradingTier ?? null,
+    params.gradingDurationMs ?? null,
+    params.gradingBasisJson ?? null,
+    params.earnedScore,
     params.itemId
   );
+}
+
+export function updateExamGradingProgressSnapshot(params: {
+  examId: string;
+  userId: string;
+  progressJson: string;
+  heartbeatAt: string;
+}): void {
+  withDbRetry(() => {
+    db.prepare(
+      'UPDATE exams SET grading_progress_json = ?, grading_heartbeat_at = ? WHERE id = ? AND user_id = ?'
+    ).run(params.progressJson, params.heartbeatAt, params.examId, params.userId);
+  });
+}
+
+export function updateExamSummaryStatus(params: {
+  examId: string;
+  userId: string;
+  summaryStatus: 'idle' | 'generating' | 'completed' | 'failed';
+  aiSummaryMarkdown?: string;
+  summaryError?: string;
+}): void {
+  withDbRetry(() => {
+    if (params.aiSummaryMarkdown !== undefined) {
+      db.prepare(
+        'UPDATE exams SET summary_status = ?, ai_summary_markdown = ?, summary_error = ? WHERE id = ? AND user_id = ?'
+      ).run(params.summaryStatus, params.aiSummaryMarkdown, params.summaryError ?? '', params.examId, params.userId);
+    } else {
+      db.prepare('UPDATE exams SET summary_status = ?, summary_error = ? WHERE id = ? AND user_id = ?').run(
+        params.summaryStatus,
+        params.summaryError ?? '',
+        params.examId,
+        params.userId
+      );
+    }
+  });
 }
 
 export function updateExamItemGradingError(itemId: string, errorMessage: string): void {
@@ -719,6 +766,9 @@ export function updateExamFinalSummary(params: {
   gradingJobStatus?: string;
   gradingLastError?: string;
   heartbeatAt?: string;
+  summaryStatus?: 'idle' | 'generating' | 'completed' | 'failed';
+  summaryError?: string;
+  progressJson?: string;
 }) {
   withDbRetry(() => {
     db.prepare(`
@@ -729,7 +779,10 @@ export function updateExamFinalSummary(params: {
           submitted_at = COALESCE(submitted_at, ?),
           grading_job_status = ?,
           grading_heartbeat_at = ?,
-          grading_last_error = ?
+          grading_last_error = ?,
+          summary_status = COALESCE(?, summary_status),
+          summary_error = COALESCE(?, summary_error),
+          grading_progress_json = COALESCE(?, grading_progress_json)
       WHERE id = ?
     `).run(
       params.earnedScore,
@@ -739,6 +792,9 @@ export function updateExamFinalSummary(params: {
       params.gradingJobStatus || (params.status === 'partially_graded' ? 'needs_manual_review' : 'completed'),
       params.heartbeatAt || params.submittedAt,
       params.gradingLastError ?? '',
+      params.summaryStatus ?? null,
+      params.summaryError ?? null,
+      params.progressJson ?? null,
       params.examId
     );
   });

@@ -34,4 +34,6 @@ export {
   type PastPaperQueryState,
 } from './hooks/usePastPaperListCache';
 export { OriginalPaperViewerModal } from './components/OriginalPaperViewerModal';
+export { ExamGradingProgressCard } from './components/ExamGradingProgressCard';
+export { GradeAppealModal } from './components/GradeAppealModal';
 export { MockExamView } from '../../components/MockExamView';

@@ -1,7 +1,7 @@
 /**
  * Multi-user AI concurrency limiter and FIFO waiting queue (AbortSignal-aware).
  */
-export const MAX_CONCURRENT_AI = Number(process.env.AI_MAX_CONCURRENCY) || 4;
+export const MAX_CONCURRENT_AI = Number(process.env.AI_MAX_CONCURRENCY) || 6;
 let activeAiCalls = 0;
 const aiWaitQueue: Array<() => void> = [];
 

@@ -302,6 +302,7 @@ export const DrillView: React.FC<DrillViewProps> = ({
   const [draftsMap, setDraftsMap] = useState<Record<string, DrillDraftItem>>({});
   const [manualScores, setManualScores] = useState<Record<string, number>>({});
   const [grading, setGrading] = useState(false);
+  const [gradingStageHint, setGradingStageHint] = useState('');
   const [instantJudge, setInstantJudge] = useState(true);
   const [autoNextOnCorrect, setAutoNextOnCorrect] = useState(false);
   const [previewAnswer, setPreviewAnswer] = useState(false);
@@ -1224,8 +1225,25 @@ export const DrillView: React.FC<DrillViewProps> = ({
       if (!parsed.legacyText) subAnswers = parsed.map;
     }
 
+    const isObjQ = ['single_choice', 'multiple_choice', 'true_false'].includes(q.type);
+    const hasImgForGrade = Boolean(imageToGrade?.trim());
+    const initialStageText = isObjQ
+      ? '正在本地秒核标准答案...'
+      : hasImgForGrade
+        ? '正在识别手写答卷并评估步骤...'
+        : q.type === 'calculation'
+          ? '正在解析计算结果与评估步骤...'
+          : '正在按采分点进行语义评分...';
+
     setGrading(true);
+    setGradingStageHint(initialStageText);
     setBanner(null);
+    const stageTimer =
+      !isObjQ
+        ? window.setTimeout(() => {
+            setGradingStageHint(hasImgForGrade ? '正在评估手写公式与过程分...' : '正在核对采分点与生成点评...');
+          }, 1800)
+        : null;
     try {
       const res = await drillApi.gradeAnswer(q.id, {
         userAnswer: ansToGrade,
@@ -1280,10 +1298,12 @@ export const DrillView: React.FC<DrillViewProps> = ({
     } catch (err) {
       setBanner({ type: 'err', text: (err as Error).message });
     } finally {
+      if (stageTimer !== null) window.clearTimeout(stageTimer);
       if (inFlightGradeRef.current === dedupeKey) {
         inFlightGradeRef.current = null;
       }
       setGrading(false);
+      setGradingStageHint('');
     }
   };
 
@@ -2937,7 +2957,7 @@ export const DrillView: React.FC<DrillViewProps> = ({
                       className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-indigo-600 px-4 sm:px-5 text-xs sm:text-sm font-bold text-white hover:bg-indigo-700 disabled:opacity-50 whitespace-nowrap shrink-0"
                     >
                       {grading && <Loader2 className="h-4 w-4 animate-spin shrink-0" />}
-                      {currentRes ? '重评' : '提交'}
+                      {grading ? (gradingStageHint || '批改中...') : currentRes ? '重评' : '提交'}
                     </button>
 
                     <button
@@ -3019,6 +3039,22 @@ export const DrillView: React.FC<DrillViewProps> = ({
                       })
                     }
                     onOpenNotes={() => openRightTab('notes')}
+                    onAppealRevisionApplied={({ earnedScore, isCorrect }) => {
+                      setResults((prev) =>
+                        prev[currentQ.id]
+                          ? {
+                              ...prev,
+                              [currentQ.id]: {
+                                ...prev[currentQ.id],
+                                earnedScore,
+                                isCorrect,
+                                gradingStatus: 'graded',
+                              },
+                            }
+                          : prev
+                      );
+                      onRefreshCourse();
+                    }}
                   />
                   </>
                 )}

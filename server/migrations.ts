@@ -2658,6 +2658,72 @@ const MIGRATIONS: MigrationDef[] = [
       `);
     },
   },
+  {
+    version: '20270102_033_tiered_grading_and_blind_appeals',
+    description:
+      'Add tiered grading telemetry on exam_items, decoupled diagnostic summary & live stage progress on exams, and user-isolated blind AI grade_appeals table',
+    up: (db) => {
+      // 1. Per-item grading tier, duration, basis & appeal revision audit on exam_items
+      ensureColumn(db, 'exam_items', 'grading_tier', "TEXT NOT NULL DEFAULT ''");
+      ensureColumn(db, 'exam_items', 'grading_duration_ms', 'INTEGER DEFAULT NULL');
+      ensureColumn(db, 'exam_items', 'grading_basis_json', "TEXT NOT NULL DEFAULT '{}'");
+      ensureColumn(db, 'exam_items', 'original_earned_score', 'REAL DEFAULT NULL');
+      ensureColumn(db, 'exam_items', 'appeal_revision_count', 'INTEGER NOT NULL DEFAULT 0');
+
+      // 2. Decoupled diagnostic report status & live per-stage progress snapshot on exams
+      ensureColumn(db, 'exams', 'summary_status', "TEXT NOT NULL DEFAULT 'idle'");
+      ensureColumn(db, 'exams', 'summary_error', "TEXT NOT NULL DEFAULT ''");
+      ensureColumn(db, 'exams', 'grading_progress_json', "TEXT NOT NULL DEFAULT '{}'");
+
+      // Backfill summary_status for already graded exams that have ai_summary_markdown
+      db.exec(`
+        UPDATE exams
+        SET summary_status = 'completed'
+        WHERE status IN ('graded', 'partially_graded')
+          AND TRIM(COALESCE(ai_summary_markdown, '')) != ''
+          AND summary_status = 'idle';
+      `);
+
+      // 3. Independent Blind AI Grade Appeals table (strictly user-isolated)
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS grade_appeals (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          course_id TEXT NOT NULL,
+          question_id TEXT NOT NULL,
+          exam_id TEXT DEFAULT NULL,
+          exam_item_id TEXT DEFAULT NULL,
+          appeal_type TEXT NOT NULL CHECK(appeal_type IN ('verify_reference_answer', 'review_my_score')),
+          status TEXT NOT NULL DEFAULT 'completed',
+          original_score REAL DEFAULT NULL,
+          max_score REAL NOT NULL DEFAULT 10,
+          suggested_score REAL DEFAULT NULL,
+          original_answer TEXT NOT NULL DEFAULT '',
+          independent_answer TEXT NOT NULL DEFAULT '',
+          verdict TEXT NOT NULL DEFAULT 'consistent',
+          discrepancy_reason TEXT NOT NULL DEFAULT '',
+          rubric_breakdown_json TEXT NOT NULL DEFAULT '[]',
+          derivation_markdown TEXT NOT NULL DEFAULT '',
+          verifier_provider TEXT NOT NULL DEFAULT '',
+          verifier_model TEXT NOT NULL DEFAULT '',
+          applied_revision INTEGER NOT NULL DEFAULT 0,
+          applied_at TEXT DEFAULT NULL,
+          public_feedback_id TEXT DEFAULT NULL,
+          duration_ms INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_grade_appeals_user_item
+          ON grade_appeals(user_id, exam_item_id, appeal_type);
+        CREATE INDEX IF NOT EXISTS idx_grade_appeals_user_question
+          ON grade_appeals(user_id, question_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_grade_appeals_exam
+          ON grade_appeals(exam_id);
+      `);
+    },
+  },
 ];
 
 export function runMigrations(db: DatabaseSync, dbPath: string, options?: { skipBackup?: boolean }): MigrationResult {

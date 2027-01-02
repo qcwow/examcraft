@@ -17,9 +17,15 @@ import { formatStructuredTablesForAiPrompt } from '../../services/questionTableQ
 import { recordQuestionAttempt, recomputeCourseMastery } from '../../services/mastery.ts';
 import { assertExamItemOwned, assertQuestionVisible, HttpError } from '../../services/permissions.ts';
 import {
+  gradeHandwritingAdaptive,
   gradeHandwritingTwoStage,
   linkHandwritingTraceToAttempt,
 } from './handwritingGrading.service.ts';
+import { evaluateCalculationLocally } from './calculationGrader.service.ts';
+import {
+  gradeShortAnswerLightweight,
+  tryLocalTextExactOrMultiBlankGrade,
+} from './shortAnswerGrader.service.ts';
 import {
   findCourseNameById,
   insertDrillExamAndItem,
@@ -263,6 +269,30 @@ export function updateKnowledgePointStats(courseId: string, _kpNames: string[], 
   recomputeCourseMastery(courseId, userId);
 }
 
+export function isObjectiveQuestionType(type: string): boolean {
+  return ['single_choice', 'multiple_choice', 'true_false'].includes(type);
+}
+
+/**
+ * Classifies an exam item's expected grading stage for real-time progress reporting & queue routing.
+ */
+export function classifyGradingBucket(params: {
+  type: string;
+  userAnswer?: string;
+  userImageData?: string;
+  userDiagramCode?: string;
+}): 'objective' | 'shortAnswer' | 'calculation' | 'vision' {
+  if (isObjectiveQuestionType(params.type)) return 'objective';
+  const hasImg = Boolean((params.userImageData || '').trim());
+  const hasText = Boolean((params.userAnswer || '').trim());
+  if (hasImg && !hasText) return 'vision';
+  if (params.type === 'calculation' || params.type === 'proof') {
+    return hasImg && !hasText ? 'vision' : 'calculation';
+  }
+  if (hasImg) return 'vision';
+  return 'shortAnswer';
+}
+
 export async function gradeSingleAnswer(params: {
   question: SerializedQuestion;
   userAnswer: string;
@@ -276,6 +306,7 @@ export async function gradeSingleAnswer(params: {
   examId?: string | null;
   examItemId?: string | null;
 }): Promise<GradeOutcome> {
+  const startedAt = Date.now();
   const { question, userAnswer, maxScore, courseName, userImageData, userDiagramCode, subAnswers, signal, timeoutMs } = params;
   if (signal?.aborted) {
     const reason = signal.reason;
@@ -303,19 +334,22 @@ export async function gradeSingleAnswer(params: {
     : 0;
   const isMissingRequiredImage = Boolean(question.needsImage) && stemMediaCount === 0;
 
+  // ===== TIER 1A: Deterministic Unanswered Check (ZERO AI calls) =====
   if (
     (!effectiveSubAnswers && !trimmedAns && !hasDiagramOrImage) ||
     (effectiveSubAnswers && !hasSubAnswers && !hasDiagramOrImage)
   ) {
-    // Missing-image protection: if the question is missing a required figure and student skipped it,
-    // NEVER mark it wrong or pollute accuracy, mistake book, or mastery!
     if (isMissingRequiredImage) {
-      return makePendingOutcome({
-        maxScore: safeMax,
-        category: 'missing_image_exempt',
-        error: '原题缺失必要图示，已免判跳过（不计错、不计入正确率、错题本与知识点掌握度）',
-        fallbackReview: question.explanation || '管理员补齐题目原图后可重新作答。',
-      });
+      return {
+        ...makePendingOutcome({
+          maxScore: safeMax,
+          category: 'missing_image_exempt',
+          error: '原题缺失必要图示，已免判跳过（不计错、不计入正确率、错题本与知识点掌握度）',
+          fallbackReview: question.explanation || '管理员补齐题目原图后可重新作答。',
+        }),
+        gradingTier: 'local_unanswered',
+        gradingDurationMs: Date.now() - startedAt,
+      };
     }
     return {
       gradingStatus: 'graded',
@@ -336,13 +370,64 @@ export async function gradeSingleAnswer(params: {
             }))
           : undefined,
       knowledgeReviewMarkdown: question.explanation || '请回顾该题对应的课本章节与公式定义。',
+      gradingTier: 'local_unanswered',
+      gradingDurationMs: Date.now() - startedAt,
+      gradingBasis: {
+        tier: 'local_unanswered',
+        methodLabel: '未作答本地判定',
+        rationale: '无文字、手写、照片或图形作答记录，直接判定未作答',
+        usedAi: false,
+        usedVision: false,
+      },
     };
   }
 
-  if (['single_choice', 'multiple_choice', 'true_false'].includes(question.type)) {
+  // ===== TIER 1B: 100% Local Deterministic Objective Grading (NEVER calls AI!) =====
+  if (isObjectiveQuestionType(question.type)) {
     const normUser = normalizeObjectiveAnswer(question.type, trimmedAns);
     const normStd = normalizeObjectiveAnswer(question.type, question.answer);
+
+    // Validate standard answer integrity: missing or structurally invalid standard answer -> pending_grade (NEVER silent 0!)
+    const stdInvalid =
+      !normStd ||
+      (question.type === 'single_choice' && !/^[A-F]$/.test(normStd)) ||
+      (question.type === 'multiple_choice' && !/^[A-F]{1,6}$/.test(normStd)) ||
+      (question.type === 'true_false' && normStd !== '正确' && normStd !== '错误');
+
+    if (stdInvalid) {
+      return {
+        ...makePendingOutcome({
+          maxScore: safeMax,
+          category: 'model_invalid_output',
+          error: '本题客观题标准答案缺失或格式异常，已进入待核验状态（未判 0 分，可发起独立 AI 复核参考答案）',
+          fallbackReview: question.explanation || '请等待管理员核验标准答案。',
+        }),
+        gradingTier: 'local_objective',
+        gradingDurationMs: Date.now() - startedAt,
+        gradingBasis: {
+          tier: 'local_objective',
+          methodLabel: '客观题待核验',
+          rationale: `标准答案 "${question.answer || ''}" 缺失或格式无效，拒绝静默判 0 分`,
+          usedAi: false,
+          usedVision: false,
+        },
+      };
+    }
+
     const correct = normUser === normStd;
+    let detailComment = correct ? '完全正确' : `误选 ${normUser}`;
+    if (!correct && question.type === 'multiple_choice') {
+      const userSet = new Set(normUser.split(''));
+      const stdSet = new Set(normStd.split(''));
+      const hasWrongChoice = Array.from(userSet).some((ch) => !stdSet.has(ch));
+      const missingChoices = Array.from(stdSet).filter((ch) => !userSet.has(ch));
+      if (!hasWrongChoice && missingChoices.length > 0) {
+        detailComment = `漏选 ${missingChoices.join('')}（按现有多选规则漏选不得分）`;
+      } else {
+        detailComment = `错选/多选 ${normUser}（标准答案：${normStd}）`;
+      }
+    }
+
     return {
       gradingStatus: 'graded',
       failureCategory: 'none',
@@ -351,27 +436,218 @@ export async function gradeSingleAnswer(params: {
       maxScore: safeMax,
       aiFeedbackMarkdown: correct
         ? `回答正确！你的答案 **${normUser}** 与标准答案一致。`
-        : `回答有误。你的答案是 **${normUser}**，标准答案是 **${normStd}**。`,
+        : `回答有误。你的答案是 **${normUser}**，标准答案是 **${normStd}**（${detailComment}）。`,
       rubricBreakdown: [
         {
           point: `标准答案：${normStd}`,
           earned: correct ? safeMax : 0,
           max: safeMax,
-          comment: correct ? '完全正确' : `误选 ${normUser}`,
+          comment: detailComment,
         },
       ],
       knowledgeReviewMarkdown: question.explanation,
+      gradingTier: 'local_objective',
+      gradingDurationMs: Date.now() - startedAt,
+      gradingBasis: {
+        tier: 'local_objective',
+        methodLabel: '客观题本地秒判',
+        rationale: `标准化比对 ${normUser} vs ${normStd}`,
+        usedAi: false,
+        usedVision: false,
+        parsedStudentAnswer: normUser,
+        parsedExpectedAnswer: normStd,
+      },
     };
   }
 
   const parsedUserImages = parseUserAnswerImages(userImageData);
+  const hasFormalHandwriting = parsedUserImages.length > 0;
+  const effectiveText = (effectiveLegacyText || trimmedAns).trim();
 
-  // Dedicated 2-stage vision recognition -> reasoning grading pipeline for ALL handwriting / photo answers!
-  if (parsedUserImages.length > 0) {
-    return gradeHandwritingTwoStage({
+  // ===== TEXT-FIRST, VISION-SUPPLEMENTED STRATEGY =====
+  // Step 1: Check deterministic local calculation / multi-blank / exact text match BEFORE calling AI or vision!
+
+  // 1a. Calculation fast local parser & verifier
+  if (question.type === 'calculation' && effectiveText) {
+    const calcDecision = evaluateCalculationLocally({
+      question,
+      userAnswer: effectiveText,
+      hasFormalHandwriting,
+      maxScore: safeMax,
+    });
+
+    if (calcDecision.decision === 'resolved' && calcDecision.earnedScore !== undefined) {
+      return {
+        gradingStatus: 'graded',
+        failureCategory: 'none',
+        isCorrect: Boolean(calcDecision.isCorrect),
+        earnedScore: calcDecision.earnedScore,
+        maxScore: safeMax,
+        aiFeedbackMarkdown: calcDecision.feedbackMarkdown || calcDecision.reason,
+        rubricBreakdown: calcDecision.rubricBreakdown || [],
+        knowledgeReviewMarkdown: '',
+        gradingTier: 'local_calculation',
+        gradingDurationMs: Date.now() - startedAt,
+        gradingBasis: calcDecision.basis,
+        canGenerateDetail: true,
+      };
+    }
+
+    // If calculation result matched locally AND requires process AND student wrote text steps (without needing vision),
+    // run fast lightweight semantic step check first!
+    if (calcDecision.decision === 'needs_step_ai' && calcDecision.resultMatched && calcDecision.hasStepsInText) {
+      const stepCheck = await gradeShortAnswerLightweight({
+        question,
+        userAnswer: effectiveText,
+        maxScore: safeMax,
+        passThresholdRatio: 0.75,
+        calculationHint: `系统已完成最终计算结果本地核验：学生终值 "${calcDecision.parsedStudentSummary}" 与标准终值 "${calcDecision.parsedExpectedSummary}" 一致。请重点核查解题公式、推导步骤与逻辑严密性（支持等价正确解法），给予对应步骤分与总分。`,
+        signal,
+        timeoutMs,
+      });
+      if (!stepCheck.escalateToDeep && stepCheck.outcome.gradingStatus === 'graded') {
+        const earned = stepCheck.outcome.earnedScore ?? 0;
+        // If text already earned full score -> skip unnecessary vision call!
+        if (!hasFormalHandwriting || earned >= safeMax) {
+          return {
+            ...stepCheck.outcome,
+            gradingDurationMs: Date.now() - startedAt,
+          };
+        }
+        // Text partial + formal handwriting -> supplement with vision for remaining steps!
+        const missingPoints = stepCheck.outcome.rubricBreakdown
+          .filter((r) => r.earned < r.max)
+          .map((r) => r.point);
+        return gradeHandwritingAdaptive({
+          question,
+          studentImages: parsedUserImages,
+          userAnswer: effectiveText,
+          userDiagramCode,
+          subAnswers: effectiveSubAnswers,
+          maxScore: safeMax,
+          courseName,
+          textSupplementContext: {
+            priorTextScore: earned,
+            priorTextFeedback: stepCheck.outcome.aiFeedbackMarkdown,
+            missingRubricPoints: missingPoints,
+          },
+          signal,
+          timeoutMs,
+          examId: params.examId,
+          examItemId: params.examItemId,
+        });
+      }
+    }
+  }
+
+  // 1b. Fill-in-the-blank / code_reading / code_fill / short_answer deterministic exact & multi-blank fast-path
+  if (
+    effectiveText &&
+    ['fill_blank', 'code_reading', 'code_fill', 'short_answer'].includes(question.type) &&
+    !userDiagramCode?.trim()
+  ) {
+    if (['fill_blank', 'code_reading', 'code_fill'].includes(question.type)) {
+      const multiBlankResult = tryGradeMultiBlankDeterministically({
+        question,
+        rawUserAnswer: effectiveText,
+        maxScore: safeMax,
+      });
+      if (multiBlankResult) {
+        // Multi-blank matched fully or no handwriting attached -> skip AI & vision!
+        if (!hasFormalHandwriting || (multiBlankResult.earnedScore ?? 0) >= safeMax) {
+          return {
+            ...multiBlankResult,
+            gradingTier: 'local_multi_blank',
+            gradingDurationMs: Date.now() - startedAt,
+            gradingBasis: {
+              tier: 'local_multi_blank',
+              methodLabel: '多空本地速判',
+              rationale: '结构化多空逐空确定性核验',
+              usedAi: false,
+              usedVision: false,
+              canGenerateDetail: true,
+            },
+          };
+        }
+      }
+    }
+
+    const localExact = tryLocalTextExactOrMultiBlankGrade({
+      question,
+      userAnswer: effectiveText,
+      maxScore: safeMax,
+    });
+    if (localExact) {
+      // Exact normalized/synonym full-score match in text -> skip AI & unnecessary vision!
+      return {
+        ...localExact,
+        gradingDurationMs: Date.now() - startedAt,
+      };
+    }
+  }
+
+  // Step 2: Text-First Semantic Fast-Path for short_answer / fill_blank / analysis when text is present
+  const isLightSemanticCandidate =
+    Boolean(effectiveText) &&
+    ['short_answer', 'fill_blank', 'analysis'].includes(question.type) &&
+    !userDiagramCode?.trim() &&
+    !(question.media || []).some((m) => m.role === 'stem' || m.role === 'sub_question');
+
+  if (isLightSemanticCandidate) {
+    try {
+      const lightRes = await gradeShortAnswerLightweight({
+        question,
+        userAnswer: effectiveText,
+        maxScore: safeMax,
+        passThresholdRatio: 0.6,
+        signal,
+        timeoutMs,
+      });
+
+      if (!lightRes.escalateToDeep && lightRes.outcome.gradingStatus === 'graded') {
+        const textScore = lightRes.outcome.earnedScore ?? 0;
+        // If no formal handwriting, OR text already satisfied 100% of rubric -> return fast without vision!
+        if (!hasFormalHandwriting || textScore >= safeMax) {
+          return {
+            ...lightRes.outcome,
+            gradingDurationMs: Date.now() - startedAt,
+          };
+        }
+        // Text covered partial rubric points AND student uploaded formal handwriting -> supplement remaining points with vision!
+        const missingPoints = lightRes.outcome.rubricBreakdown
+          .filter((r) => r.earned < r.max)
+          .map((r) => r.point);
+        return gradeHandwritingAdaptive({
+          question,
+          studentImages: parsedUserImages,
+          userAnswer: effectiveText,
+          userDiagramCode,
+          subAnswers: effectiveSubAnswers,
+          maxScore: safeMax,
+          courseName,
+          textSupplementContext: {
+            priorTextScore: textScore,
+            priorTextFeedback: lightRes.outcome.aiFeedbackMarkdown,
+            missingRubricPoints: missingPoints,
+          },
+          signal,
+          timeoutMs,
+          examId: params.examId,
+          examItemId: params.examItemId,
+        });
+      }
+    } catch (lightErr) {
+      if (signal?.aborted) throw lightErr;
+      // Fall through cleanly to Tier 3 / Tier 4
+    }
+  }
+
+  // Step 3: Handwriting / Photo Adaptive Multimodal Pipeline (Tier 4: Single-Pass for simple clear 1-page; Two-Stage for complex/multi-page)
+  if (hasFormalHandwriting) {
+    return gradeHandwritingAdaptive({
       question,
       studentImages: parsedUserImages,
-      userAnswer: effectiveLegacyText || trimmedAns,
+      userAnswer: effectiveText,
       userDiagramCode,
       subAnswers: effectiveSubAnswers,
       maxScore: safeMax,
@@ -502,13 +778,25 @@ ${subAnswerText}
   "knowledgeReviewMarkdown": "本题核心理论框架与答题模板回顾"
 }`);
 
-    return validateMaterialAnalysisGradePayload({
+    const outcome = validateMaterialAnalysisGradePayload({
       raw: graded,
       subQuestions: question.subQuestions,
       maxScore: safeMax,
       fallbackReview: question.explanation,
       hasPhoto: Boolean(userImageData),
     });
+    return {
+      ...outcome,
+      gradingTier: 'deep_reasoning',
+      gradingDurationMs: Date.now() - startedAt,
+      gradingBasis: {
+        tier: 'deep_reasoning',
+        methodLabel: '材料分析深度推理评分',
+        rationale: `分小问结合材料要点与采分点深度评估（共 ${question.subQuestions.length} 问）`,
+        usedAi: true,
+        usedVision: hasAnyVisualInput,
+      },
+    };
   }
 
   if (question.type === 'modeling') {
@@ -550,13 +838,25 @@ ${userDiagramCode || '（无）'}
 
     const graded = await invokeGradeJson(textPrompt);
 
-    return validateSubjectiveGradePayload({
+    const outcome = validateSubjectiveGradePayload({
       raw: graded,
       maxScore: safeMax,
       passThresholdRatio: 0.75,
       fallbackReview: question.explanation,
       hasPhoto: Boolean(userImageData),
     });
+    return {
+      ...outcome,
+      gradingTier: 'deep_reasoning',
+      gradingDurationMs: Date.now() - startedAt,
+      gradingBasis: {
+        tier: 'deep_reasoning',
+        methodLabel: '建模深度推理评分',
+        rationale: '按对象、关系方向与多重性采分点深度核验',
+        usedAi: true,
+        usedVision: hasAnyVisualInput,
+      },
+    };
   }
 
   if (question.type === 'proof') {
@@ -596,13 +896,25 @@ ${trimmedAns || '（无文字作答，请结合手写图片批改）'}
 
     const graded = await invokeGradeJson(textPrompt);
 
-    return validateSubjectiveGradePayload({
+    const outcome = validateSubjectiveGradePayload({
       raw: graded,
       maxScore: safeMax,
       passThresholdRatio: 0.8,
       fallbackReview: question.explanation,
       hasPhoto: Boolean(userImageData),
     });
+    return {
+      ...outcome,
+      gradingTier: 'deep_reasoning',
+      gradingDurationMs: Date.now() - startedAt,
+      gradingBasis: {
+        tier: 'deep_reasoning',
+        methodLabel: '数学证明深度推理评分',
+        rationale: '核验前提假设、引理逻辑与边界条件',
+        usedAi: true,
+        usedVision: hasAnyVisualInput,
+      },
+    };
   }
 
   if (!userImageData && ['fill_blank', 'code_reading', 'code_fill'].includes(question.type)) {
@@ -667,13 +979,25 @@ ${trimmedAns}
   "knowledgeReviewMarkdown": "针对本题涉及核心知识点的回顾、公式速记与考场避坑提示"
 }`);
 
-  return validateSubjectiveGradePayload({
+  const outcome = validateSubjectiveGradePayload({
     raw: graded,
     maxScore: safeMax,
     passThresholdRatio: 0.8,
     fallbackReview: question.explanation,
     hasPhoto: Boolean(userImageData),
   });
+  return {
+    ...outcome,
+    gradingTier: 'deep_reasoning',
+    gradingDurationMs: Date.now() - startedAt,
+    gradingBasis: {
+      tier: 'deep_reasoning',
+      methodLabel: '复杂文本推理评分',
+      rationale: '按步骤过程分与等价解法深度核验',
+      usedAi: true,
+      usedVision: hasAnyVisualInput,
+    },
+  };
 }
 
 export async function gradeDrillQuestion(user: AuthUser, input: GradeDrillInput) {
@@ -817,4 +1141,69 @@ export function manualGradeQuestion(
     comment: params.comment ?? '人工自评',
     fallbackMaxScore: params.maxScore ?? 10,
   });
+}
+
+/**
+ * Generates detailed textbook-style explanation & mistake review ON DEMAND so initial grading stays fast & lean.
+ */
+export async function generateOnDemandGradeExplanation(
+  user: AuthUser,
+  params: {
+    questionId: string;
+    examItemId?: string;
+    userAnswer?: string;
+    earnedScore?: number | null;
+    maxScore?: number;
+  }
+): Promise<{ explanationMarkdown: string; provider: string; model: string }> {
+  const row = assertQuestionVisible(params.questionId, user);
+  const question = serializeQuestion(row);
+  const courseName = findCourseNameById(question.courseId);
+
+  let stuAns = (params.userAnswer || '').trim();
+  let scoreStr = params.earnedScore !== undefined && params.earnedScore !== null ? `${params.earnedScore}/${params.maxScore || 10}` : '';
+
+  if (params.examItemId) {
+    const owned = assertExamItemOwned(params.examItemId, user.id);
+    if (!stuAns) stuAns = String(owned.user_answer || '').trim();
+    if (!scoreStr && owned.earned_score !== null && owned.earned_score !== undefined) {
+      scoreStr = `${owned.earned_score}/${owned.max_score || 10}`;
+    }
+  }
+
+  const prompt = `请作为《${courseName}》期末辅导老师，针对下面这道题生成清晰、结构化的详细解析与易错避坑指南（支持 Markdown 与 LaTeX）。
+【题型】${QUESTION_TYPE_LABELS[question.type] || question.type}
+【题干】${question.stem}
+【标准答案】${question.answer || '（无）'}
+【已有解析】${question.explanation || '（无）'}
+【学生作答】${stuAns || '（未提供）'}
+${scoreStr ? `【本次得分】${scoreStr}\n` : ''}
+请输出：
+1. **核心解题思路与分步推导**
+2. **本题学生失分点/提升建议**（如有）
+3. **对应知识点速记与考场避坑**`;
+
+  const resp = await invokeUnifiedChat(
+    [
+      { role: 'system', content: STEM_SYSTEM_PROMPT },
+      { role: 'user', content: prompt },
+    ],
+    {
+      purpose: 'chat',
+      temperature: 0.25,
+      maxTokens: 1600,
+      thinking: { mode: 'off' },
+      usageContext: {
+        feature: 'subjective_grade',
+        courseId: question.courseId,
+        questionId: question.id,
+      },
+    }
+  );
+
+  return {
+    explanationMarkdown: resp.content.trim(),
+    provider: resp.providerId,
+    model: resp.model,
+  };
 }

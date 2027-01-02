@@ -1,5 +1,7 @@
 import type {
   DeductionReasonItem,
+  GradingBasis,
+  GradingTier,
   HandwritingGradingTraceSummary,
   HandwritingLegibility,
 } from '../../shared/contracts/index.ts';
@@ -58,6 +60,10 @@ export interface GradeOutcome {
   deductionReasons?: DeductionReasonItem[];
   gradingTraceId?: string;
   gradingMeta?: HandwritingGradingTraceSummary;
+  gradingTier?: GradingTier;
+  gradingDurationMs?: number;
+  gradingBasis?: GradingBasis;
+  canGenerateDetail?: boolean;
 }
 
 /**
