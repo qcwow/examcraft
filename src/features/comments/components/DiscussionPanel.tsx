@@ -163,7 +163,7 @@ export const DiscussionPanel: React.FC<DiscussionPanelProps> = ({
     setComposerError(null);
     activeIdempotencyKeyRef.current = null;
     if (userId && (targetId || examId)) {
-      const saved = getUserStorageItem(draftStorageKey, userId) || '';
+      const saved = getUserStorageItem(userId, draftStorageKey) || '';
       setDraft(saved);
     } else {
       setDraft('');
@@ -174,9 +174,9 @@ export const DiscussionPanel: React.FC<DiscussionPanelProps> = ({
   useEffect(() => {
     if (!userId || !(targetId || examId)) return;
     if (draft.trim()) {
-      setUserStorageItem(draftStorageKey, draft, userId);
+      setUserStorageItem(userId, draftStorageKey, draft);
     } else {
-      removeUserStorageItem(draftStorageKey, userId);
+      removeUserStorageItem(userId, draftStorageKey);
     }
   }, [draft, draftStorageKey, userId, targetId, examId]);
 
@@ -346,7 +346,7 @@ export const DiscussionPanel: React.FC<DiscussionPanelProps> = ({
 
       activeIdempotencyKeyRef.current = null;
       setDraft('');
-      if (userId) removeUserStorageItem(draftStorageKey, userId);
+      if (userId) removeUserStorageItem(userId, draftStorageKey);
       setPendingUploads((prev) => {
         prev.forEach((u) => URL.revokeObjectURL(u.previewUrl));
         return [];

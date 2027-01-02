@@ -39,6 +39,28 @@ export {
   type PastPaperProgressState,
   type PastPaperStorageAdapter,
 } from './pastPaperProgress';
+export {
+  UNKNOWN_KP_BUCKET,
+  DEFAULT_RECENT_KP_WINDOW,
+  normalizeKpName,
+  extractCanonicalKpKeys,
+  extractEffectiveKpBuckets,
+  countKpIntersection,
+  isTeacherFocusQuestion,
+  createEmptyRandomDrillState,
+  recordRandomVisit,
+  findPreviousRandomHistoryIndex,
+  findNextRandomHistoryIndex,
+  stepPreviousInRandomHistory,
+  countRemainingRandomCandidates,
+  pickBalancedNextQuestion,
+  resetRandomDrillRound,
+  buildRandomDrillScopeKey,
+  type RandomDrillState,
+  type BalancedPickOptions,
+  type BalancedPickResult,
+} from './randomDrillEngine';
+export { useRandomDrillNavigation, type UseRandomDrillNavigationParams } from './useRandomDrillNavigation';
 export { QuestionAnswerReviewPanel } from './components/QuestionAnswerReviewPanel';
 export { SkimQuestionPanel } from './components/SkimQuestionPanel';
 export { SkimNavigatorPanel } from './components/SkimNavigatorPanel';

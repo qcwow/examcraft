@@ -33,6 +33,10 @@ interface SkimQuestionPanelProps {
   creatingVariant?: boolean;
   onPrev: () => void;
   onHasIdeaNext: () => void;
+  canPrev?: boolean;
+  canNext?: boolean;
+  isRandomMode?: boolean;
+  isRandomRoundComplete?: boolean;
   onRequestHint: (level: SkimHintLevel) => void;
   onRevealAnswer: () => void;
   onToggleImportant: () => void;
@@ -76,6 +80,10 @@ export const SkimQuestionPanel: React.FC<SkimQuestionPanelProps> = ({
   creatingVariant = false,
   onPrev,
   onHasIdeaNext,
+  canPrev,
+  canNext,
+  isRandomMode = false,
+  isRandomRoundComplete = false,
   onRequestHint,
   onRevealAnswer,
   onToggleImportant,
@@ -89,7 +97,9 @@ export const SkimQuestionPanel: React.FC<SkimQuestionPanelProps> = ({
   const answerVisible = stage >= 3;
   const l1 = hintBundle.level1;
   const l2 = hintBundle.level2;
-  const isLast = activeIdx >= totalCount - 1;
+  const effectiveCanPrev = canPrev !== undefined ? canPrev : activeIdx > 0;
+  const isLast = isRandomMode ? isRandomRoundComplete : activeIdx >= totalCount - 1;
+  const effectiveCanNext = canNext !== undefined ? canNext : totalCount > 1;
 
   // Smart mobile swipe left/right (avoids conflict with code/formula/table/image horizontal scroll)
   const touchStartRef = useRef<{ x: number; y: number; blocked: boolean } | null>(null);
@@ -113,8 +123,8 @@ export const SkimQuestionPanel: React.FC<SkimQuestionPanelProps> = ({
     const dy = t.clientY - start.y;
     if (Math.abs(dx) < 64 || Math.abs(dx) < Math.abs(dy) * 1.6) return;
     if (dx < 0) {
-      onHasIdeaNext();
-    } else if (activeIdx > 0) {
+      if (effectiveCanNext || isLast) onHasIdeaNext();
+    } else if (effectiveCanPrev) {
       onPrev();
     }
   };
@@ -223,7 +233,7 @@ export const SkimQuestionPanel: React.FC<SkimQuestionPanelProps> = ({
             type="button"
             data-testid="skim-prev-btn"
             onClick={onPrev}
-            disabled={activeIdx === 0}
+            disabled={!effectiveCanPrev}
             className="inline-flex items-center gap-1 rounded-xl border border-slate-200 px-3 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-40"
           >
             <ChevronLeft className="h-4 w-4" /> 上一题
@@ -294,10 +304,11 @@ export const SkimQuestionPanel: React.FC<SkimQuestionPanelProps> = ({
             type="button"
             data-testid="skim-next-idea-btn"
             onClick={onHasIdeaNext}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-700 shadow-xs"
+            disabled={totalCount <= 1 && !isLast}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-700 shadow-xs disabled:opacity-40"
             title="有思路并进入下一题（快捷键 Enter）"
           >
-            {isLast ? '有思路，查看本轮总结' : '有思路，下一题'}
+            {isLast ? '有思路，查看本轮总结' : isRandomMode ? '有思路，随机下一题' : '有思路，下一题'}
             <ArrowRight className="h-3.5 w-3.5" />
           </button>
         </div>

@@ -34,8 +34,10 @@ import {
   PenTool,
   X,
   CheckCircle2,
+  HelpCircle,
   MoreHorizontal,
   Pin,
+  Shuffle,
   Star,
 } from 'lucide-react';
 import {
@@ -60,6 +62,7 @@ import {
   SkimQuestionPanel,
   SkimSummaryModal,
   useDrillPersistence,
+  useRandomDrillNavigation,
   useSkimMode,
   type PastPaperMode,
   type PastPaperScopeFilter,
@@ -308,6 +311,10 @@ export const DrillView: React.FC<DrillViewProps> = ({
   const [gradingStageHint, setGradingStageHint] = useState('');
   const [instantJudge, setInstantJudge] = useState(true);
   const [autoNextOnCorrect, setAutoNextOnCorrect] = useState(false);
+  const [randomHelpOpen, setRandomHelpOpen] = useState(false);
+  const [randomRoundCompleteNotice, setRandomRoundCompleteNotice] = useState(false);
+  const autoNextTimerRef = useRef<number | null>(null);
+  const navGenerationRef = useRef<number>(0);
   const [previewAnswer, setPreviewAnswer] = useState(false);
   const [creatingVariant, setCreatingVariant] = useState(false);
   const [banner, setBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -857,6 +864,70 @@ export const DrillView: React.FC<DrillViewProps> = ({
   const totalDisplayCount = fixedPaperSession ? filteredPaperSlots.length : filteredQuestions.length;
   const effectiveNavPage = fixedPaperSession ? paperNavPage : navPage;
 
+  // Balanced KP Random Next Navigation (strictly scoped to user, course, mode, round, and active filters; bypassed in fixed past papers!)
+  const formalSubsetKey = useMemo(
+    () => (formalSubsetIds ? `${formalSubsetIds.length}:${formalSubsetIds[0] || ''}` : ''),
+    [formalSubsetIds]
+  );
+  const randomFilterKeyParams = useMemo(
+    () => ({
+      type: filterType,
+      chapterId: filterChapter,
+      kpId: filterKpId,
+      source: filterSource,
+      difficulty: filterDifficulty,
+      keyword: searchKeyword,
+      scopeFilter,
+      skimFilter: isSkimMode ? skim.skimFilter : 'all',
+      includeOutOfScope,
+      includeUnverified,
+      formalSubsetKey,
+    }),
+    [
+      filterType,
+      filterChapter,
+      filterKpId,
+      filterSource,
+      filterDifficulty,
+      searchKeyword,
+      scopeFilter,
+      isSkimMode,
+      skim.skimFilter,
+      includeOutOfScope,
+      includeUnverified,
+      formalSubsetKey,
+    ]
+  );
+  const randomNav = useRandomDrillNavigation({
+    userId,
+    courseId: course.id,
+    disabled: Boolean(fixedPaperSession),
+    mode: isSkimMode ? 'skim' : 'normal',
+    drillRoundNo: roundNo,
+    candidates: filteredQuestions,
+    currentQuestion: fixedPaperSession ? null : currentQ,
+    preferTeacherFocus: focusKeyPointsOnly,
+    filterKeyParams: randomFilterKeyParams,
+  });
+
+  // Cancel pending auto-next timer on any manual navigation or unmount (prevents double-skip races!)
+  const cancelPendingAutoNext = useCallback(() => {
+    navGenerationRef.current += 1;
+    if (autoNextTimerRef.current !== null) {
+      window.clearTimeout(autoNextTimerRef.current);
+      autoNextTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => cancelPendingAutoNext(), [cancelPendingAutoNext]);
+
+  // Clear round-complete prompt automatically whenever new candidates become available or mode/filters change
+  useEffect(() => {
+    if (!randomNav.isRoundComplete) {
+      setRandomRoundCompleteNotice(false);
+    }
+  }, [randomNav.isRoundComplete]);
+
   // Keep currentQuestionId / paperCurrentSlotKey aligned once questions load (NEVER clear during loading!)
   useEffect(() => {
     if (!hydrated || !questionsLoaded) return;
@@ -876,8 +947,15 @@ export const DrillView: React.FC<DrillViewProps> = ({
     }
     if (filteredQuestions.length === 0) return;
     if (!currentQuestionId || !filteredQuestions.some((q) => q.id === currentQuestionId)) {
-      setCurrentQuestionId(filteredQuestions[0].id);
-      setNavPage(0);
+      const preferredId =
+        randomNav.active &&
+        randomNav.state.currentQuestionId &&
+        filteredQuestions.some((q) => q.id === randomNav.state.currentQuestionId)
+          ? randomNav.state.currentQuestionId
+          : filteredQuestions[0].id;
+      const resolvedIdx = Math.max(0, filteredQuestions.findIndex((q) => q.id === preferredId));
+      setCurrentQuestionId(preferredId);
+      setNavPage(Math.floor(resolvedIdx / 50));
     } else {
       const resolvedIdx = filteredQuestions.findIndex((q) => q.id === currentQuestionId);
       if (resolvedIdx >= 0) {
@@ -885,7 +963,17 @@ export const DrillView: React.FC<DrillViewProps> = ({
         setNavPage((p) => (p === targetPage ? p : targetPage));
       }
     }
-  }, [hydrated, questionsLoaded, fixedPaperSession, filteredPaperSlots, paperCurrentSlotKey, filteredQuestions, currentQuestionId]);
+  }, [
+    hydrated,
+    questionsLoaded,
+    fixedPaperSession,
+    filteredPaperSlots,
+    paperCurrentSlotKey,
+    filteredQuestions,
+    currentQuestionId,
+    randomNav.active,
+    randomNav.state.currentQuestionId,
+  ]);
 
   // Scoped answer-sheet statistics (100% matches current filteredQuestions!)
   const scopedStats = useMemo(() => {
@@ -1058,7 +1146,8 @@ export const DrillView: React.FC<DrillViewProps> = ({
   );
 
   const goToIndex = useCallback(
-    (nextIdx: number) => {
+    (nextIdx: number, options?: { fromRandomEngine?: boolean }) => {
+      cancelPendingAutoNext();
       if (fixedPaperSession) {
         if (filteredPaperSlots.length === 0) return;
         const clamped = Math.max(0, Math.min(filteredPaperSlots.length - 1, nextIdx));
@@ -1079,6 +1168,9 @@ export const DrillView: React.FC<DrillViewProps> = ({
       const clamped = Math.max(0, Math.min(filteredQuestions.length - 1, nextIdx));
       const target = filteredQuestions[clamped];
       if (!target) return;
+      if (randomNav.active && !options?.fromRandomEngine) {
+        randomNav.recordManualJump(target);
+      }
       const nextNav = Math.floor(clamped / 50);
       if (isSkimMode) {
         if (currentQ && currentQ.id !== target.id) {
@@ -1093,10 +1185,99 @@ export const DrillView: React.FC<DrillViewProps> = ({
       setCurrentQuestionId(target.id);
       setNavPage(nextNav);
     },
-    [fixedPaperSession, filteredPaperSlots, filteredQuestions, isSkimMode, currentQ, skim, coordinatorRef, flushNow]
+    [
+      cancelPendingAutoNext,
+      fixedPaperSession,
+      filteredPaperSlots,
+      filteredQuestions,
+      randomNav,
+      isSkimMode,
+      currentQ,
+      skim,
+      coordinatorRef,
+      flushNow,
+    ]
   );
 
+  const navigateToQuestionById = useCallback(
+    (qId: string, options?: { fromRandomEngine?: boolean }) => {
+      const idx = filteredQuestions.findIndex((q) => q.id === qId);
+      if (idx >= 0) {
+        goToIndex(idx, options);
+      }
+    },
+    [filteredQuestions, goToIndex]
+  );
+
+  const canPrevQuestion = fixedPaperSession
+    ? activeIdx > 0
+    : randomNav.active
+      ? randomNav.canGoPrev
+      : activeIdx > 0;
+
+  const canNextQuestion = fixedPaperSession
+    ? activeIdx < totalDisplayCount - 1
+    : randomNav.active
+      ? filteredQuestions.length > 1
+      : activeIdx < totalDisplayCount - 1;
+
+  const handleGoPrev = useCallback(() => {
+    cancelPendingAutoNext();
+    if (!fixedPaperSession && randomNav.active) {
+      const prevId = randomNav.stepPrev();
+      if (prevId) {
+        navigateToQuestionById(prevId, { fromRandomEngine: true });
+      }
+      return;
+    }
+    if (activeIdx > 0) {
+      goToIndex(activeIdx - 1);
+    }
+  }, [cancelPendingAutoNext, fixedPaperSession, randomNav, navigateToQuestionById, activeIdx, goToIndex]);
+
+  const handleGoNext = useCallback(() => {
+    cancelPendingAutoNext();
+    if (!fixedPaperSession && randomNav.active) {
+      const res = randomNav.drawNext();
+      if (res.status === 'history_forward' || res.status === 'picked') {
+        setRandomRoundCompleteNotice(false);
+        navigateToQuestionById(res.nextQuestionId, { fromRandomEngine: true });
+      } else if (res.status === 'round_complete') {
+        setRandomRoundCompleteNotice(true);
+      }
+      return;
+    }
+    if (activeIdx < totalDisplayCount - 1) {
+      goToIndex(activeIdx + 1);
+    }
+  }, [
+    cancelPendingAutoNext,
+    fixedPaperSession,
+    randomNav,
+    navigateToQuestionById,
+    activeIdx,
+    totalDisplayCount,
+    goToIndex,
+  ]);
+
+  const handleGoNextRef = useRef(handleGoNext);
+  handleGoNextRef.current = handleGoNext;
+
+  const handleStartNewRandomRound = useCallback(() => {
+    cancelPendingAutoNext();
+    randomNav.startNewRound(currentQ);
+    setRandomRoundCompleteNotice(false);
+    // Draw the first fresh random question right away if more than 1 candidate exists
+    if (filteredQuestions.length > 1) {
+      const res = randomNav.drawNext();
+      if (res.status === 'picked' || res.status === 'history_forward') {
+        navigateToQuestionById(res.nextQuestionId, { fromRandomEngine: true });
+      }
+    }
+  }, [cancelPendingAutoNext, randomNav, currentQ, filteredQuestions.length, navigateToQuestionById]);
+
   const handleSkimHasIdeaNext = useCallback(() => {
+    cancelPendingAutoNext();
     if (!currentQ) return;
     if (fixedPaperSession) {
       const isLast = activeIdx >= filteredPaperSlots.length - 1;
@@ -1111,6 +1292,21 @@ export const DrillView: React.FC<DrillViewProps> = ({
       }
       return;
     }
+    if (randomNav.active) {
+      const res = randomNav.drawNext();
+      if (res.status === 'picked' || res.status === 'history_forward') {
+        const nextIdx = filteredQuestions.findIndex((q) => q.id === res.nextQuestionId);
+        skim.markHasIdea(currentQ.id, res.nextQuestionId);
+        setRandomRoundCompleteNotice(false);
+        setCurrentQuestionId(res.nextQuestionId);
+        if (nextIdx >= 0) setNavPage(Math.floor(nextIdx / 50));
+      } else {
+        skim.markHasIdea(currentQ.id, currentQ.id);
+        setRandomRoundCompleteNotice(true);
+        setSkimSummaryOpen(true);
+      }
+      return;
+    }
     const isLast = activeIdx >= filteredQuestions.length - 1;
     const nextQ = !isLast ? filteredQuestions[activeIdx + 1] : null;
     skim.markHasIdea(currentQ.id, nextQ ? nextQ.id : currentQ.id);
@@ -1120,7 +1316,16 @@ export const DrillView: React.FC<DrillViewProps> = ({
     } else {
       setSkimSummaryOpen(true);
     }
-  }, [currentQ, fixedPaperSession, activeIdx, filteredPaperSlots, filteredQuestions, skim]);
+  }, [
+    cancelPendingAutoNext,
+    currentQ,
+    fixedPaperSession,
+    activeIdx,
+    filteredPaperSlots,
+    filteredQuestions,
+    randomNav,
+    skim,
+  ]);
 
   const handleStartFormalFromSkimWeak = useCallback(
     (targetIds: string[]) => {
@@ -1310,13 +1515,25 @@ export const DrillView: React.FC<DrillViewProps> = ({
         res.isCorrect &&
         ['single_choice', 'true_false'].includes(q.type)
       ) {
-        const curIdx = fixedPaperSession
-          ? filteredPaperSlots.findIndex((s) => s.status === 'ok' && s.question.id === q.id)
-          : filteredQuestions.findIndex((x) => x.id === q.id);
-        const maxLen = fixedPaperSession ? filteredPaperSlots.length : filteredQuestions.length;
-        if (curIdx >= 0 && curIdx < maxLen - 1) {
-          setTimeout(() => {
-            goToIndex(curIdx + 1);
+        cancelPendingAutoNext();
+        const scheduledGen = navGenerationRef.current;
+        const canAutoAdvance = fixedPaperSession
+          ? (() => {
+              const curIdx = filteredPaperSlots.findIndex((s) => s.status === 'ok' && s.question.id === q.id);
+              return curIdx >= 0 && curIdx < filteredPaperSlots.length - 1;
+            })()
+          : randomNav.active
+            ? randomNav.canGoNext
+            : (() => {
+                const curIdx = filteredQuestions.findIndex((x) => x.id === q.id);
+                return curIdx >= 0 && curIdx < filteredQuestions.length - 1;
+              })();
+
+        if (canAutoAdvance) {
+          autoNextTimerRef.current = window.setTimeout(() => {
+            autoNextTimerRef.current = null;
+            if (navGenerationRef.current !== scheduledGen || drillWorkbenchOpenRef.current) return;
+            handleGoNextRef.current();
           }, 450);
         }
       }
@@ -1358,12 +1575,12 @@ export const DrillView: React.FC<DrillViewProps> = ({
 
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
-        goToIndex(activeIdx - 1);
+        handleGoPrev();
         return;
       }
       if (e.key === 'ArrowRight') {
         e.preventDefault();
-        goToIndex(activeIdx + 1);
+        handleGoNext();
         return;
       }
 
@@ -1408,7 +1625,8 @@ export const DrillView: React.FC<DrillViewProps> = ({
   }, [
     currentQ,
     activeIdx,
-    goToIndex,
+    handleGoPrev,
+    handleGoNext,
     isSkimMode,
     skim,
     handleSkimHasIdeaNext,
@@ -1712,6 +1930,19 @@ export const DrillView: React.FC<DrillViewProps> = ({
                   ? `原卷 ${totalDisplayCount}/${paperSlots.length}`
                   : `${activeTypeLabel} · ${filteredQuestions.length}题`}
               </span>
+
+              {!fixedPaperSession && randomNav.active && (
+                <span
+                  data-testid="drill-random-badge"
+                  className="inline-flex items-center gap-1 rounded-full bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-[11px] font-semibold text-indigo-700 whitespace-nowrap shrink-0"
+                  title="已开启知识点均衡随机下一题"
+                >
+                  <Shuffle className="h-3 w-3 shrink-0" />
+                  <span>
+                    随机 {randomNav.visitedCountInScope}/{filteredQuestions.length}
+                  </span>
+                </span>
+              )}
 
               {!isSkimMode && formalSubsetIds && (
                 <button
@@ -2136,6 +2367,45 @@ export const DrillView: React.FC<DrillViewProps> = ({
                       />
                       答对自动下一题
                     </label>
+                    <span className="relative inline-flex items-center gap-1">
+                      <label
+                        className="inline-flex items-center gap-1.5 cursor-pointer"
+                        title="随机切换题目，优先覆盖不同知识点，减少连续重复。"
+                      >
+                        <input
+                          type="checkbox"
+                          data-testid="drill-random-next-checkbox"
+                          checked={randomNav.enabled}
+                          onChange={(e) => {
+                            cancelPendingAutoNext();
+                            randomNav.setEnabled(e.target.checked);
+                            if (!e.target.checked) setRandomRoundCompleteNotice(false);
+                          }}
+                          className="rounded border-slate-300 text-indigo-600"
+                        />
+                        随机下一题
+                      </label>
+                      <button
+                        type="button"
+                        data-testid="drill-random-help-btn"
+                        aria-label="随机下一题说明"
+                        title="随机切换题目，优先覆盖不同知识点，减少连续重复。"
+                        onClick={() => setRandomHelpOpen((v) => !v)}
+                        onBlur={() => setRandomHelpOpen(false)}
+                        className="inline-flex items-center justify-center rounded-full p-0.5 text-slate-400 hover:text-indigo-600"
+                      >
+                        <HelpCircle className="h-3.5 w-3.5" />
+                      </button>
+                      {randomHelpOpen && (
+                        <div
+                          role="tooltip"
+                          data-testid="drill-random-help-popover"
+                          className="absolute bottom-full left-0 z-30 mb-1.5 w-56 rounded-xl border border-slate-200 bg-slate-900 px-2.5 py-2 text-[11px] leading-relaxed text-white shadow-lg"
+                        >
+                          随机切换题目，优先覆盖不同知识点，减少连续重复。
+                        </div>
+                      )}
+                    </span>
                     <label className="inline-flex items-center gap-1.5 cursor-pointer" title="普通练习默认包含待核验题目，取消勾选可仅刷已核验/已纠正题">
                       <input
                         type="checkbox"
@@ -2666,11 +2936,7 @@ export const DrillView: React.FC<DrillViewProps> = ({
                     ) && (
                       <MissingImageNotice
                         reason={currentQ.missingImageReason}
-                        onSkip={() => {
-                          if (activeIdx + 1 < totalDisplayCount) {
-                            setCurrentQuestionId(filteredQuestions[activeIdx + 1].id);
-                          }
-                        }}
+                        onSkip={handleGoNext}
                       />
                     )}
                 </div>
@@ -2702,8 +2968,12 @@ export const DrillView: React.FC<DrillViewProps> = ({
                     isAdmin={isAdmin}
                     hasExternalTiku={hasExternalTiku}
                     creatingVariant={creatingVariant}
-                    onPrev={() => goToIndex(activeIdx - 1)}
+                    onPrev={handleGoPrev}
                     onHasIdeaNext={handleSkimHasIdeaNext}
+                    canPrev={canPrevQuestion}
+                    canNext={canNextQuestion}
+                    isRandomMode={randomNav.active}
+                    isRandomRoundComplete={randomNav.isRoundComplete}
                     onRequestHint={(lvl) => void skim.requestHint(currentQ.id, lvl)}
                     onRevealAnswer={() => skim.revealAnswer(currentQ.id)}
                     onToggleImportant={() => skim.toggleImportant(currentQ.id)}
@@ -2758,8 +3028,8 @@ export const DrillView: React.FC<DrillViewProps> = ({
                         imageDataOverride: encoded,
                       });
                     }}
-                    onPrevQuestion={activeIdx > 0 ? () => goToIndex(activeIdx - 1) : undefined}
-                    onNextQuestion={activeIdx < totalDisplayCount - 1 ? () => goToIndex(activeIdx + 1) : undefined}
+                    onPrevQuestion={canPrevQuestion ? handleGoPrev : undefined}
+                    onNextQuestion={canNextQuestion ? handleGoNext : undefined}
                   />
 
                   {currentQ.type === 'single_choice' && (
@@ -2932,6 +3202,27 @@ export const DrillView: React.FC<DrillViewProps> = ({
                   </div>
                 )}
 
+                {/* Random Round Completion Prompt (shown cleanly when all candidates in current filter have been visited) */}
+                {!fixedPaperSession && randomNav.active && (randomRoundCompleteNotice || randomNav.isRoundComplete) && (
+                  <div
+                    data-testid="drill-random-round-complete"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-200 bg-indigo-50/80 px-3.5 py-2.5 text-xs text-indigo-900"
+                  >
+                    <span className="inline-flex items-center gap-1.5 font-semibold">
+                      <CheckCircle2 className="h-4 w-4 text-indigo-600 shrink-0" />
+                      本轮随机练习已完成（已覆盖当前范围全部 {filteredQuestions.length} 题）
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="drill-random-new-round-btn"
+                      onClick={handleStartNewRandomRound}
+                      className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1 text-xs font-bold text-white hover:bg-indigo-700"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" /> 开启新一轮
+                    </button>
+                  </div>
+                )}
+
                 {/* Stable Compact Bottom Action Bar (safe-area aware, zero wrap!) */}
                 <div
                   data-testid="drill-bottom-action-bar"
@@ -2953,8 +3244,9 @@ export const DrillView: React.FC<DrillViewProps> = ({
                     )}
                     <button
                       type="button"
-                      onClick={() => goToIndex(activeIdx - 1)}
-                      disabled={activeIdx === 0}
+                      data-testid="drill-prev-btn"
+                      onClick={handleGoPrev}
+                      disabled={!canPrevQuestion}
                       className="inline-flex h-10 items-center gap-1 rounded-xl border border-slate-200 px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40 whitespace-nowrap shrink-0"
                     >
                       <ChevronLeft className="h-4 w-4 shrink-0" />
@@ -2987,11 +3279,12 @@ export const DrillView: React.FC<DrillViewProps> = ({
 
                     <button
                       type="button"
-                      onClick={() => goToIndex(activeIdx + 1)}
-                      disabled={activeIdx >= totalDisplayCount - 1}
+                      data-testid="drill-next-btn"
+                      onClick={handleGoNext}
+                      disabled={!canNextQuestion}
                       className="inline-flex h-10 items-center gap-1 rounded-xl border border-slate-200 px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40 whitespace-nowrap shrink-0"
                     >
-                      <span className="hidden sm:inline">下一题</span>
+                      <span className="hidden sm:inline">{randomNav.active ? '随机下一题' : '下一题'}</span>
                       <ChevronRight className="h-4 w-4 shrink-0" />
                     </button>
                   </div>
@@ -3903,8 +4196,8 @@ export const DrillView: React.FC<DrillViewProps> = ({
             totalQuestions={totalDisplayCount}
             allowFormalAnswer={!isSkimMode && !wbIsObj && !grading && !processingPhoto}
             studyContext={wbStudyContext}
-            onPrevQuestion={activeIdx > 0 ? () => goToIndex(activeIdx - 1) : undefined}
-            onNextQuestion={activeIdx < totalDisplayCount - 1 ? () => goToIndex(activeIdx + 1) : undefined}
+            onPrevQuestion={canPrevQuestion ? handleGoPrev : undefined}
+            onNextQuestion={canNextQuestion ? handleGoNext : undefined}
             onApplyFormalImages={(imgs, meta) => {
               applyDrillHwImages(imgs, meta.targetQuestionId);
             }}
@@ -3957,15 +4250,15 @@ export const DrillView: React.FC<DrillViewProps> = ({
               }`,
               questionNav: {
                 label: `${activeIdx + 1}/${totalDisplayCount}`,
-                canPrev: activeIdx > 0,
-                canNext: activeIdx < totalDisplayCount - 1,
+                canPrev: canPrevQuestion,
+                canNext: canNextQuestion,
                 onPrev: () => {
                   setNoteStudio((prev) => ({ ...prev, noteId: null, pageIndex: null, appendBlankPage: false }));
-                  goToIndex(activeIdx - 1);
+                  handleGoPrev();
                 },
                 onNext: () => {
                   setNoteStudio((prev) => ({ ...prev, noteId: null, pageIndex: null, appendBlankPage: false }));
-                  goToIndex(activeIdx + 1);
+                  handleGoNext();
                 },
               },
               content: (
