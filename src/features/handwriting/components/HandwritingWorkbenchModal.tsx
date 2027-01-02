@@ -785,9 +785,39 @@ export const HandwritingWorkbenchModal: React.FC<HandwritingWorkbenchModalProps>
     setToast('已加载原图底纸');
   };
 
-  const isDarkTheme =
-    typeof document !== 'undefined' &&
-    (document.documentElement.dataset.theme === 'dark' || document.documentElement.classList.contains('dark'));
+  const [isDarkTheme, setIsDarkTheme] = useState<boolean>(() => {
+    if (typeof document === 'undefined') return false;
+    return document.documentElement.dataset.theme === 'dark' || document.documentElement.classList.contains('dark');
+  });
+
+  // React to live light / dark / eyecare theme switches without reopening the workbench
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const syncTheme = () => {
+      setIsDarkTheme(
+        document.documentElement.dataset.theme === 'dark' || document.documentElement.classList.contains('dark')
+      );
+    };
+    syncTheme();
+    if (typeof MutationObserver === 'undefined') return;
+    const mo = new MutationObserver(syncTheme);
+    mo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'class'] });
+    return () => mo.disconnect();
+  }, []);
+
+  // Guard against writing onto a blank sheet before IndexedDB/server hydration settles (bounded to 3.5s max)
+  const isSheetHydrated = isPersonalNoteTab ? personalNoteHook.syncStatus !== 'loading' : activeHook.hydrated;
+  const [hydrationGraceExpired, setHydrationGraceExpired] = useState(false);
+  useEffect(() => {
+    if (isSheetHydrated) {
+      setHydrationGraceExpired(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setHydrationGraceExpired(true), 3500);
+    return () => window.clearTimeout(timer);
+  }, [isSheetHydrated, question.id, sheetTab]);
+  const waitingForHydration = !isSheetHydrated && !hydrationGraceExpired;
+
   const darkPaper = isDarkTheme && !prefs.keepWhitePaperInDarkMode;
 
   const formalNonBlankCount = allowFormalAnswer ? countNonBlankPages(answerDocHook.doc) : 0;
@@ -1404,7 +1434,16 @@ export const HandwritingWorkbenchModal: React.FC<HandwritingWorkbenchModalProps>
             </div>
           )}
 
-          <div className="flex-1 min-h-0 flex flex-row overflow-hidden">
+          <div className="relative flex-1 min-h-0 flex flex-row overflow-hidden">
+            {waitingForHydration && (
+              <div
+                data-testid="hw-hydrating-pill"
+                className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-30 inline-flex items-center gap-1.5 rounded-full border border-indigo-200 dark:border-indigo-800 bg-white/95 dark:bg-slate-900/95 px-3 py-1 text-xs font-semibold text-indigo-700 dark:text-indigo-300 shadow-sm"
+              >
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                正在恢复历史草稿，避免覆盖已有笔迹...
+              </div>
+            )}
             {prefs.toolbarPosition === 'left' && toolbarElement}
 
             <HandwritingCanvasStage
@@ -1425,6 +1464,7 @@ export const HandwritingWorkbenchModal: React.FC<HandwritingWorkbenchModalProps>
               darkPaper={darkPaper}
               zoom={zoom}
               onZoomChange={setZoom}
+              readOnly={waitingForHydration}
               sheetKind={sheetTab === 'answer' ? 'answer' : 'scratchpad'}
               otherPages={effectiveDoc.pages
                 .filter((p) => p.id !== effectiveActivePage.id)

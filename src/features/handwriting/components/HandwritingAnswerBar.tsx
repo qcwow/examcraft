@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Camera,
   Image as ImageIcon,
@@ -12,11 +12,7 @@ import type { HandwritingAnswerMode, Question } from '../../../shared/types';
 import { decodeAnswerImagesPayload, encodeAnswerImagesPayload } from '../engine/geometry';
 import { loadHandwritingPrefs, saveHandwritingPrefs } from '../storage/handwritingStorage';
 import type { WorkbenchStudyContext } from './WorkbenchQuestionPane';
-
-// On-demand lazy load: normal non-handwriting desktop users pay ZERO canvas bundle cost!
-const LazyHandwritingWorkbenchModal = lazy(() =>
-  import('./HandwritingWorkbenchModal').then((m) => ({ default: m.HandwritingWorkbenchModal }))
-);
+import { HandwritingWorkbenchHost, preloadHandwritingWorkbench } from './HandwritingWorkbenchHost';
 
 interface HandwritingAnswerBarProps {
   userId: string;
@@ -183,6 +179,8 @@ export const HandwritingAnswerBar: React.FC<HandwritingAnswerBarProps> = ({
           <button
             type="button"
             data-testid="open-scratchpad-btn"
+            onPointerEnter={preloadHandwritingWorkbench}
+            onFocus={preloadHandwritingWorkbench}
             onClick={() => openSheet('scratchpad', null)}
             className="inline-flex items-center gap-1 rounded-xl border border-amber-300 bg-amber-50 px-2.5 py-1 text-xs font-bold text-amber-800 hover:bg-amber-100"
           >
@@ -275,49 +273,41 @@ export const HandwritingAnswerBar: React.FC<HandwritingAnswerBarProps> = ({
         </div>
       )}
 
-      {/* Local Lazy-Loaded Workbench Modal (used when parent does NOT lift the modal) */}
+      {/* Local Resilient Lazy-Loaded Workbench Host (theme-aware skeleton + local ErrorBoundary, ZERO black overlay!) */}
       {!onRequestOpenWorkbench && modalState.open && (
-        <Suspense
-          fallback={
-            <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 text-white text-sm gap-2">
-              <Loader2 className="h-5 w-5 animate-spin" /> 加载手写板...
-            </div>
+        <HandwritingWorkbenchHost
+          userId={userId}
+          courseId={courseId}
+          question={question}
+          examId={examId}
+          examItemId={examItemId}
+          initialSheet={modalState.sheet}
+          initialAnnotateMedia={modalState.annotateMedia}
+          textAnswer={textAnswer}
+          currentAnswer={currentAnswer}
+          onSelectObjectiveAnswer={onSelectObjectiveAnswer}
+          extraPhotoDataUrl={preservedExtraPhoto}
+          timerText={timerText}
+          questionNumberLabel={questionNumberLabel}
+          questionIndex={questionIndex}
+          totalQuestions={totalQuestions}
+          allowFormalAnswer={!isObjective && !disabled}
+          studyContext={studyContext}
+          onPrevQuestion={onPrevQuestion}
+          onNextQuestion={onNextQuestion}
+          onApplyFormalImages={(imgs) => {
+            applyMergedImages(imgs);
+          }}
+          onSubmitDirectly={
+            onSubmitDirectly
+              ? async (imgs) => {
+                  const encoded = applyMergedImages(imgs);
+                  await onSubmitDirectly(encoded);
+                }
+              : undefined
           }
-        >
-          <LazyHandwritingWorkbenchModal
-            userId={userId}
-            courseId={courseId}
-            question={question}
-            examId={examId}
-            examItemId={examItemId}
-            initialSheet={modalState.sheet}
-            initialAnnotateMedia={modalState.annotateMedia}
-            textAnswer={textAnswer}
-            currentAnswer={currentAnswer}
-            onSelectObjectiveAnswer={onSelectObjectiveAnswer}
-            extraPhotoDataUrl={preservedExtraPhoto}
-            timerText={timerText}
-            questionNumberLabel={questionNumberLabel}
-            questionIndex={questionIndex}
-            totalQuestions={totalQuestions}
-            allowFormalAnswer={!isObjective && !disabled}
-            studyContext={studyContext}
-            onPrevQuestion={onPrevQuestion}
-            onNextQuestion={onNextQuestion}
-            onApplyFormalImages={(imgs) => {
-              applyMergedImages(imgs);
-            }}
-            onSubmitDirectly={
-              onSubmitDirectly
-                ? async (imgs) => {
-                    const encoded = applyMergedImages(imgs);
-                    await onSubmitDirectly(encoded);
-                  }
-                : undefined
-            }
-            onClose={() => setModalState((prev) => ({ ...prev, open: false }))}
-          />
-        </Suspense>
+          onClose={() => setModalState((prev) => ({ ...prev, open: false }))}
+        />
       )}
     </div>
   );

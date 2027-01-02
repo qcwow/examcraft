@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ClipboardList,
   Sparkles,
@@ -74,15 +74,11 @@ import {
   encodeAnswerImagesPayload,
   findScratchpadOnlyExamItemLabels,
   HandwritingAnswerBar,
+  HandwritingWorkbenchHost,
   loadLocalHandwritingDoc,
+  preloadHandwritingWorkbench,
   SubmittedHandwritingGallery,
 } from '../features/handwriting';
-
-const LazyExamHandwritingWorkbenchModal = lazy(() =>
-  import('../features/handwriting/components/HandwritingWorkbenchModal').then((m) => ({
-    default: m.HandwritingWorkbenchModal,
-  }))
-);
 import { QuestionVerifyBar } from './QuestionVerifyBar';
 import { MaterialAnalysisInput, MaterialSubScoresView } from './MaterialAnalysisSection';
 import {
@@ -253,7 +249,10 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
     coordinatorRef.current = null;
   };
 
-  useEffect(() => () => disposeCoordinator(), []);
+  useEffect(() => {
+    preloadHandwritingWorkbench();
+    return () => disposeCoordinator();
+  }, []);
 
   const loadExams = () => {
     examApi.listByCourse(course.id).then(setExams).catch(() => {});
@@ -2371,51 +2370,43 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
             });
           };
           return (
-            <Suspense
-              fallback={
-                <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 text-white text-sm gap-2">
-                  <Loader2 className="h-5 w-5 animate-spin" /> 加载手写板...
-                </div>
+            <HandwritingWorkbenchHost
+              userId={userId || 'anon'}
+              courseId={course.id}
+              question={wbQ}
+              examId={activeExam.id}
+              examItemId={wbItem.id}
+              initialSheet={activeWorkbench.initialSheet}
+              initialAnnotateMedia={activeWorkbench.annotateMedia}
+              textAnswer={localAnswers[wbItem.id] || ''}
+              currentAnswer={localAnswers[wbItem.id] || ''}
+              onSelectObjectiveAnswer={(nextAns) => updateAnswer(wbItem.id, nextAns)}
+              extraPhotoDataUrl={wbExtraPhoto}
+              timerText={
+                secondsLeft !== null
+                  ? `${formatClock(secondsLeft)}${timerPaused ? ' (已暂停)' : ''}`
+                  : null
               }
-            >
-              <LazyExamHandwritingWorkbenchModal
-                userId={userId || 'anon'}
-                courseId={course.id}
-                question={wbQ}
-                examId={activeExam.id}
-                examItemId={wbItem.id}
-                initialSheet={activeWorkbench.initialSheet}
-                initialAnnotateMedia={activeWorkbench.annotateMedia}
-                textAnswer={localAnswers[wbItem.id] || ''}
-                currentAnswer={localAnswers[wbItem.id] || ''}
-                onSelectObjectiveAnswer={(nextAns) => updateAnswer(wbItem.id, nextAns)}
-                extraPhotoDataUrl={wbExtraPhoto}
-                timerText={
-                  secondsLeft !== null
-                    ? `${formatClock(secondsLeft)}${timerPaused ? ' (已暂停)' : ''}`
-                    : null
-                }
-                questionNumberLabel={
-                  activeExam.isPastExam && wbItem.rawNumber ? `第 ${wbItem.rawNumber} 题` : `第 ${wbIdx + 1} 题`
-                }
-                questionIndex={wbIdx}
-                totalQuestions={activeExam.items.length}
-                allowFormalAnswer={!wbIsObj && !submitting && !savingDraft}
-                studyContext={{ studyMode: 'formal_exam' }}
-                onPrevQuestion={wbIdx > 0 ? () => navigateExamItem(wbIdx - 1) : undefined}
-                onNextQuestion={wbIdx < activeExam.items.length - 1 ? () => navigateExamItem(wbIdx + 1) : undefined}
-                onApplyFormalImages={(imgs, meta) => {
-                  const targetId = meta.targetExamItemId || wbItem.id;
-                  const existingAll = decodeAnswerImagesPayload(latestPhotosRef.current[targetId] || '');
-                  const prevExported = liftedHwExportMapRef.current.get(targetId) || new Set<string>();
-                  const preserved = existingAll.filter((img) => !prevExported.has(img));
-                  liftedHwExportMapRef.current.set(targetId, new Set(imgs));
-                  const merged = [...imgs, ...preserved].slice(0, 6);
-                  updatePhoto(targetId, encodeAnswerImagesPayload(merged));
-                }}
-                onClose={() => setActiveWorkbench(null)}
-              />
-            </Suspense>
+              questionNumberLabel={
+                activeExam.isPastExam && wbItem.rawNumber ? `第 ${wbItem.rawNumber} 题` : `第 ${wbIdx + 1} 题`
+              }
+              questionIndex={wbIdx}
+              totalQuestions={activeExam.items.length}
+              allowFormalAnswer={!wbIsObj && !submitting && !savingDraft}
+              studyContext={{ studyMode: 'formal_exam' }}
+              onPrevQuestion={wbIdx > 0 ? () => navigateExamItem(wbIdx - 1) : undefined}
+              onNextQuestion={wbIdx < activeExam.items.length - 1 ? () => navigateExamItem(wbIdx + 1) : undefined}
+              onApplyFormalImages={(imgs, meta) => {
+                const targetId = meta.targetExamItemId || wbItem.id;
+                const existingAll = decodeAnswerImagesPayload(latestPhotosRef.current[targetId] || '');
+                const prevExported = liftedHwExportMapRef.current.get(targetId) || new Set<string>();
+                const preserved = existingAll.filter((img) => !prevExported.has(img));
+                liftedHwExportMapRef.current.set(targetId, new Set(imgs));
+                const merged = [...imgs, ...preserved].slice(0, 6);
+                updatePhoto(targetId, encodeAnswerImagesPayload(merged));
+              }}
+              onClose={() => setActiveWorkbench(null)}
+            />
           );
         })()}
       </div>

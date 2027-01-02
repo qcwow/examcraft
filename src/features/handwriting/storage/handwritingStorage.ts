@@ -170,9 +170,20 @@ export function createEmptyDocument(params: {
   };
 }
 
+const IDB_OPEN_TIMEOUT_MS = 2500;
+const IDB_TX_TIMEOUT_MS = 2500;
+
 function openIdb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val: IDBDatabase | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(val);
+    };
+    const timer = setTimeout(() => finish(null), IDB_OPEN_TIMEOUT_MS);
     try {
       const req = indexedDB.open(IDB_NAME, IDB_VERSION);
       req.onupgradeneeded = () => {
@@ -181,10 +192,11 @@ function openIdb(): Promise<IDBDatabase | null> {
           db.createObjectStore(IDB_STORE, { keyPath: 'storageKey' });
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
+      req.onsuccess = () => finish(req.result);
+      req.onerror = () => finish(null);
+      req.onblocked = () => finish(null);
     } catch {
-      resolve(null);
+      finish(null);
     }
   });
 }
@@ -212,20 +224,40 @@ export async function loadLocalHandwritingDoc(
   const key = scopedIdbKey(userId, scopeKey);
   const normalize = (rec: Partial<StoredLocalHandwritingRecord> | null): StoredLocalHandwritingRecord | null => {
     if (!rec?.doc || rec.userId !== userId) return null;
+    if (!Array.isArray(rec.doc.pages) || rec.doc.pages.length === 0) return null;
+    const sanitizedPages = rec.doc.pages
+      .filter((p) => p && typeof p === 'object' && typeof p.id === 'string')
+      .map((p, idx) => ({
+        ...p,
+        order: typeof p.order === 'number' ? p.order : idx,
+        width: Number.isFinite(Number(p.width)) && Number(p.width) > 0 ? Number(p.width) : 1000,
+        height: Number.isFinite(Number(p.height)) && Number(p.height) > 0 ? Number(p.height) : 1414,
+        strokes: Array.isArray(p.strokes) ? p.strokes : [],
+        shapes: Array.isArray(p.shapes) ? p.shapes : [],
+        texts: Array.isArray(p.texts) ? p.texts : [],
+      }));
+    if (sanitizedPages.length === 0) return null;
+    const safeDoc: HandwritingDocument = {
+      ...rec.doc,
+      pages: sanitizedPages,
+      activePageId: sanitizedPages.some((p) => p.id === rec.doc!.activePageId)
+        ? rec.doc.activePageId
+        : sanitizedPages[0].id,
+    };
     const dirty = Boolean(rec.dirty);
     return {
       storageKey: rec.storageKey || key,
       userId,
       scopeKey,
-      doc: rec.doc,
+      doc: safeDoc,
       dirty,
-      baseVersion: typeof rec.baseVersion === 'number' ? rec.baseVersion : Number(rec.doc.version || 0),
+      baseVersion: typeof rec.baseVersion === 'number' ? rec.baseVersion : Number(safeDoc.version || 0),
       baseDoc: rec.baseDoc ?? null,
       editSeq: typeof rec.editSeq === 'number' ? rec.editSeq : dirty ? 1 : 0,
       savedSeq: typeof rec.savedSeq === 'number' ? rec.savedSeq : dirty ? 0 : 0,
       conflictServerDoc: rec.conflictServerDoc ?? null,
       conflictReasons: Array.isArray(rec.conflictReasons) ? rec.conflictReasons : undefined,
-      savedAt: rec.savedAt || rec.doc.updatedAt || new Date().toISOString(),
+      savedAt: rec.savedAt || safeDoc.updatedAt || new Date().toISOString(),
     };
   };
 
@@ -233,10 +265,18 @@ export async function loadLocalHandwritingDoc(
   if (db) {
     try {
       const record = await new Promise<StoredLocalHandwritingRecord | null>((resolve) => {
+        let settled = false;
+        const done = (v: StoredLocalHandwritingRecord | null) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(txTimer);
+          resolve(v);
+        };
+        const txTimer = setTimeout(() => done(null), IDB_TX_TIMEOUT_MS);
         const tx = db.transaction(IDB_STORE, 'readonly');
         const req = tx.objectStore(IDB_STORE).get(key);
-        req.onsuccess = () => resolve((req.result as StoredLocalHandwritingRecord) || null);
-        req.onerror = () => resolve(null);
+        req.onsuccess = () => done((req.result as StoredLocalHandwritingRecord) || null);
+        req.onerror = () => done(null);
       });
       const norm = normalize(record);
       if (norm) return norm;

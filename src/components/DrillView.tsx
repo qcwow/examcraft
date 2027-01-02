@@ -98,17 +98,14 @@ import { StructuredTableRenderer } from '../shared/components/StructuredTableRen
 import { AnswerPhoto } from './AnswerMedia';
 import {
   HandwritingAnswerBar,
+  HandwritingWorkbenchHost,
+  preloadHandwritingWorkbench,
   SubmittedHandwritingGallery,
   decodeAnswerImagesPayload,
   encodeAnswerImagesPayload,
   type WorkbenchStudyContext,
 } from '../features/handwriting';
 
-const LazyDrillHandwritingWorkbenchModal = lazy(() =>
-  import('../features/handwriting/components/HandwritingWorkbenchModal').then((m) => ({
-    default: m.HandwritingWorkbenchModal,
-  }))
-);
 const LazyDrillNoteStudioModal = lazy(() =>
   import('../features/notes/components/NoteStudioModal').then((m) => ({
     default: m.NoteStudioModal,
@@ -325,6 +322,11 @@ export const DrillView: React.FC<DrillViewProps> = ({
   drillWorkbenchOpenRef.current = drillWorkbench.open;
   const liftedHwExportMapRef = useRef<Map<string, Set<string>>>(new Map());
   const inFlightGradeRef = useRef<string | null>(null);
+
+  // Idle-preload the Handwriting Workbench chunk so opening 草稿纸 / 手写答题 is instant (zero flash)
+  useEffect(() => {
+    preloadHandwritingWorkbench();
+  }, []);
 
   // Unified per-user personal notes & bookmarks store (shared with Global AI, Question AI Drawer & My Notes)
   const notesStore = usePersonalNotesStore(userId);
@@ -3880,50 +3882,42 @@ export const DrillView: React.FC<DrillViewProps> = ({
         };
 
         return (
-          <Suspense
-            fallback={
-              <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 text-white text-sm gap-2">
-                <Loader2 className="h-5 w-5 animate-spin" /> 加载手写工作台...
-              </div>
-            }
-          >
-            <LazyDrillHandwritingWorkbenchModal
-              userId={userId}
-              courseId={course.id}
-              question={currentQ}
-              initialSheet={drillWorkbench.initialSheet}
-              initialAnnotateMedia={drillWorkbench.annotateMedia}
-              textAnswer={currentAns}
-              currentAnswer={currentAns}
-              onSelectObjectiveAnswer={(nextAns) => {
-                if (currentQ.type === 'multiple_choice') {
-                  updateDraftAnswer(currentQ.id, nextAns);
-                } else {
-                  handlePickInstantOption(currentQ, nextAns);
-                }
-              }}
-              extraPhotoDataUrl={preservedExtraPhoto}
-              questionNumberLabel={`第 ${activeIdx + 1} 题`}
-              questionIndex={activeIdx}
-              totalQuestions={totalDisplayCount}
-              allowFormalAnswer={!isSkimMode && !wbIsObj && !grading && !processingPhoto}
-              studyContext={wbStudyContext}
-              onPrevQuestion={activeIdx > 0 ? () => goToIndex(activeIdx - 1) : undefined}
-              onNextQuestion={activeIdx < totalDisplayCount - 1 ? () => goToIndex(activeIdx + 1) : undefined}
-              onApplyFormalImages={(imgs, meta) => {
-                applyDrillHwImages(imgs, meta.targetQuestionId);
-              }}
-              onSubmitDirectly={async (imgs) => {
-                const encoded = applyDrillHwImages(imgs, currentQ.id);
-                await gradeQuestion(currentQ, undefined, {
-                  reuseExistingItem: Boolean(results[currentQ.id]?.examItemId),
-                  imageDataOverride: encoded,
-                });
-              }}
-              onCommentShared={() => setCommentRefreshTick((t) => t + 1)}
-              onClose={() => setDrillWorkbench((prev) => ({ ...prev, open: false, annotateMedia: null }))}
-            />
-          </Suspense>
+          <HandwritingWorkbenchHost
+            userId={userId}
+            courseId={course.id}
+            question={currentQ}
+            initialSheet={drillWorkbench.initialSheet}
+            initialAnnotateMedia={drillWorkbench.annotateMedia}
+            textAnswer={currentAns}
+            currentAnswer={currentAns}
+            onSelectObjectiveAnswer={(nextAns) => {
+              if (currentQ.type === 'multiple_choice') {
+                updateDraftAnswer(currentQ.id, nextAns);
+              } else {
+                handlePickInstantOption(currentQ, nextAns);
+              }
+            }}
+            extraPhotoDataUrl={preservedExtraPhoto}
+            questionNumberLabel={`第 ${activeIdx + 1} 题`}
+            questionIndex={activeIdx}
+            totalQuestions={totalDisplayCount}
+            allowFormalAnswer={!isSkimMode && !wbIsObj && !grading && !processingPhoto}
+            studyContext={wbStudyContext}
+            onPrevQuestion={activeIdx > 0 ? () => goToIndex(activeIdx - 1) : undefined}
+            onNextQuestion={activeIdx < totalDisplayCount - 1 ? () => goToIndex(activeIdx + 1) : undefined}
+            onApplyFormalImages={(imgs, meta) => {
+              applyDrillHwImages(imgs, meta.targetQuestionId);
+            }}
+            onSubmitDirectly={async (imgs) => {
+              const encoded = applyDrillHwImages(imgs, currentQ.id);
+              await gradeQuestion(currentQ, undefined, {
+                reuseExistingItem: Boolean(results[currentQ.id]?.examItemId),
+                imageDataOverride: encoded,
+              });
+            }}
+            onCommentShared={() => setCommentRefreshTick((t) => t + 1)}
+            onClose={() => setDrillWorkbench((prev) => ({ ...prev, open: false, annotateMedia: null }))}
+          />
         );
       })()}
 
@@ -3931,8 +3925,8 @@ export const DrillView: React.FC<DrillViewProps> = ({
       {noteStudio.open && currentQ && (
         <Suspense
           fallback={
-            <div className="fixed inset-0 z-[85] flex items-center justify-center bg-slate-950/60 text-white text-sm gap-2">
-              <Loader2 className="h-5 w-5 animate-spin" /> 加载个人笔记工作台...
+            <div className="fixed inset-0 z-[85] flex items-center justify-center bg-[#F5F6F8] dark:bg-slate-950 text-slate-700 dark:text-slate-200 text-sm gap-2">
+              <Loader2 className="h-5 w-5 animate-spin text-indigo-600" /> 正在打开个人笔记工作台...
             </div>
           }
         >

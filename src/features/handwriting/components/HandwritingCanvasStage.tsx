@@ -34,13 +34,15 @@ import { PalmRejectionController } from '../engine/palmRejection';
 import { StationaryLongPressController } from '../engine/longPressGesture';
 import { isHardwareEraserPointer, isStylusSideButtonPointer } from '../engine/pencilBridge';
 import {
-  drawEraserCursor,
   drawIncrementalStrokeSegments,
   drawShape,
   drawStroke,
-  drawStylusHoverCursor,
   renderPageToContext,
 } from '../engine/canvasRenderer';
+import {
+  computeToolCursorGeometry,
+  isHoverCursorPointerType,
+} from '../engine/cursorMetrics';
 import { makeLocalId } from '../storage/handwritingStorage';
 
 export interface HandwritingCanvasStageHandle {
@@ -169,6 +171,7 @@ export const HandwritingCanvasStage = forwardRef<HandwritingCanvasStageHandle, H
     const pageContainerRef = useRef<HTMLDivElement | null>(null);
     const baseCanvasRef = useRef<HTMLCanvasElement | null>(null);
     const liveCanvasRef = useRef<HTMLCanvasElement | null>(null);
+    const cursorElRef = useRef<HTMLDivElement | null>(null);
 
     const [pan, setPan] = useState({ x: 0, y: 0 });
     const panRef = useRef(pan);
@@ -176,6 +179,16 @@ export const HandwritingCanvasStage = forwardRef<HandwritingCanvasStageHandle, H
     const zoomRef = useRef(zoom);
     zoomRef.current = zoom;
     const [viewportWidth, setViewportWidth] = useState<number>(760);
+    const [isPanning, setIsPanning] = useState(false);
+    const [customCursorVisible, setCustomCursorVisible] = useState(false);
+    const [canvasContextLost, setCanvasContextLost] = useState(false);
+    const [redrawNonce, setRedrawNonce] = useState(0);
+
+    // Non-React refs for rAF-driven lightweight DOM cursor (ZERO React re-render on pointermove!)
+    const cursorRafRef = useRef<number | null>(null);
+    const lastPointerPosRef = useRef<{ clientX: number; clientY: number; pointerType: string } | null>(null);
+    const cursorActivePressRef = useRef<boolean>(false);
+    const customCursorVisibleRef = useRef<boolean>(false);
 
     const [bgImg, setBgImg] = useState<HTMLImageElement | null>(null);
     const [textModal, setTextModal] = useState<{ nx: number; ny: number; value: string } | null>(null);
@@ -271,22 +284,72 @@ export const HandwritingCanvasStage = forwardRef<HandwritingCanvasStageHandle, H
     const onArcSlideEndRef = useRef(onArcSlideEnd);
     onArcSlideEndRef.current = onArcSlideEnd;
 
-    // Responsive canvas sizing via ResizeObserver (adapts cleanly to iPad split-view & orientation rotate!)
+    // Responsive canvas sizing via ResizeObserver (handles 0-size initial layout race, fullscreen & iPad split-view)
     useEffect(() => {
       const el = viewportRef.current;
       if (!el) return;
+      let retryRaf: number | null = null;
       const update = () => {
         const w = el.clientWidth;
-        if (w > 0) setViewportWidth(w);
+        if (w > 0) {
+          setViewportWidth(w);
+        } else if (retryRaf === null) {
+          retryRaf = requestAnimationFrame(() => {
+            retryRaf = null;
+            if (el.clientWidth > 0) setViewportWidth(el.clientWidth);
+          });
+        }
       };
       update();
       if (typeof ResizeObserver !== 'undefined') {
         const ro = new ResizeObserver(update);
         ro.observe(el);
-        return () => ro.disconnect();
+        return () => {
+          ro.disconnect();
+          if (retryRaf !== null) cancelAnimationFrame(retryRaf);
+        };
       }
       window.addEventListener('resize', update);
-      return () => window.removeEventListener('resize', update);
+      return () => {
+        window.removeEventListener('resize', update);
+        if (retryRaf !== null) cancelAnimationFrame(retryRaf);
+      };
+    }, []);
+
+    // Canvas WebGL/2D context-loss & context-restored safety + explicit GPU texture release on unmount (50x open/close safe!)
+    useEffect(() => {
+      const base = baseCanvasRef.current;
+      const live = liveCanvasRef.current;
+      const onContextLost = (e: Event) => {
+        e.preventDefault();
+        baseRenderSnapRef.current = null;
+        setCanvasContextLost(true);
+      };
+      const onContextRestored = () => {
+        baseRenderSnapRef.current = null;
+        setCanvasContextLost(false);
+        setRedrawNonce((n) => n + 1);
+      };
+      base?.addEventListener('contextlost', onContextLost);
+      base?.addEventListener('contextrestored', onContextRestored);
+      live?.addEventListener('contextlost', onContextLost);
+      live?.addEventListener('contextrestored', onContextRestored);
+
+      return () => {
+        base?.removeEventListener('contextlost', onContextLost);
+        base?.removeEventListener('contextrestored', onContextRestored);
+        live?.removeEventListener('contextlost', onContextLost);
+        live?.removeEventListener('contextrestored', onContextRestored);
+        // Explicitly release browser GPU backing store on unmount to prevent black canvas after 50x open/close
+        if (base) {
+          base.width = 0;
+          base.height = 0;
+        }
+        if (live) {
+          live.width = 0;
+          live.height = 0;
+        }
+      };
     }, []);
 
     // CRITICAL Safari/iPad fix: non-passive touchstart on the live canvas ONLY
@@ -314,6 +377,10 @@ export const HandwritingCanvasStage = forwardRef<HandwritingCanvasStageHandle, H
         if (rafIdRef.current !== null) {
           cancelAnimationFrame(rafIdRef.current);
           rafIdRef.current = null;
+        }
+        if (cursorRafRef.current !== null) {
+          cancelAnimationFrame(cursorRafRef.current);
+          cursorRafRef.current = null;
         }
       };
     }, []);
@@ -379,7 +446,11 @@ export const HandwritingCanvasStage = forwardRef<HandwritingCanvasStageHandle, H
         live.height = h;
       }
       const ctx = canvas.getContext('2d');
-      if (!ctx) return;
+      if (!ctx) {
+        setCanvasContextLost(true);
+        return;
+      }
+      if (canvasContextLost) setCanvasContextLost(false);
 
       const prev = baseRenderSnapRef.current;
       const lastStroke = page.strokes[page.strokes.length - 1] || null;
@@ -430,7 +501,7 @@ export const HandwritingCanvasStage = forwardRef<HandwritingCanvasStageHandle, H
         textCount: page.texts.length,
         hasSelection,
       };
-    }, [page, bgImg, darkPaper, selectedStrokes, selectedShapes, selectedTexts, hasSelection, getCanvasPixelSize]);
+    }, [page, bgImg, darkPaper, selectedStrokes, selectedShapes, selectedTexts, hasSelection, getCanvasPixelSize, redrawNonce, canvasContextLost]);
 
     const clearLiveOverlay = useCallback(() => {
       if (rafIdRef.current !== null) {
@@ -444,14 +515,174 @@ export const HandwritingCanvasStage = forwardRef<HandwritingCanvasStageHandle, H
       ctx?.clearRect(0, 0, live.width, live.height);
     }, []);
 
-    const paintEraserRing = useCallback((nx: number, ny: number, mode: 'eraser_stroke' | 'eraser_pixel') => {
-      const live = liveCanvasRef.current;
-      if (!live) return;
-      const ctx = live.getContext('2d');
-      if (!ctx) return;
-      ctx.clearRect(0, 0, live.width, live.height);
-      drawEraserCursor(ctx, nx, ny, eraserWidthRef.current, mode, live.width, live.height);
+    // === Lightweight DOM Custom Cursor (rAF-positioned, ZERO React re-renders on pointermove!) ===
+    const hideDomCursor = useCallback(() => {
+      if (cursorRafRef.current !== null) {
+        cancelAnimationFrame(cursorRafRef.current);
+        cursorRafRef.current = null;
+      }
+      const el = cursorElRef.current;
+      if (el) {
+        el.style.opacity = '0';
+        el.dataset.cursorVisible = 'false';
+      }
+      if (customCursorVisibleRef.current) {
+        customCursorVisibleRef.current = false;
+        setCustomCursorVisible(false);
+      }
     }, []);
+
+    const paintDomCursorImmediate = useCallback(() => {
+      cursorRafRef.current = null;
+      const el = cursorElRef.current;
+      const pos = lastPointerPosRef.current;
+      const pageEl = pageContainerRef.current;
+      const vpEl = viewportRef.current;
+      if (!el || !pos || !pageEl || !vpEl || readOnly || !isHoverCursorPointerType(pos.pointerType)) {
+        hideDomCursor();
+        return;
+      }
+
+      const activeTool = tempHardwareEraserRef.current ? eraserModeRef.current : toolRef.current;
+      const pageRect = pageEl.getBoundingClientRect();
+      const vpRect = vpEl.getBoundingClientRect();
+      if (pageRect.width <= 0 || pageRect.height <= 0) {
+        hideDomCursor();
+        return;
+      }
+
+      // Check whether pointer is actually over the paper sheet (for hover) or actively dragging
+      const insidePaper =
+        pos.clientX >= pageRect.left &&
+        pos.clientX <= pageRect.right &&
+        pos.clientY >= pageRect.top &&
+        pos.clientY <= pageRect.bottom;
+      if (!insidePaper && !cursorActivePressRef.current) {
+        hideDomCursor();
+        return;
+      }
+
+      const isEraser = activeTool === 'eraser_stroke' || activeTool === 'eraser_pixel';
+      const isBrush = activeTool === 'pen' || activeTool === 'ballpoint' || activeTool === 'highlighter';
+      if (!isEraser && !(isBrush && hoverPreviewEnabled)) {
+        hideDomCursor();
+        return;
+      }
+
+      const geom = computeToolCursorGeometry({
+        tool: activeTool,
+        eraserWidth: eraserWidthRef.current,
+        strokeWidth: strokeWidthRef.current,
+        pageWidth: pageRef.current.width,
+        renderedPageWidthCss: pageRect.width,
+        readOnly,
+        customDomCursorVisible: true,
+      });
+
+      if (geom.kind === 'none' || geom.diameterCssPx <= 0) {
+        hideDomCursor();
+        return;
+      }
+
+      // Position relative to viewportRef's scrollable content box so zoom + scroll + pan stay 100% locked!
+      const xInViewport = pos.clientX - vpRect.left + vpEl.scrollLeft;
+      const yInViewport = pos.clientY - vpRect.top + vpEl.scrollTop;
+      const d = geom.diameterCssPx;
+      const active = cursorActivePressRef.current;
+
+      el.style.width = `${d}px`;
+      el.style.height = `${d}px`;
+      el.style.transform = `translate3d(${(xInViewport - d / 2).toFixed(1)}px, ${(yInViewport - d / 2).toFixed(1)}px, 0)`;
+      el.style.opacity = '1';
+      el.dataset.cursorVisible = 'true';
+      el.dataset.cursorKind = geom.kind;
+      el.dataset.cursorActive = active ? 'true' : 'false';
+      el.dataset.cursorDiameter = String(d);
+
+      if (geom.kind === 'eraser_stroke') {
+        el.style.borderRadius = '9999px';
+        el.style.border = active ? '2px dashed rgba(225, 29, 72, 0.96)' : '1.75px dashed rgba(225, 29, 72, 0.88)';
+        el.style.backgroundColor = active ? 'rgba(244, 63, 94, 0.22)' : 'rgba(244, 63, 94, 0.11)';
+        el.style.boxShadow = '0 0 0 1px rgba(255, 255, 255, 0.85), inset 0 0 0 1px rgba(255, 255, 255, 0.55)';
+      } else if (geom.kind === 'eraser_pixel') {
+        el.style.borderRadius = '9999px';
+        el.style.border = active ? '2px solid rgba(79, 70, 229, 0.98)' : '1.75px solid rgba(79, 70, 229, 0.9)';
+        el.style.backgroundColor = active ? 'rgba(99, 102, 241, 0.24)' : 'rgba(99, 102, 241, 0.11)';
+        el.style.boxShadow = '0 0 0 1px rgba(255, 255, 255, 0.88), inset 0 0 0 1px rgba(255, 255, 255, 0.6)';
+      } else {
+        // Brush tip landing point preview (proportional ink width & color)
+        const isHl = activeTool === 'highlighter';
+        el.style.borderRadius = '9999px';
+        el.style.border = '1.25px solid rgba(255, 255, 255, 0.92)';
+        el.style.backgroundColor = colorRef.current;
+        el.style.opacity = isHl ? '0.32' : '0.68';
+        el.style.boxShadow = '0 0 0 1px rgba(15, 23, 42, 0.45)';
+      }
+
+      if (isEraser) {
+        if (!customCursorVisibleRef.current) {
+          customCursorVisibleRef.current = true;
+          setCustomCursorVisible(true);
+        }
+      } else if (customCursorVisibleRef.current) {
+        customCursorVisibleRef.current = false;
+        setCustomCursorVisible(false);
+      }
+    }, [hideDomCursor, hoverPreviewEnabled, readOnly]);
+
+    const scheduleDomCursorUpdate = useCallback(
+      (clientX: number, clientY: number, pointerType: string, isActivePress?: boolean) => {
+        if (!isHoverCursorPointerType(pointerType)) {
+          lastPointerPosRef.current = null;
+          cursorActivePressRef.current = false;
+          hideDomCursor();
+          return;
+        }
+        lastPointerPosRef.current = { clientX, clientY, pointerType };
+        if (isActivePress !== undefined) cursorActivePressRef.current = isActivePress;
+        if (cursorRafRef.current === null) {
+          cursorRafRef.current = requestAnimationFrame(paintDomCursorImmediate);
+        }
+      },
+      [hideDomCursor, paintDomCursorImmediate]
+    );
+
+    // Immediately re-sync DOM cursor when tool, eraser size, brush width, zoom, pan, or viewport changes!
+    useEffect(() => {
+      if (lastPointerPosRef.current) {
+        if (cursorRafRef.current === null) {
+          cursorRafRef.current = requestAnimationFrame(paintDomCursorImmediate);
+        }
+      } else {
+        hideDomCursor();
+      }
+    }, [tool, eraserMode, eraserWidth, strokeWidth, color, zoom, pan.x, pan.y, viewportWidth, readOnly, hoverPreviewEnabled, paintDomCursorImmediate, hideDomCursor]);
+
+    // Clear stale live overlay when page mutates externally (e.g. Undo / Redo / Clear Page) while idle
+    useEffect(() => {
+      if (activeGestureRef.current === 'none') {
+        clearLiveOverlay();
+      }
+    }, [page.strokes.length, page.shapes.length, page.texts.length, clearLiveOverlay]);
+
+    // Clean up custom cursor & active gestures on window blur, tab hide, or context menu
+    useEffect(() => {
+      const handleBlurOrHide = () => {
+        cursorActivePressRef.current = false;
+        lastPointerPosRef.current = null;
+        setIsPanning(false);
+        hideDomCursor();
+        if (activeGestureRef.current === 'none') {
+          clearLiveOverlay();
+        }
+      };
+      window.addEventListener('blur', handleBlurOrHide);
+      document.addEventListener('visibilitychange', handleBlurOrHide);
+      return () => {
+        window.removeEventListener('blur', handleBlurOrHide);
+        document.removeEventListener('visibilitychange', handleBlurOrHide);
+      };
+    }, [hideDomCursor, clearLiveOverlay]);
 
     const buildCurrentLiveStroke = useCallback((pts: HandwritingPoint[]): HandwritingStroke => {
       const t = toolRef.current;
@@ -782,6 +1013,8 @@ export const HandwritingCanvasStage = forwardRef<HandwritingCanvasStageHandle, H
         activePointerIdRef.current = e.pointerId;
         activePointerTypeRef.current = e.pointerType;
         activeGestureRef.current = 'pan';
+        setIsPanning(true);
+        hideDomCursor();
         panStartRef.current = {
           clientX: e.clientX,
           clientY: e.clientY,
@@ -854,7 +1087,7 @@ export const HandwritingCanvasStage = forwardRef<HandwritingCanvasStageHandle, H
         eraseUndoRecordedRef.current = false;
         didEraseAnythingRef.current = false;
         lastEraseNormRef.current = [nx, ny];
-        paintEraserRing(nx, ny, mode);
+        scheduleDomCursorUpdate(e.clientX, e.clientY, e.pointerType, true);
 
         if (canArmLongPress) {
           // Defer erasing the very first stationary spot until user moves slightly or lifts before long-press!
@@ -898,10 +1131,19 @@ export const HandwritingCanvasStage = forwardRef<HandwritingCanvasStageHandle, H
 
       // Standard brush drawing tool (pen, ballpoint, highlighter) — ZERO pen-down delay!
       activeGestureRef.current = 'draw_stroke';
+      scheduleDomCursorUpdate(e.clientX, e.clientY, e.pointerType, true);
       const pressure = e.pointerType === 'pen' && e.pressure > 0 ? round4(e.pressure) : 0.5;
       livePointsRef.current = [[nx, ny, pressure]];
       liveRenderedCountRef.current = 0;
       flushLiveStrokeFrame();
+    };
+
+    const handlePointerEnter = (e: React.PointerEvent<HTMLCanvasElement>) => {
+      if (readOnly) return;
+      if (e.pointerType === 'pen') onStylusDetected?.();
+      if (isHoverCursorPointerType(e.pointerType)) {
+        scheduleDomCursorUpdate(e.clientX, e.clientY, e.pointerType, activeGestureRef.current !== 'none');
+      }
     };
 
     const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -913,33 +1155,13 @@ export const HandwritingCanvasStage = forwardRef<HandwritingCanvasStageHandle, H
         timestampMs: e.timeStamp || Date.now(),
       });
 
-      // Hover preview when stylus/mouse hovers without pressing down
+      // Hover preview when desktop mouse OR Apple Pencil/stylus hovers without pressing down (ZERO side effects!)
       if (activeGestureRef.current === 'none') {
-        if (hoverPreviewEnabled && !readOnly && e.buttons === 0 && e.pointerType === 'pen') {
-          onStylusDetected?.();
-          const rect = getPageRect();
-          if (rect) {
-            const [nx, ny] = clientToNormalized(e.clientX, e.clientY, rect);
-            if (tool === 'eraser_stroke' || tool === 'eraser_pixel') {
-              paintEraserRing(nx, ny, tool);
-            } else if (tool === 'pen' || tool === 'ballpoint' || tool === 'highlighter') {
-              const live = liveCanvasRef.current;
-              const ctx = live?.getContext('2d');
-              if (live && ctx) {
-                ctx.clearRect(0, 0, live.width, live.height);
-                drawStylusHoverCursor(
-                  ctx,
-                  nx,
-                  ny,
-                  color,
-                  strokeWidth,
-                  tool === 'highlighter',
-                  live.width,
-                  live.height
-                );
-              }
-            }
-          }
+        if (!readOnly && e.buttons === 0 && isHoverCursorPointerType(e.pointerType)) {
+          if (e.pointerType === 'pen') onStylusDetected?.();
+          scheduleDomCursorUpdate(e.clientX, e.clientY, e.pointerType, false);
+        } else if (!isHoverCursorPointerType(e.pointerType)) {
+          hideDomCursor();
         }
         return;
       }
@@ -981,6 +1203,7 @@ export const HandwritingCanvasStage = forwardRef<HandwritingCanvasStageHandle, H
       if (!rect) return;
 
       if (activeGestureRef.current === 'draw_stroke') {
+        scheduleDomCursorUpdate(e.clientX, e.clientY, e.pointerType, true);
         const nativeEv = e.nativeEvent as PointerEvent;
         const samples =
           typeof nativeEv.getCoalescedEvents === 'function' && nativeEv.getCoalescedEvents().length > 0
@@ -1010,8 +1233,7 @@ export const HandwritingCanvasStage = forwardRef<HandwritingCanvasStageHandle, H
 
         // If user hasn't moved beyond long-press tolerance yet while long-press is armed, only update ring preview
         if (pendingEraseStartNormRef.current && !brokeLongPress && longPressCtrlRef.current.isArmed()) {
-          const [nx, ny] = clientToNormalized(e.clientX, e.clientY, rect);
-          paintEraserRing(nx, ny, mode);
+          scheduleDomCursorUpdate(e.clientX, e.clientY, e.pointerType, true);
           return;
         }
 
@@ -1031,8 +1253,8 @@ export const HandwritingCanvasStage = forwardRef<HandwritingCanvasStageHandle, H
         }
         if (prev) {
           lastEraseNormRef.current = prev;
-          paintEraserRing(prev[0], prev[1], mode);
         }
+        scheduleDomCursorUpdate(e.clientX, e.clientY, e.pointerType, true);
         return;
       }
 
@@ -1106,15 +1328,23 @@ export const HandwritingCanvasStage = forwardRef<HandwritingCanvasStageHandle, H
       const gesture = activeGestureRef.current;
       activePointerIdRef.current = null;
       activeGestureRef.current = 'none';
+      cursorActivePressRef.current = false;
+      setIsPanning(false);
       longPressCtrlRef.current.cancel();
 
       if (gesture === 'arc_slide') {
         onArcSlideEndRef.current?.(e.clientX, e.clientY, cancelled);
+        hideDomCursor();
         return;
       }
 
       if (gesture === 'draw_stroke') {
         commitActiveStrokeNow(cancelled);
+        if (!cancelled && isHoverCursorPointerType(e.pointerType)) {
+          scheduleDomCursorUpdate(e.clientX, e.clientY, e.pointerType, false);
+        } else {
+          hideDomCursor();
+        }
         return;
       }
 
@@ -1135,6 +1365,12 @@ export const HandwritingCanvasStage = forwardRef<HandwritingCanvasStageHandle, H
         }
         didEraseAnythingRef.current = false;
         eraseUndoRecordedRef.current = false;
+        // Keep showing eraser circle immediately after releasing mouse/pen inside canvas!
+        if (!cancelled && isHoverCursorPointerType(e.pointerType)) {
+          scheduleDomCursorUpdate(e.clientX, e.clientY, e.pointerType, false);
+        } else {
+          hideDomCursor();
+        }
         return;
       }
 
@@ -1258,15 +1494,51 @@ export const HandwritingCanvasStage = forwardRef<HandwritingCanvasStageHandle, H
       Math.min(page.orientation === 'landscape' ? 1040 : 860, viewportWidth - 24)
     );
 
+    const renderedPaperWidthCss = Math.round(baseFitWidth * (zoom / 100));
+    const resolvedCursor = computeToolCursorGeometry({
+      tool,
+      eraserWidth,
+      strokeWidth,
+      pageWidth: page.width,
+      renderedPageWidthCss: renderedPaperWidthCss,
+      isPanning,
+      readOnly,
+      customDomCursorVisible: customCursorVisible,
+    });
+
     return (
       <div
         ref={viewportRef}
         data-handwriting-canvas-zone="true"
         data-handwriting-no-select="true"
-        onContextMenu={(e) => e.preventDefault()}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          cursorActivePressRef.current = false;
+          hideDomCursor();
+        }}
         onDragStart={(e) => e.preventDefault()}
         className="ec-hw-noselect relative flex-1 min-h-0 overflow-auto bg-[#F5F6F8] dark:bg-slate-950 flex items-start justify-center p-2.5 sm:p-4"
       >
+        {/* Canvas 2D Context Lost Recovery Banner (prevents silent black canvas on GPU reset) */}
+        {canvasContextLost && (
+          <div
+            data-testid="hw-canvas-context-lost-banner"
+            className="fixed top-28 left-1/2 -translate-x-1/2 z-40 flex items-center gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-semibold text-amber-900 shadow-lg"
+          >
+            <span>画布图形上下文已重置，正在恢复笔迹显示...</span>
+            <button
+              type="button"
+              onClick={() => {
+                baseRenderSnapRef.current = null;
+                setCanvasContextLost(false);
+                setRedrawNonce((n) => n + 1);
+              }}
+              className="rounded-lg bg-amber-600 px-2.5 py-1 text-white hover:bg-amber-700"
+            >
+              立即重绘
+            </button>
+          </div>
+        )}
         {/* Lasso Selection Floating Action Bar */}
         {hasSelection && !readOnly && (
           <div
@@ -1377,7 +1649,7 @@ export const HandwritingCanvasStage = forwardRef<HandwritingCanvasStageHandle, H
           data-sheet-kind={sheetKind}
           data-stroke-count={page.strokes.length}
           style={{
-            width: `${Math.round(baseFitWidth * (zoom / 100))}px`,
+            width: `${renderedPaperWidthCss}px`,
             aspectRatio,
             transform: `translate3d(${pan.x}px, ${pan.y}px, 0)`,
           }}
@@ -1393,27 +1665,70 @@ export const HandwritingCanvasStage = forwardRef<HandwritingCanvasStageHandle, H
             ref={liveCanvasRef}
             data-testid="handwriting-live-canvas"
             data-active-tool={tool}
+            data-native-cursor={resolvedCursor.nativeCursor}
+            onPointerEnter={handlePointerEnter}
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
             onPointerUp={(e) => finishGesture(e, false)}
-            onPointerCancel={(e) => finishGesture(e, true)}
+            onPointerCancel={(e) => {
+              finishGesture(e, true);
+              hideDomCursor();
+            }}
             onLostPointerCapture={(e) => finishGesture(e, true)}
             onPointerLeave={() => {
+              lastPointerPosRef.current = null;
+              cursorActivePressRef.current = false;
+              hideDomCursor();
               if (activeGestureRef.current === 'none') clearLiveOverlay();
             }}
-            onContextMenu={(e) => e.preventDefault()}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              cursorActivePressRef.current = false;
+              hideDomCursor();
+            }}
             onDragStart={(e) => e.preventDefault()}
             style={{
               touchAction: 'none',
-              cursor:
-                tool === 'pan'
-                  ? 'grab'
-                  : tool === 'eraser_stroke' || tool === 'eraser_pixel'
-                    ? 'none'
-                    : 'crosshair',
+              cursor: resolvedCursor.nativeCursor,
             }}
             className="ec-hw-canvas absolute inset-0 h-full w-full"
           />
+        </div>
+
+        {/* Dedicated Lightweight DOM Custom Cursor Overlay (rAF-positioned, ZERO React re-renders on pointermove!) */}
+        <div
+          ref={cursorElRef}
+          data-testid="hw-custom-cursor"
+          data-cursor-visible="false"
+          data-cursor-kind="none"
+          data-cursor-active="false"
+          data-cursor-diameter="0"
+          aria-hidden="true"
+          style={{
+            position: 'absolute',
+            left: 0,
+            top: 0,
+            opacity: 0,
+            pointerEvents: 'none',
+            zIndex: 25,
+            willChange: 'transform, width, height',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+        >
+          {/* Subtle center precision dot for eraser aiming */}
+          {(tool === 'eraser_stroke' || tool === 'eraser_pixel') && (
+            <span
+              style={{
+                width: '3px',
+                height: '3px',
+                borderRadius: '9999px',
+                backgroundColor:
+                  tool === 'eraser_stroke' ? 'rgba(225, 29, 72, 0.85)' : 'rgba(79, 70, 229, 0.88)',
+              }}
+            />
+          )}
         </div>
 
         {/* Inline Textbox Placement Dialog */}

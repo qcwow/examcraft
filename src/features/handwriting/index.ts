@@ -3,6 +3,18 @@ export {
   HandwritingAnswerBar,
   SubmittedHandwritingGallery,
 } from './components/HandwritingAnswerBar';
+export {
+  HandwritingWorkbenchHost,
+  HandwritingWorkbenchLoadingShell,
+  preloadHandwritingWorkbench,
+  resetWorkbenchLazyCache,
+} from './components/HandwritingWorkbenchHost';
+export {
+  computeToolCursorGeometry,
+  isHoverCursorPointerType,
+  type CursorGeometry,
+  type CustomCursorKind,
+} from './engine/cursorMetrics';
 export { type HandwritingWorkbenchModalProps } from './components/HandwritingWorkbenchModal';
 export {
   type WorkbenchSkimContext,

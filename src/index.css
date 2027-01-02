@@ -165,7 +165,9 @@ html[data-theme="eyecare"] .bg-slate-50,
 html[data-theme="eyecare"] .bg-slate-50\/90,
 html[data-theme="eyecare"] .bg-slate-50\/80,
 html[data-theme="eyecare"] .bg-slate-50\/70,
-html[data-theme="eyecare"] .bg-slate-100 {
+html[data-theme="eyecare"] .bg-slate-100,
+html[data-theme="eyecare"] .bg-\[\#F5F6F8\],
+html[data-theme="eyecare"] .bg-\[\#F3F4F6\] {
   background-color: #f4efe3 !important;
 }
 html[data-theme="eyecare"] .bg-white,
@@ -177,7 +179,8 @@ html[data-theme="eyecare"] .bg-white\/90 {
 html[data-theme="eyecare"] .border-slate-200,
 html[data-theme="eyecare"] .border-slate-200\/90,
 html[data-theme="eyecare"] .border-slate-200\/80,
-html[data-theme="eyecare"] .border-slate-100 {
+html[data-theme="eyecare"] .border-slate-100,
+html[data-theme="eyecare"] .border-\[\#E5E7EB\] {
   border-color: #e4dcc9 !important;
 }
 html[data-theme="eyecare"] .text-slate-900,
