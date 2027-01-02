@@ -11,6 +11,12 @@ export interface BookmarkRecord {
   targetId: string;
   isBookmarked: boolean;
   noteMarkdown: string;
+  /** True iff there is non-whitespace text, media/formula/code blocks, or non-blank handwriting ink */
+  hasNote?: boolean;
+  noteKind?: 'text' | 'handwriting' | 'hybrid' | null;
+  personalNoteId?: string | null;
+  personalNoteRevision?: number;
+  nonBlankPageCount?: number;
   updatedAt: string;
 }
 

@@ -1,4 +1,4 @@
-import { db, nowIso, safeJsonParse, uid, withDbRetry } from '../../db.ts';
+import { db, nowIso, runInTransaction, safeJsonParse, uid, withDbRetry } from '../../db.ts';
 import { HttpError } from '../../services/permissions.ts';
 import { getShanghaiDate } from '../../services/time.ts';
 
@@ -13,7 +13,82 @@ export interface BookmarkRecordView {
   targetId: string;
   isBookmarked: boolean;
   noteMarkdown: string;
+  /** True iff there is non-whitespace text, media/formula/code blocks, or non-blank handwriting ink */
+  hasNote?: boolean;
+  noteKind?: 'text' | 'handwriting' | 'hybrid' | null;
+  personalNoteId?: string | null;
+  personalNoteRevision?: number;
+  nonBlankPageCount?: number;
   updatedAt: string;
+}
+
+function countNonBlankHwPagesFromJson(rawJson: unknown): number {
+  if (!rawJson) return 0;
+  const doc = safeJsonParse<{ pages?: Array<{ strokes?: Array<{ tool?: string; points?: unknown[] }>; shapes?: unknown[]; texts?: unknown[] }> } | null>(
+    String(rawJson),
+    null
+  );
+  if (!doc || !Array.isArray(doc.pages)) return 0;
+  let count = 0;
+  for (const p of doc.pages) {
+    if (!p) continue;
+    const realStrokes = Array.isArray(p.strokes)
+      ? p.strokes.filter((s) => s && s.tool !== 'eraser_pixel' && Array.isArray(s.points) && s.points.length > 0)
+      : [];
+    const shapes = Array.isArray(p.shapes) ? p.shapes.length : 0;
+    const texts = Array.isArray(p.texts) ? p.texts.length : 0;
+    if (realStrokes.length > 0 || shapes > 0 || texts > 0) count += 1;
+  }
+  return count;
+}
+
+function hasNonEmptyContentBlocksFromJson(rawJson: unknown): boolean {
+  if (!rawJson) return false;
+  const blocks = safeJsonParse<Array<Record<string, unknown>>>(String(rawJson), []);
+  if (!Array.isArray(blocks)) return false;
+  for (const b of blocks) {
+    if (!b || typeof b !== 'object') continue;
+    const type = String(b.type || '');
+    if (type === 'heading' && String(b.text || '').trim().length > 0) return true;
+    if (type === 'text' && String(b.markdown || '').trim().length > 0) return true;
+    if (type === 'formula' && String(b.latex || '').trim().length > 0) return true;
+    if (type === 'code' && String(b.code || '').trim().length > 0) return true;
+    if (type === 'image' && String(b.dataUrl || '').trim().length > 0) return true;
+    if (type === 'question_ref' && String(b.stemPreview || '').trim().length > 0) return true;
+    if (type === 'ai_quote' && String(b.markdown || '').trim().length > 0) return true;
+  }
+  return false;
+}
+
+function computePersonalNotePresence(row: Record<string, unknown> | undefined): {
+  hasNote: boolean;
+  noteKind: 'text' | 'handwriting' | 'hybrid' | null;
+  personalNoteId: string | null;
+  personalNoteRevision: number;
+  nonBlankPageCount: number;
+  isStarred: boolean;
+  plainText: string;
+  updatedAt: string;
+} | null {
+  if (!row) return null;
+  const nonBlankPageCount = countNonBlankHwPagesFromJson(row.handwriting_doc_json);
+  const plainText = String(row.plain_text || '');
+  const hasRichTextOrMedia = hasNonEmptyContentBlocksFromJson(row.content_blocks_json) || plainText.trim().length > 0;
+  const hasNote = nonBlankPageCount > 0 || hasRichTextOrMedia;
+  let noteKind: 'text' | 'handwriting' | 'hybrid' | null = null;
+  if (nonBlankPageCount > 0 && hasRichTextOrMedia) noteKind = 'hybrid';
+  else if (nonBlankPageCount > 0) noteKind = 'handwriting';
+  else if (hasRichTextOrMedia) noteKind = 'text';
+  return {
+    hasNote,
+    noteKind,
+    personalNoteId: String(row.id),
+    personalNoteRevision: Number(row.revision || 1),
+    nonBlankPageCount,
+    isStarred: Boolean(row.is_starred),
+    plainText,
+    updatedAt: String(row.updated_at || ''),
+  };
 }
 
 export interface ResolvedBookmarkTarget {
@@ -131,16 +206,80 @@ export function listBookmarksForUser(userId: string, courseId: string, targetTyp
     .prepare(`SELECT * FROM user_notes_bookmarks WHERE ${conds.join(' AND ')} ORDER BY updated_at DESC`)
     .all(...params) as Array<Record<string, unknown>>;
 
-  return rows.map((r) => ({
-    id: String(r.id),
-    userId: String(r.user_id),
-    courseId: String(r.course_id),
-    targetType: String(r.target_type) as BookmarkTargetType,
-    targetId: String(r.target_id),
-    isBookmarked: Boolean(r.is_bookmarked),
-    noteMarkdown: String(r.note_markdown || ''),
-    updatedAt: String(r.updated_at),
-  }));
+  // Merge rich personal_notes (including pure handwriting / image / formula notes that have no text in user_notes_bookmarks!)
+  const pnConds = ['user_id = ?', 'course_id = ?', "target_type != 'standalone'", 'target_id IS NOT NULL'];
+  const pnParams: string[] = [userId, courseId];
+  if (targetType) {
+    pnConds.push('target_type = ?');
+    pnParams.push(targetType);
+  }
+  const pnRows = db
+    .prepare(
+      `SELECT id, course_id, target_type, target_id, content_blocks_json, plain_text, handwriting_doc_json, is_starred, revision, updated_at
+       FROM personal_notes WHERE ${pnConds.join(' AND ')}`
+    )
+    .all(...pnParams) as Array<Record<string, unknown>>;
+
+  const pnMap = new Map<string, Record<string, unknown>>();
+  for (const pr of pnRows) {
+    pnMap.set(`${String(pr.target_type)}:${String(pr.target_id)}`, pr);
+  }
+
+  const out: BookmarkRecordView[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const r of rows) {
+    const tType = String(r.target_type) as BookmarkTargetType;
+    const tId = String(r.target_id);
+    const key = `${tType}:${tId}`;
+    seenKeys.add(key);
+    const noteMd = String(r.note_markdown || '');
+    const pn = computePersonalNotePresence(pnMap.get(key));
+    const hasLegacyText = noteMd.trim().length > 0;
+    const hasNote = pn ? pn.hasNote || hasLegacyText : hasLegacyText;
+    const noteKind = pn?.noteKind || (hasLegacyText ? 'text' : null);
+
+    out.push({
+      id: String(r.id),
+      userId: String(r.user_id),
+      courseId: String(r.course_id),
+      targetType: tType,
+      targetId: tId,
+      isBookmarked: Boolean(r.is_bookmarked) || Boolean(pn?.isStarred),
+      noteMarkdown: noteMd,
+      hasNote,
+      noteKind,
+      personalNoteId: pn?.personalNoteId ?? null,
+      personalNoteRevision: pn?.personalNoteRevision,
+      nonBlankPageCount: pn?.nonBlankPageCount ?? 0,
+      updatedAt: pn && pn.updatedAt > String(r.updated_at || '') ? pn.updatedAt : String(r.updated_at),
+    });
+  }
+
+  // Include targets that exist ONLY in personal_notes (e.g., pure handwriting notes never saved to user_notes_bookmarks)
+  for (const [key, pr] of pnMap.entries()) {
+    if (seenKeys.has(key)) continue;
+    const pn = computePersonalNotePresence(pr);
+    if (!pn || (!pn.hasNote && !pn.isStarred)) continue;
+    out.push({
+      id: pn.personalNoteId || `pn_${key}`,
+      userId,
+      courseId: String(pr.course_id || courseId),
+      targetType: String(pr.target_type) as BookmarkTargetType,
+      targetId: String(pr.target_id),
+      isBookmarked: pn.isStarred,
+      noteMarkdown: pn.plainText,
+      hasNote: pn.hasNote,
+      noteKind: pn.noteKind,
+      personalNoteId: pn.personalNoteId,
+      personalNoteRevision: pn.personalNoteRevision,
+      nonBlankPageCount: pn.nonBlankPageCount,
+      updatedAt: pn.updatedAt,
+    });
+  }
+
+  out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  return out;
 }
 
 export function getBookmarkForUser(
@@ -162,17 +301,36 @@ export function getBookmarkForUser(
   const row = db
     .prepare('SELECT * FROM user_notes_bookmarks WHERE user_id = ? AND target_type = ? AND target_id = ?')
     .get(userId, targetType, targetId) as Record<string, unknown> | undefined;
-  if (!row) return null;
+  const pnRow = db
+    .prepare(
+      `SELECT id, course_id, target_type, target_id, content_blocks_json, plain_text, handwriting_doc_json, is_starred, revision, updated_at
+       FROM personal_notes WHERE user_id = ? AND target_type = ? AND target_id = ?`
+    )
+    .get(userId, targetType, targetId) as Record<string, unknown> | undefined;
+  const pn = computePersonalNotePresence(pnRow);
+
+  if (!row && (!pn || (!pn.hasNote && !pn.isStarred))) return null;
+
+  const noteMd = String(row?.note_markdown || pn?.plainText || '');
+  const hasLegacyText = noteMd.trim().length > 0;
+  const hasNote = pn ? pn.hasNote || hasLegacyText : hasLegacyText;
 
   return {
-    id: String(row.id),
-    userId: String(row.user_id),
-    courseId: String(row.course_id),
-    targetType: String(row.target_type) as BookmarkTargetType,
-    targetId: String(row.target_id),
-    isBookmarked: Boolean(row.is_bookmarked),
-    noteMarkdown: String(row.note_markdown || ''),
-    updatedAt: String(row.updated_at),
+    id: String(row?.id || pn?.personalNoteId || ''),
+    userId,
+    courseId: String(row?.course_id || pnRow?.course_id || ''),
+    targetType,
+    targetId,
+    isBookmarked: Boolean(row?.is_bookmarked) || Boolean(pn?.isStarred),
+    noteMarkdown: noteMd,
+    hasNote,
+    noteKind: pn?.noteKind || (hasLegacyText ? 'text' : null),
+    personalNoteId: pn?.personalNoteId ?? null,
+    personalNoteRevision: pn?.personalNoteRevision,
+    nonBlankPageCount: pn?.nonBlankPageCount ?? 0,
+    updatedAt: String(
+      pn && pn.updatedAt > String(row?.updated_at || '') ? pn.updatedAt : row?.updated_at || pn?.updatedAt || ''
+    ),
   };
 }
 
@@ -187,9 +345,12 @@ export function upsertBookmarkForUser(
     mode?: NoteWriteMode;
     confirmClear?: boolean;
     appendHeader?: string;
+    source?: 'manual' | 'ai';
+    /** Internal flag used when personalNotes.service syncs back to avoid circular re-rewriting */
+    skipPersonalNoteSync?: boolean;
   }
 ) {
-  const { targetType, targetId: rawTargetId, isBookmarked, noteMarkdown, mode = 'replace', confirmClear = false, appendHeader } = params;
+  const { targetType, targetId: rawTargetId, isBookmarked, noteMarkdown, mode = 'replace', confirmClear = false, appendHeader, source } = params;
   if (!targetType || !rawTargetId) {
     throw new HttpError(400, '缺少 targetType / targetId', 'BAD_REQUEST');
   }
@@ -202,63 +363,166 @@ export function upsertBookmarkForUser(
   const effectiveTargetId = resolved.targetId;
 
   const now = nowIso();
-  const existing = db
-    .prepare(
-      'SELECT id, course_id, is_bookmarked, note_markdown FROM user_notes_bookmarks WHERE user_id = ? AND target_type = ? AND target_id = ?'
-    )
-    .get(userId, targetType, effectiveTargetId) as
-    | { id: string; course_id: string; is_bookmarked: number; note_markdown: string }
-    | undefined;
+  const txResult = withDbRetry(() =>
+    runInTransaction(() => {
+      const existing = db
+        .prepare(
+          'SELECT id, course_id, is_bookmarked, note_markdown FROM user_notes_bookmarks WHERE user_id = ? AND target_type = ? AND target_id = ?'
+        )
+        .get(userId, targetType, effectiveTargetId) as
+        | { id: string; course_id: string; is_bookmarked: number; note_markdown: string }
+        | undefined;
 
-  const existingNote = String(existing?.note_markdown || '');
-  const nextFav = isBookmarked !== undefined ? (isBookmarked ? 1 : 0) : existing?.is_bookmarked || 0;
+      const existingNote = String(existing?.note_markdown || '');
+      const nextFav = isBookmarked !== undefined ? (isBookmarked ? 1 : 0) : existing?.is_bookmarked || 0;
 
-  let nextNote = existingNote;
-  let modeApplied: NoteWriteMode | 'unchanged' = 'unchanged';
+      let nextNote = existingNote;
+      let modeApplied: NoteWriteMode | 'unchanged' = 'unchanged';
 
-  if (noteMarkdown !== undefined) {
-    const incoming = String(noteMarkdown);
-    const incomingTrimmed = incoming.trim();
+      if (noteMarkdown !== undefined) {
+        const incoming = String(noteMarkdown);
+        const incomingTrimmed = incoming.trim();
 
-    if (mode === 'append') {
-      modeApplied = 'append';
-      if (incomingTrimmed.length > 0) {
-        const block = appendHeader ? `${appendHeader}\n${incomingTrimmed}` : incomingTrimmed;
-        if (!existingNote.trim()) {
-          nextNote = block;
-        } else if (existingNote.includes(incomingTrimmed)) {
-          // Idempotent append: avoid duplicating exact identical snippet
-          nextNote = existingNote;
+        if (mode === 'append') {
+          modeApplied = 'append';
+          if (incomingTrimmed.length > 0) {
+            const block = appendHeader ? `${appendHeader}\n${incomingTrimmed}` : incomingTrimmed;
+            if (!existingNote.trim()) {
+              nextNote = block;
+            } else if (existingNote.includes(incomingTrimmed)) {
+              nextNote = existingNote;
+            } else {
+              nextNote = `${existingNote.trimEnd()}\n\n---\n${block}`;
+            }
+          }
         } else {
-          nextNote = `${existingNote.trimEnd()}\n\n---\n${block}`;
+          if (existingNote.trim().length > 0 && incomingTrimmed.length === 0 && !confirmClear) {
+            throw new HttpError(
+              409,
+              '当前已有个人笔记，清空保存需要明确确认（confirmClear: true），以防止误覆盖',
+              'EMPTY_NOTE_OVERWRITE_BLOCKED'
+            );
+          }
+          nextNote = incoming;
+          modeApplied = 'replace';
         }
       }
-    } else {
-      // Explicit replace mode: guard against accidental blank overwrite of an existing non-empty note!
-      if (existingNote.trim().length > 0 && incomingTrimmed.length === 0 && !confirmClear) {
-        throw new HttpError(
-          409,
-          '当前已有个人笔记，清空保存需要明确确认（confirmClear: true），以防止误覆盖',
-          'EMPTY_NOTE_OVERWRITE_BLOCKED'
-        );
-      }
-      nextNote = incoming;
-      modeApplied = 'replace';
-    }
-  }
 
-  const recordId = existing?.id || uid();
-  withDbRetry(() => {
-    db.prepare(`
-      INSERT INTO user_notes_bookmarks (id, user_id, course_id, target_type, target_id, is_bookmarked, note_markdown, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(user_id, target_type, target_id) DO UPDATE SET
-        course_id = excluded.course_id,
-        is_bookmarked = excluded.is_bookmarked,
-        note_markdown = excluded.note_markdown,
-        updated_at = excluded.updated_at
-    `).run(recordId, userId, effectiveCourseId, targetType, effectiveTargetId, nextFav, nextNote, now);
-  });
+      const recordId = existing?.id || uid();
+      db.prepare(`
+        INSERT INTO user_notes_bookmarks (id, user_id, course_id, target_type, target_id, is_bookmarked, note_markdown, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(user_id, target_type, target_id) DO UPDATE SET
+          course_id = excluded.course_id,
+          is_bookmarked = excluded.is_bookmarked,
+          note_markdown = excluded.note_markdown,
+          updated_at = excluded.updated_at
+      `).run(recordId, userId, effectiveCourseId, targetType, effectiveTargetId, nextFav, nextNote, now);
+
+      // Atomically synchronize existing `personal_notes` row WITHOUT ever clobbering handwriting pages or concurrent blocks!
+      const pnRow = db
+        .prepare(
+          `SELECT id, content_blocks_json, plain_text, handwriting_doc_json, is_starred, revision
+           FROM personal_notes WHERE user_id = ? AND target_type = ? AND target_id = ?`
+        )
+        .get(userId, targetType, effectiveTargetId) as
+        | {
+            id: string;
+            content_blocks_json: string;
+            plain_text: string;
+            handwriting_doc_json: string | null;
+            is_starred: number;
+            revision: number;
+          }
+        | undefined;
+
+      if (pnRow) {
+        let blocks = safeJsonParse<Array<Record<string, unknown>>>(pnRow.content_blocks_json || '[]', []);
+        let changedContent = false;
+        if (noteMarkdown !== undefined && mode === 'append') {
+          const incomingTrimmed = String(noteMarkdown).trim();
+          if (incomingTrimmed.length > 0 && !String(pnRow.plain_text || '').includes(incomingTrimmed)) {
+            const blockText = appendHeader ? `${appendHeader}\n${incomingTrimmed}` : incomingTrimmed;
+            const isAiAppend = Boolean(appendHeader) || source === 'ai';
+            const sourceLabel = appendHeader ? appendHeader.replace(/\*+/g, '').trim() : 'AI 私人老师';
+            blocks = [
+              ...blocks,
+              isAiAppend
+                ? { id: `blk_${uid().slice(0, 8)}`, type: 'ai_quote', sourceLabel, markdown: incomingTrimmed }
+                : { id: `blk_${uid().slice(0, 8)}`, type: 'text', markdown: blockText },
+            ];
+            changedContent = true;
+          }
+        } else if (noteMarkdown !== undefined && mode === 'replace' && !params.skipPersonalNoteSync) {
+          const incomingTrimmed = String(noteMarkdown).trim();
+          const nonTextBlocks = blocks.filter((b) => b.type !== 'text');
+          const firstTextIdx = blocks.findIndex((b) => b.type === 'text');
+          if (incomingTrimmed.length > 0) {
+            if (firstTextIdx >= 0) {
+              let replaced = false;
+              blocks = blocks
+                .filter((b) => {
+                  if (b.type !== 'text') return true;
+                  if (!replaced) {
+                    replaced = true;
+                    return true;
+                  }
+                  return false;
+                })
+                .map((b) => (b.type === 'text' ? { ...b, markdown: String(noteMarkdown) } : b));
+            } else {
+              blocks = [{ id: `blk_${uid().slice(0, 8)}`, type: 'text', markdown: String(noteMarkdown) }, ...nonTextBlocks];
+            }
+          } else {
+            blocks = nonTextBlocks;
+          }
+          changedContent = true;
+        }
+
+        const nonBlankPages = countNonBlankHwPagesFromJson(pnRow.handwriting_doc_json);
+        const nextPlain = changedContent
+          ? blocks
+              .map((b) => {
+                if (b.type === 'heading') return String(b.text || '').trim();
+                if (b.type === 'text') return String(b.markdown || '').trim();
+                if (b.type === 'formula') return b.latex ? `$$${String(b.latex).trim()}$$` : '';
+                if (b.type === 'code') return b.code ? `\`\`\`${String(b.language || '')}\n${String(b.code)}\n\`\`\`` : '';
+                if (b.type === 'ai_quote') return String(b.markdown || '').trim();
+                if (b.type === 'question_ref') return String(b.stemPreview || '').trim();
+                return '';
+              })
+              .filter(Boolean)
+              .join('\n\n')
+          : String(pnRow.plain_text || '');
+        const hasRichText = hasNonEmptyContentBlocksFromJson(JSON.stringify(blocks)) || nextPlain.trim().length > 0;
+        const nextKind = nonBlankPages > 0 && hasRichText ? 'hybrid' : nonBlankPages > 0 ? 'handwriting' : 'text';
+
+        if (changedContent || nextFav !== Number(pnRow.is_starred || 0)) {
+          db.prepare(
+            `UPDATE personal_notes
+             SET content_blocks_json = ?, plain_text = ?, note_kind = ?, is_starred = ?,
+                 revision = CASE WHEN ? = 1 THEN revision + 1 ELSE revision END,
+                 updated_at = ?
+             WHERE id = ? AND user_id = ?`
+          ).run(
+            JSON.stringify(blocks),
+            nextPlain,
+            nextKind,
+            nextFav,
+            changedContent ? 1 : 0,
+            now,
+            pnRow.id,
+            userId
+          );
+        }
+      }
+
+      return { recordId, nextFav, nextNote, modeApplied };
+    })
+  );
+
+  const { recordId, nextFav, nextNote, modeApplied } = txResult;
+  const refreshed = getBookmarkForUser(userId, targetType, effectiveTargetId);
 
   return {
     ok: true,
@@ -269,6 +533,11 @@ export function upsertBookmarkForUser(
     targetId: effectiveTargetId,
     isBookmarked: Boolean(nextFav),
     noteMarkdown: nextNote,
+    hasNote: refreshed?.hasNote ?? nextNote.trim().length > 0,
+    noteKind: refreshed?.noteKind ?? (nextNote.trim().length > 0 ? 'text' : null),
+    personalNoteId: refreshed?.personalNoteId ?? null,
+    personalNoteRevision: refreshed?.personalNoteRevision,
+    nonBlankPageCount: refreshed?.nonBlankPageCount ?? 0,
     modeApplied,
     updatedAt: now,
   };

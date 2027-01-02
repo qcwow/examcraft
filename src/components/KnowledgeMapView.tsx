@@ -18,6 +18,7 @@ import {
   Wrench,
   Plus,
   Trash2,
+  NotebookPen,
 } from 'lucide-react';
 import { masteryApi } from '../features/mastery/api';
 import { KpLinkManagerPanel } from '../features/mastery/components/KpLinkManagerPanel';
@@ -26,6 +27,9 @@ const KnowledgeConstellationView = lazy(() =>
   import('../features/mastery/components/KnowledgeConstellationView').then((m) => ({
     default: m.KnowledgeConstellationView,
   }))
+);
+const LazyKpNoteStudio = lazy(() =>
+  import('../features/notes/components/NoteStudioModal').then((m) => ({ default: m.NoteStudioModal }))
 );
 import { mediaApi } from '../shared/api/media';
 import { AdminQuestionMediaManager } from '../shared/components/QuestionMedia';
@@ -329,6 +333,7 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
   const [lastChoiceRollbackFile, setLastChoiceRollbackFile] = useState<string | null>(null);
   const { openTeacher } = useAiPageContext();
   const [matrix, setMatrix] = useState<MatrixItem[]>([]);
+  const [noteKpItem, setNoteKpItem] = useState<MatrixItem | null>(null);
   const [matchReport, setMatchReport] = useState<MatchReport | null>(null);
   const [scopeRules, setScopeRules] = useState<ScopeRule[]>([]);
   const [health, setHealth] = useState<BankHealth | null>(null);
@@ -898,6 +903,15 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
                               title="向全局 AI 老师询问该考点掌握情况与提分建议"
                             >
                               <Sparkles className="h-3 w-3" /> 问AI
+                            </button>
+                            <button
+                              type="button"
+                              data-testid={`kp-open-note-btn-${item.id}`}
+                              onClick={() => setNoteKpItem(item)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2 py-1 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-100 whitespace-nowrap"
+                              title="打开/手写该考点个人笔记"
+                            >
+                              <NotebookPen className="h-3 w-3" /> 笔记
                             </button>
                             <button
                               onClick={() => onJumpToDrill({ kpId: item.id })}
@@ -1760,6 +1774,43 @@ export const KnowledgeMapView: React.FC<KnowledgeMapViewProps> = ({
             </div>
           )}
         </div>
+      )}
+      {noteKpItem && userId && (
+        <Suspense fallback={null}>
+          <LazyKpNoteStudio
+            userId={userId}
+            target={{
+              targetType: 'kp',
+              targetId: noteKpItem.id,
+              courseId: course.id,
+              title: `${noteKpItem.name} · 考点笔记`,
+              ensureHandwritingPage: true,
+            }}
+            initialMode="handwriting"
+            leftReferencePane={{
+              title: noteKpItem.name,
+              subtitle: `${course.name}${noteKpItem.chapterTitle ? ` · ${noteKpItem.chapterTitle}` : ''}`,
+              quoteMarkdown: [noteKpItem.summary, noteKpItem.formulas].filter(Boolean).join('\n\n'),
+              content: (
+                <div className="space-y-3 text-xs">
+                  {noteKpItem.summary && (
+                    <div className="rounded-xl bg-slate-50 p-3 border border-slate-200">
+                      <div className="font-bold text-slate-700 mb-1">考点精要</div>
+                      <RichContent content={noteKpItem.summary} />
+                    </div>
+                  )}
+                  {noteKpItem.formulas && (
+                    <div className="rounded-xl bg-indigo-50/70 p-3 border border-indigo-200">
+                      <div className="font-bold text-indigo-800 mb-1">核心公式</div>
+                      <RichContent content={noteKpItem.formulas} />
+                    </div>
+                  )}
+                </div>
+              ),
+            }}
+            onClose={() => setNoteKpItem(null)}
+          />
+        </Suspense>
       )}
     </div>
   );

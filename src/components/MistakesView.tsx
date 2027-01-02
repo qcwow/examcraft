@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -10,6 +10,7 @@ import {
   BookMarked,
   Clock,
   MessageSquareText,
+  NotebookPen,
 } from 'lucide-react';
 import { drillApi } from '../features/drill';
 import { examApi } from '../features/exam';
@@ -34,7 +35,12 @@ import { MissingImageNotice, QuestionMedia } from '../shared/components/Question
 import { QuestionVerifyBar } from './QuestionVerifyBar';
 import { MaterialSubScoresView, parseMaterialAnswers } from './MaterialAnalysisSection';
 
+const LazyMistakeNoteStudio = lazy(() =>
+  import('../features/notes/components/NoteStudioModal').then((m) => ({ default: m.NoteStudioModal }))
+);
+
 interface MistakesViewProps {
+  userId?: string;
   course: Course;
   isAdmin?: boolean;
   hasExternalTiku?: boolean;
@@ -43,6 +49,7 @@ interface MistakesViewProps {
 }
 
 export const MistakesView: React.FC<MistakesViewProps> = ({
+  userId = '',
   course,
   isAdmin = false,
   hasExternalTiku,
@@ -61,6 +68,7 @@ export const MistakesView: React.FC<MistakesViewProps> = ({
   const [showVariantAns, setShowVariantAns] = useState(false);
   const [editingReason, setEditingReason] = useState<Record<string, string>>({});
   const [editingRef, setEditingRef] = useState<Record<string, string>>({});
+  const [noteMistake, setNoteMistake] = useState<EnhancedMistakeRecord | null>(null);
   const [msg, setMsg] = useState('');
   const { openTeacher } = useAiPageContext();
 
@@ -295,18 +303,28 @@ export const MistakesView: React.FC<MistakesViewProps> = ({
                     )}
                   </div>
 
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    {userId && (
+                      <button
+                        type="button"
+                        data-testid={`mistake-open-note-btn-${m.id}`}
+                        onClick={() => setNoteMistake(m)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-100 whitespace-nowrap shrink-0"
+                      >
+                        <NotebookPen className="h-3.5 w-3.5 shrink-0" /> 手写笔记
+                      </button>
+                    )}
                     <button
                       onClick={() => handleGenerateVariant(m.questionId)}
                       disabled={variantLoadingId === m.questionId}
-                      className="inline-flex items-center gap-1 rounded-lg border border-violet-200 bg-violet-50 px-3 py-1.5 text-xs font-semibold text-violet-700 hover:bg-violet-100"
+                      className="inline-flex items-center gap-1 rounded-lg border border-violet-200 bg-violet-50 px-2.5 py-1.5 text-xs font-semibold text-violet-700 hover:bg-violet-100 whitespace-nowrap shrink-0"
                     >
                       {variantLoadingId === m.questionId ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
                       ) : (
-                        <RefreshCw className="h-3.5 w-3.5" />
+                        <RefreshCw className="h-3.5 w-3.5 shrink-0" />
                       )}
-                      出同类变式题
+                      同类变式
                     </button>
                     <button
                       onClick={() => {
@@ -514,6 +532,43 @@ export const MistakesView: React.FC<MistakesViewProps> = ({
             </div>
           </div>
         </div>
+      )}
+      {noteMistake && userId && (
+        <Suspense fallback={null}>
+          <LazyMistakeNoteStudio
+            userId={userId}
+            target={{
+              targetType: 'question',
+              targetId: noteMistake.questionId,
+              courseId: course.id,
+              title: `错题复盘 · ${noteMistake.question.stem.replace(/\s+/g, ' ').slice(0, 32)}`,
+              ensureHandwritingPage: true,
+            }}
+            initialMode="handwriting"
+            leftReferencePane={{
+              title: '错题复盘对照',
+              subtitle: `${course.name} · 错因记录`,
+              quoteMarkdown: `**标准答案：**\n${noteMistake.question.answer}\n\n**详细解析：**\n${noteMistake.question.explanation}`,
+              content: (
+                <div className="space-y-3 text-xs">
+                  <RichContent content={noteMistake.question.stem} />
+                  {noteMistake.errorReason && (
+                    <div className="rounded-xl border border-amber-200 bg-amber-50 p-2.5 text-amber-900">
+                      <strong>个人错因：</strong>
+                      {noteMistake.errorReason}
+                    </div>
+                  )}
+                  <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 space-y-1">
+                    <div className="font-bold text-emerald-800">标准答案与解析</div>
+                    <RichContent content={noteMistake.question.answer || '（暂无标准答案）'} />
+                    <RichContent content={noteMistake.question.explanation || ''} />
+                  </div>
+                </div>
+              ),
+            }}
+            onClose={() => setNoteMistake(null)}
+          />
+        </Suspense>
       )}
     </div>
   );

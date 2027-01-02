@@ -19,6 +19,8 @@ import questionAiRoutes from './routes/questionAi.ts';
 import mediaRoutes from './routes/media.ts';
 import { aiAgentRoutes } from './modules/ai-agent/index.ts';
 import { questionImportRoutes, recoverInterruptedImportJobs } from './modules/question-import/index.ts';
+import { handwritingRoutes } from './modules/handwriting/index.ts';
+import { personalNotesRoutes } from './modules/personal-notes/index.ts';
 import { resumePendingOcrJobs } from './services/ocr.ts';
 import { recoverInterruptedBatchFillJobs } from './services/batchFill.service.ts';
 import { AiQuotaExceededError } from './services/aiMetering.ts';
@@ -189,6 +191,8 @@ app.use('/api/question-ai', questionAiRoutes);
 app.use('/api/media', mediaRoutes);
 app.use('/api/ai-agent', aiAgentRoutes);
 app.use('/api/question-import', questionImportRoutes);
+app.use('/api/handwriting', handwritingRoutes);
+app.use('/api/personal-notes', personalNotesRoutes);
 
 // Serve built frontend in production
 const distDir = path.resolve(process.cwd(), 'dist');

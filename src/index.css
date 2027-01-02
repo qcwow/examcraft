@@ -4,9 +4,18 @@
 @import "highlight.js/styles/github-dark.css";
 
 @layer base {
+  html,
+  body {
+    overflow-x: clip;
+  }
   body {
     font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", sans-serif;
   }
+}
+
+.markdown-body img {
+  max-width: 100%;
+  height: auto;
 }
 
 .markdown-body {
@@ -316,4 +325,26 @@ html[data-theme="dark"] .markdown-body .katex {
   display: block;
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
+}
+
+/* Scoped iPad / Safari Apple Pencil anti-selection & touch-callout isolation */
+.ec-hw-noselect {
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-user-drag: none;
+}
+
+.ec-hw-allow-select {
+  user-select: text;
+  -webkit-user-select: text;
+  -webkit-touch-callout: default;
+}
+
+.ec-hw-canvas {
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
 }

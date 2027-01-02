@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import {
   BookOpen,
   Sparkles,
@@ -12,6 +12,7 @@ import {
   X,
   RotateCcw,
   Square,
+  NotebookPen,
 } from 'lucide-react';
 import { api, streamSSE } from '../lib/api';
 import { masteryApi } from '../features/mastery';
@@ -19,14 +20,25 @@ import { useRegisterAiPageContext } from '../features/ai-agent';
 import type { ChapterDetail, ChapterSummary, Course, KnowledgePoint, TutorMessage } from '../types';
 import { RichContent } from './RichContent';
 
+const LazyTextbookNoteStudio = lazy(() =>
+  import('../features/notes/components/NoteStudioModal').then((m) => ({ default: m.NoteStudioModal }))
+);
+
 interface TextbookViewProps {
+  userId?: string;
   course: Course;
   isAdmin?: boolean;
   initialChapterId?: string | null;
   onJumpToDrill: (chapterId: string) => void;
 }
 
-export const TextbookView: React.FC<TextbookViewProps> = ({ course, isAdmin = false, initialChapterId, onJumpToDrill }) => {
+export const TextbookView: React.FC<TextbookViewProps> = ({
+  userId = '',
+  course,
+  isAdmin = false,
+  initialChapterId,
+  onJumpToDrill,
+}) => {
   const [chapters, setChapters] = useState<ChapterSummary[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<ChapterDetail | null>(null);
@@ -43,6 +55,7 @@ export const TextbookView: React.FC<TextbookViewProps> = ({ course, isAdmin = fa
 
   // Tutor chat state
   const [chatOpen, setChatOpen] = useState(false);
+  const [noteStudioOpen, setNoteStudioOpen] = useState(false);
   const [chatInput, setChatInput] = useState('');
   const [chatStreaming, setChatStreaming] = useState(false);
   const [streamingReply, setStreamingReply] = useState('');
@@ -545,6 +558,17 @@ export const TextbookView: React.FC<TextbookViewProps> = ({ course, isAdmin = fa
                     </>
                   )}
 
+                  {userId && detail && (
+                    <button
+                      type="button"
+                      data-testid="textbook-open-handwriting-note-btn"
+                      onClick={() => setNoteStudioOpen(true)}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-2 text-xs font-bold text-emerald-800 hover:bg-emerald-100 whitespace-nowrap"
+                    >
+                      <NotebookPen className="h-3.5 w-3.5" /> 分屏手写笔记
+                    </button>
+                  )}
+
                   <button
                     onClick={() => setChatOpen((v) => !v)}
                     className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-semibold transition ${
@@ -870,6 +894,32 @@ export const TextbookView: React.FC<TextbookViewProps> = ({ course, isAdmin = fa
             </form>
           </div>
         </div>
+      )}
+      {noteStudioOpen && userId && detail && (
+        <Suspense fallback={null}>
+          <LazyTextbookNoteStudio
+            userId={userId}
+            target={{
+              targetType: 'chapter',
+              targetId: detail.id,
+              courseId: course.id,
+              title: `${detail.title} · 章节笔记`,
+              ensureHandwritingPage: true,
+            }}
+            initialMode="handwriting"
+            leftReferencePane={{
+              title: detail.title,
+              subtitle: `${course.name} · 章节精讲`,
+              quoteMarkdown: activeGuideText || detail.content || '',
+              content: (
+                <div className="text-xs leading-relaxed">
+                  <RichContent content={activeGuideText || detail.content || '（暂无章节正文）'} />
+                </div>
+              ),
+            }}
+            onClose={() => setNoteStudioOpen(false)}
+          />
+        </Suspense>
       )}
     </div>
   );

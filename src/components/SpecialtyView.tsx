@@ -29,6 +29,7 @@ import {
   type ScopeStatus,
 } from '../types';
 import { AnswerPhoto, ReferenceDiagram } from './AnswerMedia';
+import { HandwritingAnswerBar, SubmittedHandwritingGallery } from '../features/handwriting';
 import { RichContent } from './RichContent';
 import { formatMermaidMarkdown } from '../shared/utils/mermaidUtils';
 import {
@@ -60,13 +61,14 @@ interface SpecialtyModule {
 }
 
 interface SpecialtyViewProps {
+  userId?: string;
   course: Course;
   isAdmin?: boolean;
   initialSpecialtyId?: string | null;
   onRefreshCourse: () => void;
 }
 
-export const SpecialtyView: React.FC<SpecialtyViewProps> = ({ course, isAdmin = false, initialSpecialtyId, onRefreshCourse }) => {
+export const SpecialtyView: React.FC<SpecialtyViewProps> = ({ userId = 'anon', course, isAdmin = false, initialSpecialtyId, onRefreshCourse }) => {
   const [profileKey, setProfileKey] = useState<string>('generic');
   const [visionSupported, setVisionSupported] = useState<boolean>(false);
   const [modulesCourseId, setModulesCourseId] = useState<string>('');
@@ -281,18 +283,19 @@ export const SpecialtyView: React.FC<SpecialtyViewProps> = ({ course, isAdmin = 
     return 2;
   };
 
-  const handleGrade = async () => {
+  const handleGrade = async (imageOverride?: string) => {
     if (!currentQ) return;
     setGrading(true);
     setBanner(null);
     try {
       const maxScore = gradeRes?.maxScore ?? getSpecialtyMaxScore(currentQ);
       setManualScore(Math.round(maxScore * 0.8 * 2) / 2);
+      const effectiveImage = imageOverride !== undefined ? imageOverride : userImageData;
 
       const res = await api.post<GradeResult>(`/api/questions/${currentQ.id}/grade`, {
         userAnswer,
         maxScore,
-        userImageData: userImageData || undefined,
+        userImageData: effectiveImage || undefined,
         userDiagramCode: userDiagramCode || undefined,
         subAnswers: currentQ.type === 'material_analysis' ? subAnswers : undefined,
         sourceMode: 'specialty_drill',
@@ -721,16 +724,16 @@ export const SpecialtyView: React.FC<SpecialtyViewProps> = ({ course, isAdmin = 
                               )}
                               {currentQ.sourceBasis && <span className="text-slate-400">依据：{currentQ.sourceBasis}</span>}
                             </div>
-                            <div className="flex items-center gap-1.5">
+                            <div className="flex items-center gap-1.5 shrink-0">
                               <button
                                 type="button"
                                 onClick={() => {
                                   setFeedbackReason(currentQ.needsImage ? 'missing_image' : 'wrong_image');
                                   setFeedbackOpen(true);
                                 }}
-                                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-semibold text-slate-600 hover:border-amber-300 hover:bg-amber-50 hover:text-amber-700"
+                                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-600 hover:border-amber-300 hover:bg-amber-50 hover:text-amber-700 whitespace-nowrap shrink-0"
                               >
-                                <Flag className="h-3.5 w-3.5" /> 纠错 / 图错反馈
+                                <Flag className="h-3.5 w-3.5 shrink-0" /> 纠错
                               </button>
                               <button
                                 type="button"
@@ -747,10 +750,10 @@ export const SpecialtyView: React.FC<SpecialtyViewProps> = ({ course, isAdmin = 
                                       ) || undefined,
                                   })
                                 }
-                                className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1 text-xs font-bold text-white hover:bg-indigo-700"
-                                title="唤起右下角全局 AI 私人老师讲解本题"
+                                className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-indigo-700 whitespace-nowrap shrink-0"
+                                title="唤起 AI 私人老师讲解本题"
                               >
-                                <MessageSquareText className="h-3.5 w-3.5" /> 问私人老师
+                                <MessageSquareText className="h-3.5 w-3.5 shrink-0" /> 问AI
                               </button>
                             </div>
                           </div>
@@ -780,6 +783,63 @@ export const SpecialtyView: React.FC<SpecialtyViewProps> = ({ course, isAdmin = 
                                 }}
                               />
                             )}
+
+                          {/* Unified Tablet Handwriting / Scratchpad / Answer Mode Bar */}
+                          <HandwritingAnswerBar
+                            userId={userId}
+                            courseId={course.id}
+                            question={currentQ}
+                            combinedImageValue={userImageData}
+                            textAnswer={userAnswer}
+                            currentAnswer={userAnswer}
+                            onSelectObjectiveAnswer={(nextAns) => setUserAnswer(nextAns)}
+                            disabled={grading || processingPhoto}
+                            isObjective={['single_choice', 'multiple_choice', 'true_false'].includes(currentQ.type)}
+                            questionNumberLabel={`第 ${activeQIdx + 1} 题`}
+                            questionIndex={activeQIdx}
+                            totalQuestions={questions.length}
+                            studyContext={{
+                              studyMode: 'specialty',
+                              instantJudge: false,
+                              gradeResult: gradeRes,
+                              grading,
+                              isAdmin,
+                              onSubmitObjective: () => handleGrade(),
+                              onQuestionUpdated: (updated) => {
+                                setQuestions((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
+                              },
+                              onOpenAiTutor: () => {
+                                openTeacher({
+                                  targetQuestionId: currentQ.id,
+                                  pageContextOverride:
+                                    buildContextForSpecialtyQuestion(
+                                      currentQ.id,
+                                      `手写分屏请私人老师讲解专项第 ${activeQIdx + 1} 题`
+                                    ) || undefined,
+                                });
+                              },
+                            }}
+                            onChangeCombinedImages={setUserImageData}
+                            onSubmitDirectly={async (encoded) => {
+                              await handleGrade(encoded);
+                            }}
+                            onPrevQuestion={
+                              activeQIdx > 0
+                                ? () => {
+                                    setActiveQIdx((i) => Math.max(0, i - 1));
+                                    resetQuestionInputs();
+                                  }
+                                : undefined
+                            }
+                            onNextQuestion={
+                              activeQIdx < questions.length - 1
+                                ? () => {
+                                    setActiveQIdx((i) => Math.min(questions.length - 1, i + 1));
+                                    resetQuestionInputs();
+                                  }
+                                : undefined
+                            }
+                          />
 
                           {/* 1. Objective Choice / True-False */}
                           {(currentQ.type === 'single_choice' || currentQ.type === 'true_false') && (
@@ -889,11 +949,12 @@ export const SpecialtyView: React.FC<SpecialtyViewProps> = ({ course, isAdmin = 
 
                           {!['single_choice', 'multiple_choice', 'true_false'].includes(currentQ.type) && (
                             <AnswerPhoto key={currentQ.id} value={userImageData} onChange={setUserImageData}
+                              hideThumbnails
                               disabled={grading || processingPhoto} onBusy={setProcessingPhoto} />
                           )}
                           <div className="flex flex-wrap items-center justify-end gap-2">
                             <button
-                              onClick={handleGrade}
+                              onClick={() => void handleGrade()}
                               disabled={grading || processingPhoto}
                               className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-5 py-2 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-50"
                             >
@@ -940,6 +1001,8 @@ export const SpecialtyView: React.FC<SpecialtyViewProps> = ({ course, isAdmin = 
                               </div>
 
                               <RichContent content={gradeRes.aiFeedbackMarkdown} />
+
+                              <SubmittedHandwritingGallery encodedImages={userImageData} />
 
                               {currentQ.type === 'material_analysis' && (currentQ.subQuestions?.length || 0) > 0 && (
                                 <MaterialSubScoresView

@@ -2434,6 +2434,98 @@ const MIGRATIONS: MigrationDef[] = [
       `);
     },
   },
+  {
+    version: '20270101_029_handwriting_and_scratchpad',
+    description: 'Create per-user isolated handwriting_documents (formal answer sheets & scratchpads) and immutable handwriting_snapshots tables',
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS handwriting_documents (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          scope_key TEXT NOT NULL,
+          course_id TEXT NOT NULL,
+          question_id TEXT DEFAULT NULL,
+          exam_id TEXT DEFAULT NULL,
+          exam_item_id TEXT DEFAULT NULL,
+          sheet_kind TEXT NOT NULL DEFAULT 'answer' CHECK(sheet_kind IN ('answer', 'scratchpad')),
+          version INTEGER NOT NULL DEFAULT 1,
+          doc_json TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          UNIQUE(user_id, scope_key),
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS handwriting_snapshots (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          course_id TEXT NOT NULL,
+          question_id TEXT NOT NULL,
+          exam_id TEXT DEFAULT NULL,
+          exam_item_id TEXT DEFAULT NULL,
+          answer_doc_json TEXT DEFAULT NULL,
+          scratchpad_doc_json TEXT DEFAULT NULL,
+          exported_images_json TEXT NOT NULL DEFAULT '[]',
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_hw_docs_user_course ON handwriting_documents(user_id, course_id, sheet_kind, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_hw_docs_user_exam ON handwriting_documents(user_id, exam_id, sheet_kind);
+        CREATE INDEX IF NOT EXISTS idx_hw_snaps_user_q ON handwriting_snapshots(user_id, question_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_hw_snaps_user_exam ON handwriting_snapshots(user_id, exam_id, exam_item_id);
+      `);
+    },
+  },
+  {
+    version: '20270102_030_personal_handwriting_notes',
+    description:
+      'Create durable per-user personal_notes table supporting text, multi-page vector handwriting, hybrid blocks, thumbnails, optimistic revision sync, and idempotent scratchpad transfers',
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS personal_notes (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          course_id TEXT DEFAULT NULL,
+          title TEXT NOT NULL DEFAULT '',
+          target_type TEXT NOT NULL DEFAULT 'standalone' CHECK(target_type IN ('question', 'chapter', 'kp', 'standalone')),
+          target_id TEXT DEFAULT NULL,
+          chapter_id TEXT DEFAULT NULL,
+          kp_ids_json TEXT NOT NULL DEFAULT '[]',
+          note_kind TEXT NOT NULL DEFAULT 'text' CHECK(note_kind IN ('text', 'handwriting', 'hybrid')),
+          content_blocks_json TEXT NOT NULL DEFAULT '[]',
+          plain_text TEXT NOT NULL DEFAULT '',
+          handwriting_doc_json TEXT DEFAULT NULL,
+          thumbnail_data_url TEXT DEFAULT NULL,
+          page_count INTEGER NOT NULL DEFAULT 0,
+          last_page_index INTEGER NOT NULL DEFAULT 0,
+          is_starred INTEGER NOT NULL DEFAULT 0,
+          is_exam_focus INTEGER NOT NULL DEFAULT 0,
+          revision INTEGER NOT NULL DEFAULT 1,
+          last_transfer_key TEXT DEFAULT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+          FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE SET NULL
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_pnotes_user_target
+          ON personal_notes(user_id, target_type, target_id)
+          WHERE target_type != 'standalone' AND target_id IS NOT NULL;
+
+        CREATE INDEX IF NOT EXISTS idx_pnotes_user_updated
+          ON personal_notes(user_id, updated_at DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_pnotes_user_course_kind
+          ON personal_notes(user_id, course_id, note_kind, updated_at DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_pnotes_user_focus
+          ON personal_notes(user_id, is_starred, is_exam_focus, updated_at DESC);
+      `);
+    },
+  },
 ];
 
 export function runMigrations(db: DatabaseSync, dbPath: string, options?: { skipBackup?: boolean }): MigrationResult {

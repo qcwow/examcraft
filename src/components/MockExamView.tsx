@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import {
   ClipboardList,
   Sparkles,
@@ -26,7 +26,10 @@ import {
   FileSearch,
   History,
   Lock,
+  ListChecks,
+  X,
 } from 'lucide-react';
+import { setOverlayDrawerActive } from '../shared/hooks/useResponsiveLayout';
 import {
   examApi,
   examDraftStorage,
@@ -57,6 +60,22 @@ import {
 import { RichContent } from './RichContent';
 import { MissingImageNotice, QuestionMedia } from '../shared/components/QuestionMedia';
 import { AnswerPhoto, ReferenceDiagram } from './AnswerMedia';
+import {
+  buildAnswerScopeKey,
+  countNonBlankPages,
+  decodeAnswerImagesPayload,
+  encodeAnswerImagesPayload,
+  findScratchpadOnlyExamItemLabels,
+  HandwritingAnswerBar,
+  loadLocalHandwritingDoc,
+  SubmittedHandwritingGallery,
+} from '../features/handwriting';
+
+const LazyExamHandwritingWorkbenchModal = lazy(() =>
+  import('../features/handwriting/components/HandwritingWorkbenchModal').then((m) => ({
+    default: m.HandwritingWorkbenchModal,
+  }))
+);
 import { QuestionVerifyBar } from './QuestionVerifyBar';
 import { MaterialAnalysisInput, MaterialSubScoresView } from './MaterialAnalysisSection';
 import {
@@ -143,6 +162,20 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
   const [secondsLeft, setSecondsLeft] = useState<number | null>(null);
   const [timerPaused, setTimerPaused] = useState(false);
   const [expiresAtMs, setExpiresAtMs] = useState<number | null>(null);
+  // Lifted single persistent handwriting workbench for seamless in-exam question switching (no remount/flicker!)
+  const [activeWorkbench, setActiveWorkbench] = useState<{
+    itemIndex: number;
+    initialSheet: 'answer' | 'scratchpad';
+    annotateMedia: { id: string; url: string; caption?: string } | null;
+  } | null>(null);
+  const [focusedExamItemIdx, setFocusedExamItemIdx] = useState<number | null>(null);
+  const [examSheetDrawerOpen, setExamSheetDrawerOpen] = useState(false);
+  const liftedHwExportMapRef = useRef<Map<string, Set<string>>>(new Map());
+
+  useEffect(() => {
+    setOverlayDrawerActive('mock_sheet_drawer', examSheetDrawerOpen);
+    return () => setOverlayDrawerActive('mock_sheet_drawer', false);
+  }, [examSheetDrawerOpen]);
 
   // Race-safe auto-save coordinator & latest snapshot refs
   const coordinatorRef = useRef<ExamAutoSaveCoordinator | null>(null);
@@ -236,6 +269,9 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
     setSaveNotice('');
 
     const detail = await examApi.getDetail(examId);
+    setActiveWorkbench(null);
+    setFocusedExamItemIdx(null);
+    liftedHwExportMapRef.current.clear();
     setActiveExam(detail);
     rememberActiveExam(detail.status === 'submitted' || detail.status === 'in_progress' ? detail.id : null);
 
@@ -693,11 +729,49 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
       setError('检测到未处理的跨设备/多页面草稿冲突，请先选择保留版本后再交卷。');
       return;
     }
-    const unanswered = activeExam.items.filter(it => !photos[it.id] && !localAnswers[it.id]?.trim()).length;
+
+    // Recover any unsynced formal handwriting sheets stored locally in IndexedDB before checking unanswered / submitting
+    if (userId) {
+      let rendererMod: typeof import('../features/handwriting/engine/canvasRenderer') | null = null;
+      for (const it of activeExam.items) {
+        if (['single_choice', 'multiple_choice', 'true_false'].includes(it.question.type)) continue;
+        if (latestPhotosRef.current[it.id]?.trim()) continue;
+        const scopeKey = buildAnswerScopeKey({
+          courseId: course.id,
+          questionId: it.questionId,
+          examId: activeExam.id,
+          examItemId: it.id,
+        });
+        const rec = await loadLocalHandwritingDoc(userId, scopeKey).catch(() => null);
+        if (rec?.doc && countNonBlankPages(rec.doc) > 0) {
+          if (!rendererMod) rendererMod = await import('../features/handwriting/engine/canvasRenderer');
+          const imgs = await rendererMod.exportAnswerDocToHdImages(rec.doc).catch(() => []);
+          if (imgs.length > 0) {
+            const enc = encodeAnswerImagesPayload(imgs);
+            latestPhotosRef.current = { ...latestPhotosRef.current, [it.id]: enc };
+            setPhotos((prev) => ({ ...prev, [it.id]: enc }));
+          }
+        }
+      }
+    }
+
+    const unanswered = activeExam.items.filter(it => !latestPhotosRef.current[it.id] && !latestAnswersRef.current[it.id]?.trim()).length;
+    const scratchpadOnlyItems = await findScratchpadOnlyExamItemLabels({
+      userId,
+      courseId: course.id,
+      examId: activeExam.id,
+      items: activeExam.items,
+      localAnswers: latestAnswersRef.current,
+      photos: latestPhotosRef.current,
+    });
+    const scratchpadWarn =
+      scratchpadOnlyItems.length > 0
+        ? `⚠️ ${scratchpadOnlyItems.slice(0, 6).join('、')}${scratchpadOnlyItems.length > 6 ? ' 等' : ''} 仅草稿有内容，正式答题纸为空（草稿不参与批改）。\n\n`
+        : '';
     const tip =
       unanswered > 0
-        ? `还有 ${unanswered} 道题未作答，确定现在交卷并启动 AI 全卷阅卷吗？`
-        : '确定交卷并启动 AI 全卷评分与考情诊断吗？';
+        ? `${scratchpadWarn}还有 ${unanswered} 道题未作答，确定现在交卷并启动 AI 全卷阅卷吗？`
+        : `${scratchpadWarn}确定交卷并启动 AI 全卷评分与考情诊断吗？`;
     if (!confirm(tip)) return;
 
     if (debounceTimerRef.current) {
@@ -989,13 +1063,22 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+            <button
+              type="button"
+              data-testid="mock-sheet-toggle-btn"
+              onClick={() => setExamSheetDrawerOpen((v) => !v)}
+              className="xl:hidden inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
+            >
+              <ListChecks className="h-3.5 w-3.5 text-indigo-600 shrink-0" />
+              答题卡 {answeredCount}/{activeExam.items.length}
+            </button>
             {activeExam.templateId && activeExam.hasOriginalFile && (
               <button
                 type="button"
                 data-testid="active-exam-view-original-btn"
                 onClick={() => setActivePaperViewerId(activeExam.templateId || null)}
-                className={`inline-flex items-center gap-1 rounded-xl border px-3 py-1.5 text-xs font-semibold ${
+                className={`inline-flex items-center gap-1 rounded-xl border px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 ${
                   activeExam.originalFileBlockedDuringExam
                     ? 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100'
                     : 'border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100'
@@ -1336,9 +1419,9 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
           </div>
         )}
 
-        {/* Paper Grid: Questions + Answer Sheet */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          <div className="lg:col-span-9 space-y-4">
+        {/* Paper Grid: Full-width on Tablet/Mobile + Docked Answer Sheet on XL Desktop (>=1280px) */}
+        <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
+          <div className="xl:col-span-9 space-y-4 min-w-0">
             {activeExam.items.map((item, idx) => {
               const q = item.question;
               const ans = localAnswers[item.id] || '';
@@ -1437,6 +1520,42 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
                     )}
 
                   {/* Options / Answer input */}
+                  {!isReadOnly && (
+                    <div className="no-print">
+                      <HandwritingAnswerBar
+                        userId={userId || 'anon'}
+                        courseId={course.id}
+                        question={q}
+                        examId={activeExam.id}
+                        examItemId={item.id}
+                        combinedImageValue={photos[item.id] || ''}
+                        textAnswer={ans}
+                        currentAnswer={ans}
+                        disabled={isReadOnly || submitting || savingDraft || processingPhoto}
+                        isObjective={['single_choice', 'multiple_choice', 'true_false'].includes(q.type)}
+                        timerText={
+                          secondsLeft !== null
+                            ? `${formatClock(secondsLeft)}${timerPaused ? ' (已暂停)' : ''}`
+                            : null
+                        }
+                        questionNumberLabel={
+                          activeExam.isPastExam && item.rawNumber ? `第 ${item.rawNumber} 题` : `第 ${idx + 1} 题`
+                        }
+                        questionIndex={idx}
+                        totalQuestions={activeExam.items.length}
+                        onRequestOpenWorkbench={(sheet, annotateMedia) => {
+                          setFocusedExamItemIdx(idx);
+                          setActiveWorkbench({
+                            itemIndex: idx,
+                            initialSheet: sheet,
+                            annotateMedia: annotateMedia || null,
+                          });
+                        }}
+                        onChangeCombinedImages={(encoded) => updatePhoto(item.id, encoded)}
+                      />
+                    </div>
+                  )}
+
                   {q.type === 'single_choice' && (
                     <div className="space-y-2">
                       {q.options.map((opt, oi) => {
@@ -1573,14 +1692,19 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
                     </div>
                   )}
 
-                  {!['single_choice', 'multiple_choice', 'true_false'].includes(q.type) && (!isReadOnly || photos[item.id]) && (
+                  {!['single_choice', 'multiple_choice', 'true_false'].includes(q.type) && !isReadOnly && (
                     <AnswerPhoto value={photos[item.id]} disabled={isReadOnly || submitting || savingDraft || processingPhoto}
+                      hideThumbnails
                       onBusy={setProcessingPhoto}
                       onChange={data => updatePhoto(item.id, data)} />
                   )}
                   {/* Graded Feedback & Standard Answer */}
                   {isGraded && (
                     <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-4 space-y-3 text-sm">
+                      <SubmittedHandwritingGallery
+                        encodedImages={photos[item.id] || item.userImageData}
+                        title="你的手写 / 拍照答卷"
+                      />
                       {item.gradingStatus === 'pending_grade' && (
                         <div className="rounded-xl border border-amber-300 bg-amber-50 p-3.5 space-y-2 text-xs">
                           <div className="font-bold text-amber-900">
@@ -1708,10 +1832,10 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
                               pageContextOverride: buildContextForMockQuestion(item.questionId) || undefined,
                             })
                           }
-                          className="no-print inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-indigo-700"
-                          title="唤起右下角全局 AI 私人老师精讲本题"
+                          className="no-print inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-2 text-xs font-bold text-white hover:bg-indigo-700 whitespace-nowrap shrink-0"
+                          title="唤起 AI 私人老师精讲本题"
                         >
-                          <MessageSquareText className="h-3.5 w-3.5" /> 问私人老师
+                          <MessageSquareText className="h-3.5 w-3.5 shrink-0" /> 问AI
                         </button>
                       </div>
                     </div>
@@ -1722,31 +1846,34 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
             })}
           </div>
 
-          {/* Right Answer Sheet Navigator */}
-          <div className="no-print lg:col-span-3">
-            <div className="sticky top-24 rounded-2xl border border-slate-200 bg-white p-4 space-y-3">
-              <div className="text-xs font-bold text-slate-800">答题卡导航</div>
+          {/* Right Answer Sheet Navigator (Docked on XL >=1280px; Overlay Drawer on Tablet/Mobile) */}
+          <div className="no-print hidden xl:block xl:col-span-3">
+            <div className="sticky top-24 rounded-2xl border border-slate-200 bg-white p-4 pb-16 space-y-3">
+              <div className="text-xs font-bold text-slate-800">答题卡 ({answeredCount}/{activeExam.items.length})</div>
               <div className="grid grid-cols-5 gap-2">
                 {activeExam.items.map((item, idx) => {
                   const answered = Boolean(photos[item.id] || localAnswers[item.id]?.trim());
                   const flagged = localFlags[item.id];
-                  let cls = 'bg-slate-100 text-slate-600 hover:bg-slate-200';
+                  let cls = 'bg-slate-50 text-slate-600 border border-slate-200/80 hover:bg-slate-100';
                   if (isGraded) {
                     cls = item.isCorrect
-                      ? 'bg-emerald-500 text-white'
+                      ? 'bg-emerald-50 text-emerald-800 border border-emerald-300'
                       : (item.earnedScore || 0) > 0
-                        ? 'bg-amber-400 text-white'
-                        : 'bg-rose-500 text-white';
+                        ? 'bg-amber-50 text-amber-800 border border-amber-300'
+                        : 'bg-rose-50 text-rose-800 border border-rose-300';
                   } else if (flagged) {
-                    cls = 'bg-amber-400 text-white';
+                    cls = 'bg-amber-50 text-amber-800 border border-amber-300';
                   } else if (answered) {
-                    cls = 'bg-indigo-600 text-white';
+                    cls = 'bg-indigo-50 text-indigo-800 border border-indigo-300';
                   }
                   return (
                     <a
                       key={item.id}
                       href={`#exam-q-${idx}`}
-                      className={`flex h-9 items-center justify-center rounded-lg text-xs font-bold transition ${cls}`}
+                      onClick={() => setFocusedExamItemIdx(idx)}
+                      className={`flex h-9 items-center justify-center rounded-lg text-xs font-bold tabular-nums transition ${cls} ${
+                        focusedExamItemIdx === idx ? 'ring-2 ring-indigo-600 ring-offset-1' : ''
+                      }`}
                     >
                       {idx + 1}
                     </a>
@@ -1756,21 +1883,77 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
               <div className="pt-2 border-t border-slate-100 text-[11px] text-slate-500 flex flex-wrap gap-2">
                 {!isGraded ? (
                   <>
-                    <span className="inline-flex items-center gap-1"><i className="h-2.5 w-2.5 rounded-xs bg-indigo-600" /> 已答</span>
-                    <span className="inline-flex items-center gap-1"><i className="h-2.5 w-2.5 rounded-xs bg-amber-400" /> 存疑</span>
-                    <span className="inline-flex items-center gap-1"><i className="h-2.5 w-2.5 rounded-xs bg-slate-200" /> 未答</span>
+                    <span className="inline-flex items-center gap-1"><i className="h-2.5 w-2.5 rounded-xs bg-indigo-100 border border-indigo-400" /> 已答</span>
+                    <span className="inline-flex items-center gap-1"><i className="h-2.5 w-2.5 rounded-xs bg-amber-100 border border-amber-400" /> 存疑</span>
+                    <span className="inline-flex items-center gap-1"><i className="h-2.5 w-2.5 rounded-xs bg-slate-100 border border-slate-300" /> 未答</span>
                   </>
                 ) : (
                   <>
-                    <span className="inline-flex items-center gap-1"><i className="h-2.5 w-2.5 rounded-xs bg-emerald-500" /> 满分/达标</span>
-                    <span className="inline-flex items-center gap-1"><i className="h-2.5 w-2.5 rounded-xs bg-amber-400" /> 部分得分</span>
-                    <span className="inline-flex items-center gap-1"><i className="h-2.5 w-2.5 rounded-xs bg-rose-500" /> 失分</span>
+                    <span className="inline-flex items-center gap-1"><i className="h-2.5 w-2.5 rounded-xs bg-emerald-100 border border-emerald-400" /> 达标</span>
+                    <span className="inline-flex items-center gap-1"><i className="h-2.5 w-2.5 rounded-xs bg-amber-100 border border-amber-400" /> 部分</span>
+                    <span className="inline-flex items-center gap-1"><i className="h-2.5 w-2.5 rounded-xs bg-rose-100 border border-rose-400" /> 失分</span>
                   </>
                 )}
               </div>
             </div>
           </div>
         </div>
+
+        {/* Tablet/Mobile Overlay Answer Sheet Drawer */}
+        {examSheetDrawerOpen && (
+          <div data-testid="mock-sheet-drawer" className="no-print xl:hidden fixed inset-0 z-[70] flex justify-end">
+            <div className="flex-1 bg-slate-900/35 backdrop-blur-[1px]" onClick={() => setExamSheetDrawerOpen(false)} />
+            <div className="w-[312px] max-w-[88vw] bg-white h-full shadow-2xl border-l border-slate-200 flex flex-col">
+              <div className="flex items-center justify-between border-b border-slate-100 px-4 py-3">
+                <span className="text-xs font-bold text-slate-900">
+                  答题卡 ({answeredCount}/{activeExam.items.length})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setExamSheetDrawerOpen(false)}
+                  className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <div className="flex-1 overflow-y-auto p-4 space-y-3">
+                <div className="grid grid-cols-5 gap-2">
+                  {activeExam.items.map((item, idx) => {
+                    const answered = Boolean(photos[item.id] || localAnswers[item.id]?.trim());
+                    const flagged = localFlags[item.id];
+                    let cls = 'bg-slate-50 text-slate-600 border border-slate-200/80';
+                    if (isGraded) {
+                      cls = item.isCorrect
+                        ? 'bg-emerald-50 text-emerald-800 border border-emerald-300'
+                        : (item.earnedScore || 0) > 0
+                          ? 'bg-amber-50 text-amber-800 border border-amber-300'
+                          : 'bg-rose-50 text-rose-800 border border-rose-300';
+                    } else if (flagged) {
+                      cls = 'bg-amber-50 text-amber-800 border border-amber-300';
+                    } else if (answered) {
+                      cls = 'bg-indigo-50 text-indigo-800 border border-indigo-300';
+                    }
+                    return (
+                      <a
+                        key={item.id}
+                        href={`#exam-q-${idx}`}
+                        onClick={() => {
+                          setFocusedExamItemIdx(idx);
+                          setExamSheetDrawerOpen(false);
+                        }}
+                        className={`flex h-9 items-center justify-center rounded-lg text-xs font-bold tabular-nums transition ${cls} ${
+                          focusedExamItemIdx === idx ? 'ring-2 ring-indigo-600 ring-offset-1' : ''
+                        }`}
+                      >
+                        {idx + 1}
+                      </a>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
 
         {publishGuardModal}
         {activePaperViewerId && (
@@ -1779,6 +1962,74 @@ export const MockExamView: React.FC<MockExamViewProps> = ({
             onClose={() => setActivePaperViewerId(null)}
           />
         )}
+
+        {/* Single Persistent Lifted Exam Handwriting Workbench — stays open seamlessly across question switches! */}
+        {!isReadOnly && activeWorkbench && activeExam.items[activeWorkbench.itemIndex] && (() => {
+          const wbIdx = activeWorkbench.itemIndex;
+          const wbItem = activeExam.items[wbIdx];
+          const wbQ = wbItem.question;
+          const wbIsObj = ['single_choice', 'multiple_choice', 'true_false'].includes(wbQ.type);
+          const wbAllImages = decodeAnswerImagesPayload(photos[wbItem.id] || '');
+          const wbPrevSet = liftedHwExportMapRef.current.get(wbItem.id) || new Set<string>();
+          const wbExtraPhoto = wbAllImages.find((img) => !wbPrevSet.has(img)) || '';
+          const navigateExamItem = (nextIdx: number) => {
+            if (nextIdx < 0 || nextIdx >= activeExam.items.length) return;
+            setFocusedExamItemIdx(nextIdx);
+            setActiveWorkbench((prev) =>
+              prev ? { ...prev, itemIndex: nextIdx, annotateMedia: null } : null
+            );
+            window.requestAnimationFrame(() => {
+              document.getElementById(`exam-q-${nextIdx}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            });
+          };
+          return (
+            <Suspense
+              fallback={
+                <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 text-white text-sm gap-2">
+                  <Loader2 className="h-5 w-5 animate-spin" /> 加载手写板...
+                </div>
+              }
+            >
+              <LazyExamHandwritingWorkbenchModal
+                userId={userId || 'anon'}
+                courseId={course.id}
+                question={wbQ}
+                examId={activeExam.id}
+                examItemId={wbItem.id}
+                initialSheet={activeWorkbench.initialSheet}
+                initialAnnotateMedia={activeWorkbench.annotateMedia}
+                textAnswer={localAnswers[wbItem.id] || ''}
+                currentAnswer={localAnswers[wbItem.id] || ''}
+                onSelectObjectiveAnswer={(nextAns) => updateAnswer(wbItem.id, nextAns)}
+                extraPhotoDataUrl={wbExtraPhoto}
+                timerText={
+                  secondsLeft !== null
+                    ? `${formatClock(secondsLeft)}${timerPaused ? ' (已暂停)' : ''}`
+                    : null
+                }
+                questionNumberLabel={
+                  activeExam.isPastExam && wbItem.rawNumber ? `第 ${wbItem.rawNumber} 题` : `第 ${wbIdx + 1} 题`
+                }
+                questionIndex={wbIdx}
+                totalQuestions={activeExam.items.length}
+                allowFormalAnswer={!wbIsObj && !submitting && !savingDraft}
+                studyContext={{ studyMode: 'formal_exam' }}
+                onPrevQuestion={wbIdx > 0 ? () => navigateExamItem(wbIdx - 1) : undefined}
+                onNextQuestion={wbIdx < activeExam.items.length - 1 ? () => navigateExamItem(wbIdx + 1) : undefined}
+                onApplyFormalImages={(imgs, meta) => {
+                  const targetId = meta.targetExamItemId || wbItem.id;
+                  const existingAll = decodeAnswerImagesPayload(latestPhotosRef.current[targetId] || '');
+                  const prevExported = liftedHwExportMapRef.current.get(targetId) || new Set<string>();
+                  const preserved = existingAll.filter((img) => !prevExported.has(img));
+                  liftedHwExportMapRef.current.set(targetId, new Set(imgs));
+                  const merged = [...imgs, ...preserved].slice(0, 6);
+                  updatePhoto(targetId, encodeAnswerImagesPayload(merged));
+                }}
+                onClose={() => setActiveWorkbench(null)}
+              />
+            </Suspense>
+          );
+        })()}
       </div>
     );
   }

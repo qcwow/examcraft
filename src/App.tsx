@@ -57,7 +57,14 @@ import { CommandCenterView, studyPlanApi } from './features/study-plan';
 import { GlobalAiTeacher, GlobalSelectionPopover, PageContextProvider } from './features/ai-agent';
 import { formatMultiCurrencyText } from './shared/utils/currency';
 import { resetPersonalNotesStore } from './shared/stores/personalNotesStore';
+import { clearPersonalNoteSidebarCache } from './features/notes';
 import { clearUrlRouteParams, patchUrlRouteParams, readUrlRouteParams } from './shared/utils/urlRouteState';
+import {
+  loadDeviceLayoutPref,
+  saveDeviceLayoutPref,
+  setOverlayDrawerActive,
+  useResponsiveLayout,
+} from './shared/hooks/useResponsiveLayout';
 
 const CourseLibraryView = lazy(() => import('./features/course').then((m) => ({ default: m.CourseLibraryView })));
 const QuestionBankView = lazy(() => import('./features/drill').then((m) => ({ default: m.QuestionBankView })));
@@ -90,7 +97,9 @@ export default function App() {
   const [activeCourseId, setActiveCourseId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<NavTab>('command');
   const { theme, cycleTheme } = useTheme();
+  const layout = useResponsiveLayout();
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => localStorage.getItem('ec_sidebar_collapsed') === '1');
+  const [tabletSidebarPinned, setTabletSidebarPinned] = useState<boolean>(false);
   const [sidebarMeta, setSidebarMeta] = useState<SidebarLiveMeta>({
     todayTokens: 0,
     todayCost: 0,
@@ -133,6 +142,45 @@ export default function App() {
   const [fixedPaperSession, setFixedPaperSession] = useState<FixedPaperDrillSession | null>(null);
   const [importMaterialId, setImportMaterialId] = useState<string | null>(null);
   const [kpmapSubTab, setKpmapSubTab] = useState<'constellation' | 'matrix' | 'links' | 'scope' | 'health' | null>(null);
+
+  // Hydrate per-device-bucket sidebar preference (desktop & tablet preferences never overwrite each other!)
+  useEffect(() => {
+    if (!currentUser?.id) return;
+    const savedDesktop = loadDeviceLayoutPref(currentUser.id, 'desktop', 'sidebar_collapsed');
+    if (savedDesktop !== null) {
+      setSidebarCollapsed(savedDesktop === '1');
+    }
+    const savedTabletPin = loadDeviceLayoutPref(currentUser.id, 'tablet', 'sidebar_pinned');
+    setTabletSidebarPinned(savedTabletPin === '1');
+  }, [currentUser?.id]);
+
+  // Keep overlay drawer active state synced with GlobalAiTeacher FAB avoidance
+  useEffect(() => {
+    setOverlayDrawerActive('left_nav', mobileMenuOpen);
+    return () => setOverlayDrawerActive('left_nav', false);
+  }, [mobileMenuOpen]);
+
+  const handleSetDesktopSidebarCollapsed = (next: boolean) => {
+    setSidebarCollapsed(next);
+    try {
+      localStorage.setItem('ec_sidebar_collapsed', next ? '1' : '0');
+    } catch {
+      // ignore
+    }
+    if (currentUser?.id) {
+      saveDeviceLayoutPref(currentUser.id, 'desktop', 'sidebar_collapsed', next ? '1' : '0');
+    }
+  };
+
+  const handleSetTabletSidebarPinned = (next: boolean) => {
+    setTabletSidebarPinned(next);
+    if (currentUser?.id) {
+      saveDeviceLayoutPref(currentUser.id, 'tablet', 'sidebar_pinned', next ? '1' : '0');
+    }
+    if (next) setMobileMenuOpen(false);
+  };
+
+  const showDockedSidebar = layout.isDesktop || (layout.canDockLeftSidebar && tabletSidebarPinned);
 
   // Restore/persist fixed past-paper drill/skim session per user & course so browser refresh never loses paper mode!
   const fixedPaperStorageKey =
@@ -265,6 +313,7 @@ export default function App() {
     setMemorizeMode(undefined);
     setKpmapSubTab(null);
     resetPersonalNotesStore();
+    clearPersonalNoteSidebarCache(null);
     setSettingsOpen(false);
     setCourseModalOpen(false);
     setShelfSettingsCourse(null);
@@ -647,9 +696,17 @@ export default function App() {
                 {theme === 'light' ? <Sun className="h-3.5 w-3.5" /> : theme === 'eyecare' ? <Eye className="h-3.5 w-3.5 text-amber-600" /> : <Moon className="h-3.5 w-3.5 text-indigo-400" />}
               </button>
               <button
-                onClick={() => setSidebarCollapsed(true)}
-                className="hidden lg:inline-flex rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-100"
-                title="折叠左侧导航栏"
+                onClick={() => {
+                  if (layout.isDesktop) {
+                    handleSetDesktopSidebarCollapsed(true);
+                  } else if (showDockedSidebar) {
+                    handleSetTabletSidebarPinned(false);
+                  } else {
+                    setMobileMenuOpen(false);
+                  }
+                }}
+                className="inline-flex rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-100"
+                title={layout.isDesktop ? '折叠左侧导航栏' : showDockedSidebar ? '取消固定侧栏' : '收起导航抽屉'}
               >
                 <PanelLeftClose className="h-3.5 w-3.5" />
               </button>
@@ -660,7 +717,7 @@ export default function App() {
         {collapsed && (
           <div className="flex flex-col items-center gap-1.5 py-2 border-b border-slate-100">
             <button
-              onClick={() => setSidebarCollapsed(false)}
+              onClick={() => handleSetDesktopSidebarCollapsed(false)}
               className="rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-100"
               title="展开左侧导航栏"
             >
@@ -692,7 +749,7 @@ export default function App() {
                     {isAdmin ? '超级管理员' : '学生'}
                   </span>
                 </div>
-                <div className="text-[10px] text-slate-400 font-mono truncate">@{currentUser.username} · 个人数据独立</div>
+                <div className="text-[10px] text-slate-400 font-mono truncate">@{currentUser.username}</div>
               </div>
               <div className="flex items-center gap-0.5 shrink-0">
                 <button
@@ -790,6 +847,7 @@ export default function App() {
                       setOpenExamId(null);
                       setDrillKpId(null);
                       setSpecialtyId(null);
+                      setMobileMenuOpen(false);
                     }}
                     className={`group flex items-center justify-between gap-1 rounded-xl px-2 py-1.5 text-xs font-semibold cursor-pointer transition ${
                       selected ? 'bg-indigo-50 text-indigo-700 ring-1 ring-indigo-200/80' : 'text-slate-600 hover:bg-slate-100'
@@ -1012,12 +1070,11 @@ export default function App() {
           )
         ) : (
           !collapsed && (
-            <div className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[10px] text-slate-500 flex items-center justify-between">
+            <div className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] text-slate-600 flex items-center justify-between">
               <span className="inline-flex items-center gap-1.5 font-semibold text-slate-700">
                 <span className={`h-2 w-2 rounded-full ${isAiReady ? 'bg-emerald-500' : 'bg-amber-500'}`} />
-                {isAiReady ? '共享 AI 在线' : '离线题库可用'}
+                {isAiReady ? 'AI 在线' : '离线可用'}
               </span>
-              <span>管理员托管</span>
             </div>
           )
         )}
@@ -1077,42 +1134,95 @@ export default function App() {
       }}
       onNavigateAction={handleGlobalUiAction}
     >
-      <div className="min-h-screen flex flex-col lg:flex-row bg-slate-50 text-slate-900">
-      {/* Mobile Header */}
-      <header className="no-print lg:hidden sticky top-0 z-30 flex items-center justify-between border-b border-slate-200 bg-white px-4 py-3">
-        <div className="flex items-center gap-2">
-          <button onClick={() => setMobileMenuOpen((v) => !v)} className="rounded-lg p-1.5 text-slate-600 hover:bg-slate-100">
-            {mobileMenuOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
-          </button>
-          <span className="text-sm font-extrabold text-slate-900">期末突击舱</span>
-          {activeCourse && (
-            <span className="rounded bg-indigo-50 px-2 py-0.5 text-xs font-bold text-indigo-700">{activeCourse.name}</span>
-          )}
-        </div>
-        <button onClick={cycleTheme} className="rounded-lg border border-slate-200 p-1.5 text-slate-500">
-          {theme === 'light' ? <Sun className="h-4 w-4" /> : theme === 'eyecare' ? <Eye className="h-4 w-4 text-amber-600" /> : <Moon className="h-4 w-4 text-indigo-400" />}
-        </button>
-      </header>
+      <div
+        data-viewport-tier={layout.tier}
+        className={`min-h-screen flex bg-slate-50 text-slate-900 ${showDockedSidebar ? 'flex-row' : 'flex-col'}`}
+      >
+      {/* Tablet & Mobile Compact Top Bar (shown whenever left sidebar is in overlay-drawer mode) */}
+      {!showDockedSidebar && (
+        <header
+          data-testid="app-compact-header"
+          className="no-print sticky top-0 z-30 flex items-center justify-between gap-2 border-b border-slate-200/90 bg-white/95 backdrop-blur-xs px-3 sm:px-4 h-12"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <button
+              type="button"
+              data-testid="app-menu-btn"
+              aria-label="打开课程与导航菜单"
+              onClick={() => setMobileMenuOpen((v) => !v)}
+              className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-slate-600 hover:bg-slate-100"
+            >
+              {mobileMenuOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
+            </button>
+            <div className="flex items-center gap-1.5 min-w-0">
+              {activeCourse ? (
+                <button
+                  type="button"
+                  onClick={() => setMobileMenuOpen(true)}
+                  className="rounded-lg bg-indigo-50 px-2.5 py-1 text-xs font-bold text-indigo-700 hover:bg-indigo-100 truncate max-w-[140px] sm:max-w-[200px] whitespace-nowrap"
+                >
+                  {activeCourse.name}
+                </button>
+              ) : (
+                <span className="text-sm font-extrabold text-slate-900 whitespace-nowrap">期末突击舱</span>
+              )}
+              {activeNavMeta && (
+                <span className="hidden sm:inline text-xs font-semibold text-slate-500 truncate whitespace-nowrap">
+                  / {activeNavMeta.label}
+                </span>
+              )}
+            </div>
+          </div>
 
-      {/* Mobile Drawer */}
-      {mobileMenuOpen && (
-        <div className="no-print lg:hidden fixed inset-0 z-40 flex">
-          <div className="w-64 bg-white h-full shadow-2xl border-r border-slate-200">{renderSidebarContent(false)}</div>
-          <div className="flex-1 bg-slate-900/40" onClick={() => setMobileMenuOpen(false)} />
+          <div className="flex items-center gap-1.5 shrink-0">
+            {layout.canDockLeftSidebar && (
+              <button
+                type="button"
+                data-testid="app-pin-sidebar-btn"
+                onClick={() => handleSetTabletSidebarPinned(true)}
+                className="inline-flex h-9 items-center gap-1 rounded-xl border border-slate-200 px-2.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 whitespace-nowrap shrink-0"
+                title="固定左侧导航栏"
+              >
+                <PanelLeftOpen className="h-4 w-4" />
+                <span className="hidden md:inline">固定侧栏</span>
+              </button>
+            )}
+            <button
+              type="button"
+              aria-label="切换主题"
+              onClick={cycleTheme}
+              className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200 text-slate-500 hover:bg-slate-100 shrink-0"
+            >
+              {theme === 'light' ? <Sun className="h-4 w-4" /> : theme === 'eyecare' ? <Eye className="h-4 w-4 text-amber-600" /> : <Moon className="h-4 w-4 text-indigo-400" />}
+            </button>
+          </div>
+        </header>
+      )}
+
+      {/* Tablet & Mobile Overlay Navigation Drawer */}
+      {!showDockedSidebar && mobileMenuOpen && (
+        <div data-testid="app-nav-drawer" className="no-print fixed inset-0 z-[72] flex">
+          <div className="w-[272px] max-w-[85vw] bg-white h-full shadow-2xl border-r border-slate-200">
+            {renderSidebarContent(false)}
+          </div>
+          <div className="flex-1 bg-slate-900/40 backdrop-blur-[1px]" onClick={() => setMobileMenuOpen(false)} />
         </div>
       )}
 
-      {/* Desktop Left Sidebar (Collapsible) */}
-      <aside
-        className={`no-print hidden lg:flex shrink-0 border-r border-slate-200 bg-white flex-col sticky top-0 h-screen transition-[width] duration-200 ${
-          sidebarCollapsed ? 'w-[68px]' : 'w-64'
-        }`}
-      >
-        {renderSidebarContent(sidebarCollapsed)}
-      </aside>
+      {/* Docked Left Sidebar (Desktop always, Tablet only when explicitly pinned!) */}
+      {showDockedSidebar && (
+        <aside
+          data-testid="app-docked-sidebar"
+          className={`no-print flex shrink-0 border-r border-slate-200 bg-white flex-col sticky top-0 h-screen transition-[width] duration-200 ${
+            layout.isDesktop && sidebarCollapsed ? 'w-[68px]' : 'w-64'
+          }`}
+        >
+          {renderSidebarContent(layout.isDesktop && sidebarCollapsed)}
+        </aside>
+      )}
 
       {/* Main Content Canvas */}
-      <main className="flex-1 min-w-0 p-4 sm:p-6 lg:p-7 max-w-[1460px] mx-auto w-full">
+      <main className="flex-1 min-w-0 px-3 py-3 sm:px-5 sm:py-4 xl:px-7 xl:py-6 max-w-[1480px] mx-auto w-full">
         {bootstrapping ? (
           <div className="min-h-[70vh] flex items-center justify-center text-slate-400 text-sm">
             <Loader2 className="h-5 w-5 animate-spin mr-2" /> 正在加载 {currentUser.displayName} 的个人学习空间...
@@ -1265,6 +1375,7 @@ export default function App() {
             {activeCourse && activeTab === 'specialty' && (
               <SpecialtyView
                 key={`${currentUser.id}-${activeCourse.id}`}
+                userId={currentUser.id}
                 course={activeCourse}
                 isAdmin={isAdmin}
                 initialSpecialtyId={specialtyId}
@@ -1321,6 +1432,7 @@ export default function App() {
             {activeCourse && activeTab === 'textbook' && (
               <TextbookView
                 key={`${currentUser.id}-${activeCourse.id}`}
+                userId={currentUser.id}
                 course={activeCourse}
                 isAdmin={isAdmin}
                 initialChapterId={textbookChapterId}
@@ -1384,6 +1496,7 @@ export default function App() {
             {activeCourse && activeTab === 'mistakes' && (
               <MistakesView
                 key={`${currentUser.id}-${activeCourse.id}`}
+                userId={currentUser.id}
                 course={activeCourse}
                 isAdmin={isAdmin}
                 hasExternalTiku={hasExternalTiku}

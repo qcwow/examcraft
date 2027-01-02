@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Target,
   Sparkles,
@@ -31,7 +32,17 @@ import {
   BarChart3,
   PenTool,
   X,
+  CheckCircle2,
+  MoreHorizontal,
+  Pin,
+  Star,
 } from 'lucide-react';
+import {
+  loadDeviceLayoutPref,
+  saveDeviceLayoutPref,
+  setOverlayDrawerActive,
+  useResponsiveLayout,
+} from '../shared/hooks/useResponsiveLayout';
 import {
   applySavedQuestionOrder,
   computeSkimStats,
@@ -83,16 +94,32 @@ import {
 import { RichContent } from './RichContent';
 import { MissingImageNotice, QuestionMedia } from '../shared/components/QuestionMedia';
 import { AnswerPhoto } from './AnswerMedia';
+import {
+  HandwritingAnswerBar,
+  SubmittedHandwritingGallery,
+  decodeAnswerImagesPayload,
+  encodeAnswerImagesPayload,
+  type WorkbenchStudyContext,
+} from '../features/handwriting';
+
+const LazyDrillHandwritingWorkbenchModal = lazy(() =>
+  import('../features/handwriting/components/HandwritingWorkbenchModal').then((m) => ({
+    default: m.HandwritingWorkbenchModal,
+  }))
+);
+const LazyDrillNoteStudioModal = lazy(() =>
+  import('../features/notes/components/NoteStudioModal').then((m) => ({
+    default: m.NoteStudioModal,
+  }))
+);
+import { QuestionNotePanel } from '../features/notes';
 import { MaterialAnalysisInput, parseMaterialAnswers } from './MaterialAnalysisSection';
 import {
-  acceptServerNoteUpdate,
+  hasMeaningfulBookmarkNote,
   loadCourseBookmarks,
   makeNoteKey,
-  savePersonalNote,
-  setLocalNoteDraft,
   togglePersonalBookmark,
   usePersonalNotesStore,
-  verifyBookmarkItem,
 } from '../shared/stores/personalNotesStore';
 
 interface DrillViewProps {
@@ -202,15 +229,38 @@ export const DrillView: React.FC<DrillViewProps> = ({
   const [skimSummaryOpen, setSkimSummaryOpen] = useState(false);
   const [formalSubsetIds, setFormalSubsetIds] = useState<string[] | null>(null);
 
-  // Workbench UI preferences
-  const [configOpen, setConfigOpen] = useState<boolean>(() => localStorage.getItem('ec_drill_cfg_open') !== '0');
+  // Responsive layout & device-scoped workbench UI preferences (desktop prefs never crowd iPad!)
+  const layout = useResponsiveLayout();
+  const arenaRef = useRef<HTMLDivElement | null>(null);
+  const [arenaWidth, setArenaWidth] = useState<number>(() => (typeof window !== 'undefined' ? window.innerWidth : 1280));
+  const [configOpen, setConfigOpen] = useState<boolean>(() => {
+    const saved = loadDeviceLayoutPref(userId, layout.bucket, 'drill_cfg_open');
+    if (saved !== null) return saved === '1';
+    return false;
+  });
   const [immersiveMode, setImmersiveMode] = useState(false);
-  const [rightPanelOpen, setRightPanelOpen] = useState<boolean>(() => localStorage.getItem('ec_drill_right_open') !== '0');
+  const [rightPanelOpen, setRightPanelOpen] = useState<boolean>(() => {
+    const saved = loadDeviceLayoutPref(userId, layout.bucket, 'drill_right_open');
+    if (saved !== null) return saved === '1';
+    return !layout.defaultCollapseRightPanel;
+  });
+  const [rightPanelPinned, setRightPanelPinned] = useState<boolean>(() => {
+    const saved = loadDeviceLayoutPref(userId, layout.bucket, 'drill_right_pinned');
+    if (saved !== null) return saved === '1';
+    return layout.isDesktop;
+  });
   const [rightTab, setRightTab] = useState<'nav' | 'notes'>('nav');
   const [rightPanelWidth, setRightPanelWidth] = useState<number>(() => {
-    const saved = Number(localStorage.getItem('ec_drill_right_w') || 360);
-    return Number.isFinite(saved) ? Math.max(280, Math.min(620, saved)) : 360;
+    const saved = Number(localStorage.getItem('ec_drill_right_w') || 312);
+    return Number.isFinite(saved) ? Math.max(280, Math.min(380, saved)) : 312;
   });
+  const [topMoreOpen, setTopMoreOpen] = useState(false);
+  const [topMorePos, setTopMorePos] = useState<{ top: number; left: number } | null>(null);
+  const topMoreBtnRef = useRef<HTMLButtonElement | null>(null);
+  const [qMoreOpen, setQMoreOpen] = useState(false);
+  const [qMorePos, setQMorePos] = useState<{ top: number; left: number } | null>(null);
+  const qMoreBtnRef = useRef<HTMLButtonElement | null>(null);
+  const [recoveryDismissed, setRecoveryDismissed] = useState(false);
   const rightDragRef = useRef(false);
   const { openTeacher } = useAiPageContext();
 
@@ -257,11 +307,26 @@ export const DrillView: React.FC<DrillViewProps> = ({
   const [creatingVariant, setCreatingVariant] = useState(false);
   const [banner, setBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
+  // Lifted Handwriting / Scratchpad Workbench Modal (NEVER unmounts on question switch or instant grading!)
+  const [drillWorkbench, setDrillWorkbench] = useState<{
+    open: boolean;
+    initialSheet: 'answer' | 'scratchpad';
+    annotateMedia: { id: string; url: string; caption?: string } | null;
+  }>({ open: false, initialSheet: 'scratchpad', annotateMedia: null });
+  const drillWorkbenchOpenRef = useRef(false);
+  drillWorkbenchOpenRef.current = drillWorkbench.open;
+  const liftedHwExportMapRef = useRef<Map<string, Set<string>>>(new Map());
+  const inFlightGradeRef = useRef<string | null>(null);
+
   // Unified per-user personal notes & bookmarks store (shared with Global AI, Question AI Drawer & My Notes)
   const notesStore = usePersonalNotesStore(userId);
-  const [savingNote, setSavingNote] = useState(false);
-  const [notePreviewMode, setNotePreviewMode] = useState(false);
-  const courseBookmarkState = notesStore.courseStatus[course.id];
+  const [noteStudio, setNoteStudio] = useState<{
+    open: boolean;
+    noteId: string | null;
+    mode: 'handwriting' | 'hybrid';
+    pageIndex: number | null;
+    appendBlankPage: boolean;
+  }>({ open: false, noteId: null, mode: 'handwriting', pageIndex: null, appendBlankPage: false });
 
   const getQuestionBookmark = (qId: string) => {
     const key = makeNoteKey('question', qId);
@@ -269,10 +334,8 @@ export const DrillView: React.FC<DrillViewProps> = ({
     return {
       isBookmarked: Boolean(entry?.isBookmarked),
       noteMarkdown: entry?.noteMarkdown || '',
-      draftMarkdown: key in notesStore.dirtyDrafts ? notesStore.dirtyDrafts[key] : (entry?.noteMarkdown || ''),
-      hasUnsavedDraft: key in notesStore.dirtyDrafts,
-      pendingServerUpdate: notesStore.serverUpdatePending[key],
-      itemState: notesStore.itemStatus[key],
+      hasNote: hasMeaningfulBookmarkNote(entry),
+      noteKind: entry?.noteKind ?? null,
       updatedAt: entry?.updatedAt || '',
     };
   };
@@ -282,13 +345,68 @@ export const DrillView: React.FC<DrillViewProps> = ({
   const latestDraftsRef = useRef<Record<string, DrillDraftItem>>({});
   latestDraftsRef.current = draftsMap;
 
+  // Track actual main arena width so right panel docks side-by-side ONLY when main reading area keeps >= 600px!
   useEffect(() => {
-    localStorage.setItem('ec_drill_cfg_open', configOpen ? '1' : '0');
-  }, [configOpen]);
+    const el = arenaRef.current;
+    if (!el) return;
+    const syncW = () => {
+      if (el.clientWidth > 0) setArenaWidth(el.clientWidth);
+    };
+    syncW();
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(syncW);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    window.addEventListener('resize', syncW);
+    return () => window.removeEventListener('resize', syncW);
+  }, []);
 
+  // Re-hydrate panel open/pinned defaults when viewport bucket switches (e.g. desktop <-> tablet <-> mobile)
   useEffect(() => {
-    localStorage.setItem('ec_drill_right_open', rightPanelOpen ? '1' : '0');
-  }, [rightPanelOpen]);
+    const savedOpen = loadDeviceLayoutPref(userId, layout.bucket, 'drill_right_open');
+    setRightPanelOpen(savedOpen !== null ? savedOpen === '1' : !layout.defaultCollapseRightPanel);
+    const savedPin = loadDeviceLayoutPref(userId, layout.bucket, 'drill_right_pinned');
+    setRightPanelPinned(savedPin !== null ? savedPin === '1' : layout.isDesktop);
+    const savedCfg = loadDeviceLayoutPref(userId, layout.bucket, 'drill_cfg_open');
+    setConfigOpen(savedCfg !== null ? savedCfg === '1' : false);
+  }, [userId, layout.bucket, layout.defaultCollapseRightPanel, layout.isDesktop]);
+
+  const canDockRightHere =
+    layout.canDockRightPanel &&
+    arenaWidth - Math.min(340, Math.max(280, rightPanelWidth)) - 16 >= 600;
+  const isRightDocked = canDockRightHere && rightPanelPinned;
+  const isRightOverlayDrawer = rightPanelOpen && !isRightDocked;
+
+  // Hide AI FAB while right overlay drawer is open so question numbers & stats are NEVER obscured!
+  useEffect(() => {
+    setOverlayDrawerActive('drill_right_drawer', isRightOverlayDrawer);
+    return () => setOverlayDrawerActive('drill_right_drawer', false);
+  }, [isRightOverlayDrawer]);
+
+  const toggleConfigOpen = () => {
+    setConfigOpen((prev) => {
+      const next = !prev;
+      saveDeviceLayoutPref(userId, layout.bucket, 'drill_cfg_open', next ? '1' : '0');
+      return next;
+    });
+  };
+
+  const toggleRightPanelOpen = () => {
+    setRightPanelOpen((prev) => {
+      const next = !prev;
+      saveDeviceLayoutPref(userId, layout.bucket, 'drill_right_open', next ? '1' : '0');
+      return next;
+    });
+  };
+
+  const toggleRightPanelPinned = () => {
+    setRightPanelPinned((prev) => {
+      const next = !prev;
+      saveDeviceLayoutPref(userId, layout.bucket, 'drill_right_pinned', next ? '1' : '0');
+      return next;
+    });
+  };
 
   useEffect(() => {
     const onMove = (e: MouseEvent) => {
@@ -336,13 +454,6 @@ export const DrillView: React.FC<DrillViewProps> = ({
       setRightTab(initialRightTab);
     }
   }, [initialQuestionId, initialRightTab]);
-
-  // Re-verify fresh server truth whenever opening the Notes tab or switching question while Notes tab is open
-  // (strictly preserves unsaved local drafts!)
-  useEffect(() => {
-    if (!rightPanelOpen || rightTab !== 'notes' || !currentQuestionId) return;
-    void verifyBookmarkItem(userId, 'question', currentQuestionId);
-  }, [userId, rightPanelOpen, rightTab, currentQuestionId]);
 
   // 2. Round-isolated persistence, hydration, conflict rebase & multi-tab sync via useDrillPersistence
   const firstPostHydrateRef = useRef(true);
@@ -1093,8 +1204,17 @@ export const DrillView: React.FC<DrillViewProps> = ({
     return 10;
   };
 
-  const gradeQuestion = async (q: Question, answerOverride?: string, options?: { reuseExistingItem?: boolean }) => {
+  const gradeQuestion = async (
+    q: Question,
+    answerOverride?: string,
+    options?: { reuseExistingItem?: boolean; imageDataOverride?: string }
+  ) => {
     const ansToGrade = answerOverride !== undefined ? answerOverride : answers[q.id] || '';
+    const imageToGrade = options?.imageDataOverride !== undefined ? options.imageDataOverride : photos[q.id];
+    const dedupeKey = `${q.id}::${ansToGrade}::${imageToGrade || ''}`;
+    if (inFlightGradeRef.current === dedupeKey) return;
+    inFlightGradeRef.current = dedupeKey;
+
     const existingRes = results[q.id];
     const maxScore = existingRes?.maxScore ?? getDefaultMaxScore(q);
     let subAnswers: Record<string, string> | undefined;
@@ -1108,7 +1228,7 @@ export const DrillView: React.FC<DrillViewProps> = ({
     try {
       const res = await drillApi.gradeAnswer(q.id, {
         userAnswer: ansToGrade,
-        userImageData: photos[q.id],
+        userImageData: imageToGrade,
         subAnswers,
         maxScore,
         examItemId: options?.reuseExistingItem ? existingRes?.examItemId : undefined,
@@ -1140,7 +1260,12 @@ export const DrillView: React.FC<DrillViewProps> = ({
         });
       }
 
-      if (autoNextOnCorrect && res.isCorrect && ['single_choice', 'true_false'].includes(q.type)) {
+      if (
+        autoNextOnCorrect &&
+        !drillWorkbenchOpenRef.current &&
+        res.isCorrect &&
+        ['single_choice', 'true_false'].includes(q.type)
+      ) {
         const curIdx = fixedPaperSession
           ? filteredPaperSlots.findIndex((s) => s.status === 'ok' && s.question.id === q.id)
           : filteredQuestions.findIndex((x) => x.id === q.id);
@@ -1154,6 +1279,9 @@ export const DrillView: React.FC<DrillViewProps> = ({
     } catch (err) {
       setBanner({ type: 'err', text: (err as Error).message });
     } finally {
+      if (inFlightGradeRef.current === dedupeKey) {
+        inFlightGradeRef.current = null;
+      }
       setGrading(false);
     }
   };
@@ -1180,6 +1308,7 @@ export const DrillView: React.FC<DrillViewProps> = ({
       const tag = targetEl?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || targetEl?.isContentEditable) return;
       if (!currentQ || resetModalOpen || historyModalOpen || feedbackOpen || skimSummaryOpen) return;
+      if (document.querySelector('[data-testid="handwriting-workbench-modal"]')) return;
 
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
@@ -1480,17 +1609,17 @@ export const DrillView: React.FC<DrillViewProps> = ({
               </div>
             </div>
           )}
-          {/* Row 0: Compact Summary + Mode Switcher + Sync Status + Search + Controls */}
-          <div className="flex flex-wrap items-center justify-between gap-2.5 px-4 py-3 border-b border-slate-100">
-            <div className="flex flex-wrap items-center gap-2">
-              <Target className="h-5 w-5 text-emerald-600 shrink-0" />
-              <h1 className="text-base font-extrabold text-slate-900">专项题型刷题</h1>
-
-              {/* Segmented Mode Control: 正常刷题 | 看刷模式 */}
+          {/* Row 0: Unified Single-Row Compact Toolbar (Zero multi-row stack on iPad!) */}
+          <div
+            data-testid="drill-top-toolbar"
+            className="flex items-center justify-between gap-2 px-3 sm:px-4 py-2 border-b border-slate-100"
+          >
+            <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+              {/* Segmented Mode Control: 刷题 | 看刷 */}
               <div
                 role="tablist"
                 aria-label="刷题模式切换"
-                className="inline-flex items-center rounded-xl border border-slate-200 bg-slate-100 p-0.5"
+                className="inline-flex items-center rounded-xl border border-slate-200 bg-slate-100 p-0.5 shrink-0"
               >
                 <button
                   type="button"
@@ -1501,13 +1630,13 @@ export const DrillView: React.FC<DrillViewProps> = ({
                     if (fixedPaperSession) setPaperDrillMode('normal');
                     else skim.setDrillMode('normal');
                   }}
-                  className={`rounded-lg px-3 py-1 text-xs font-bold transition ${
+                  className={`rounded-lg px-2.5 sm:px-3 py-1 text-xs font-bold transition whitespace-nowrap ${
                     !isSkimMode
                       ? 'bg-white text-indigo-700 shadow-xs'
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  正常刷题
+                  刷题
                 </button>
                 <button
                   type="button"
@@ -1522,245 +1651,370 @@ export const DrillView: React.FC<DrillViewProps> = ({
                       if (currentQ) skim.saveCurrentSkimPosition(currentQ.id);
                     }
                   }}
-                  className={`inline-flex items-center gap-1 rounded-lg px-3 py-1 text-xs font-bold transition ${
+                  className={`inline-flex items-center gap-1 rounded-lg px-2.5 sm:px-3 py-1 text-xs font-bold transition whitespace-nowrap ${
                     isSkimMode
                       ? 'bg-emerald-600 text-white shadow-xs'
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  <Eye className="h-3.5 w-3.5" /> 看刷模式
+                  <Eye className="h-3.5 w-3.5 shrink-0" /> 看刷
                 </button>
               </div>
 
-              <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-bold text-slate-700">
+              <span className="hidden md:inline-flex items-center rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-semibold text-slate-600 whitespace-nowrap shrink-0">
                 {fixedPaperSession
-                  ? `原卷 · ${totalDisplayCount} / ${paperSlots.length} 题`
-                  : `第 ${isSkimMode ? skim.roundNo : roundNo} 轮 · ${activeTypeLabel} · ${filteredQuestions.length} 题`}
+                  ? `原卷 ${totalDisplayCount}/${paperSlots.length}`
+                  : `${activeTypeLabel} · ${filteredQuestions.length}题`}
               </span>
+
               {!isSkimMode && formalSubsetIds && (
                 <button
                   type="button"
                   data-testid="clear-formal-subset-btn"
                   onClick={() => setFormalSubsetIds(null)}
-                  className="rounded-full bg-violet-50 border border-violet-200 px-2.5 py-0.5 text-[11px] font-bold text-violet-700 hover:bg-violet-100"
+                  className="rounded-full bg-violet-50 border border-violet-200 px-2 py-0.5 text-[11px] font-bold text-violet-700 hover:bg-violet-100 whitespace-nowrap shrink-0"
                 >
-                  看刷薄弱转正式练习 ({formalSubsetIds.length}题) · 退出 ✕
+                  薄弱专练({formalSubsetIds.length}) ✕
                 </button>
               )}
+
+              {filterKpId !== 'all' && (
+                <button
+                  type="button"
+                  onClick={() => setFilterKpId('all')}
+                  className="rounded-full bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-[11px] font-semibold text-indigo-700 whitespace-nowrap shrink-0"
+                >
+                  单考点 ✕
+                </button>
+              )}
+
+              {/* Minimal Sync Status Icon (expands text ONLY on unsynced error!) */}
               {syncState === 'synced' && (
                 <span
                   data-testid="drill-sync-badge"
-                  className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[10px] font-semibold text-emerald-700"
-                  title="作答记录与进度已同步到云端数据库"
+                  className="inline-flex items-center justify-center h-6 w-6 rounded-full text-emerald-600 shrink-0"
+                  title="进度已同步"
                 >
-                  <Cloud className="h-3 w-3" /> 进度已同步
+                  <Cloud className="h-3.5 w-3.5" />
                 </span>
               )}
               {syncState === 'syncing' && (
-                <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
-                  <Loader2 className="h-3 w-3 animate-spin" /> 保存中...
+                <span className="inline-flex items-center justify-center h-6 w-6 rounded-full text-indigo-600 shrink-0" title="保存中">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 </span>
               )}
               {syncState === 'unsynced' && (
                 <button
                   type="button"
                   onClick={() => void flushNow()}
-                  className="inline-flex items-center gap-1 rounded-full bg-amber-50 border border-amber-300 px-2 py-0.5 text-[10px] font-bold text-amber-800 hover:bg-amber-100"
+                  className="inline-flex items-center gap-1 rounded-full bg-amber-50 border border-amber-300 px-2 py-0.5 text-[11px] font-bold text-amber-800 hover:bg-amber-100 whitespace-nowrap shrink-0"
                   title={syncErrorMsg || '点击立即重试同步'}
                 >
-                  <CloudOff className="h-3 w-3" /> 未同步 · 点此重试
-                </button>
-              )}
-              {filterKpId !== 'all' && (
-                <button
-                  onClick={() => setFilterKpId('all')}
-                  className="rounded-full bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-[11px] font-semibold text-indigo-700"
-                >
-                  单考点筛选 · 清除 ✕
+                  <CloudOff className="h-3 w-3 shrink-0" /> 未同步·重试
                 </button>
               )}
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="relative">
-                <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={fixedPaperSession ? paperSearch : searchKeyword}
-                  onChange={(e) => (fixedPaperSession ? setPaperSearch(e.target.value) : setSearchKeyword(e.target.value))}
-                  placeholder={fixedPaperSession ? '在当前原卷内搜题号或关键词...' : '搜题干或知识点关键词...'}
-                  className="w-48 sm:w-56 rounded-xl border border-slate-200 bg-slate-50 pl-8 pr-3 py-1.5 text-xs focus:border-indigo-400 focus:bg-white focus:outline-none"
-                />
-              </div>
+            {/* Right Controls: 筛选 · 答题卡 · 更多 (all strictly whitespace-nowrap shrink-0!) */}
+            <div className="flex items-center gap-1.5 shrink-0">
+              {(() => {
+                const activeFilterCount = fixedPaperSession
+                  ? (paperScopeFilter !== 'all' ? 1 : 0) +
+                    (paperSkimFilter !== 'all' ? 1 : 0) +
+                    (paperTypeFilter !== 'all' ? 1 : 0) +
+                    (paperSearch.trim() ? 1 : 0)
+                  : (filterType !== 'all' ? 1 : 0) +
+                    (filterSource !== 'all' ? 1 : 0) +
+                    (filterDifficulty !== 'all' ? 1 : 0) +
+                    (filterChapter !== 'all' ? 1 : 0) +
+                    (scopeFilter !== 'all' ? 1 : 0) +
+                    (isSkimMode && skim.skimFilter !== 'all' ? 1 : 0) +
+                    (searchKeyword.trim() ? 1 : 0);
+                return (
+                  <button
+                    type="button"
+                    data-testid="drill-filter-btn"
+                    onClick={toggleConfigOpen}
+                    className={`inline-flex h-9 items-center gap-1 rounded-xl border px-2.5 sm:px-3 text-xs font-semibold transition whitespace-nowrap shrink-0 ${
+                      configOpen || activeFilterCount > 0
+                        ? 'border-indigo-300 bg-indigo-50 text-indigo-700'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
+                    <span>筛选</span>
+                    {activeFilterCount > 0 && (
+                      <span className="rounded-full bg-indigo-600 px-1.5 text-[10px] font-bold text-white">
+                        {activeFilterCount}
+                      </span>
+                    )}
+                    {configOpen ? <ChevronUp className="h-3.5 w-3.5 shrink-0" /> : <ChevronDown className="h-3.5 w-3.5 shrink-0" />}
+                  </button>
+                );
+              })()}
 
               <button
-                onClick={() => setConfigOpen((v) => !v)}
-                className={`inline-flex items-center gap-1 rounded-xl border px-3 py-1.5 text-xs font-semibold transition ${
-                  configOpen
-                    ? 'border-indigo-200 bg-indigo-50 text-indigo-700'
+                type="button"
+                data-testid="drill-sheet-toggle-btn"
+                onClick={toggleRightPanelOpen}
+                className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 sm:px-3 text-xs font-semibold transition whitespace-nowrap shrink-0 ${
+                  rightPanelOpen
+                    ? 'border-indigo-300 bg-indigo-50 text-indigo-700'
                     : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
                 }`}
+                title={rightPanelOpen ? '收起答题卡与笔记' : '展开答题卡与笔记'}
               >
-                <SlidersHorizontal className="h-3.5 w-3.5" />
-                筛选与出题
-                {configOpen ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                <ListChecks className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden sm:inline">答题卡</span>
+                <span className="font-mono text-[11px] font-bold text-slate-500">
+                  {isSkimMode
+                    ? `${skimStats.viewed}/${skimStats.total}`
+                    : `${scopedStats.graded + scopedStats.pending}/${scopedStats.total}`}
+                </span>
               </button>
 
               <button
-                onClick={() => setImmersiveMode(true)}
-                className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-indigo-50 hover:text-indigo-700 hover:border-indigo-200 transition"
-                title="进入无干扰沉浸式刷题模式"
+                ref={topMoreBtnRef}
+                type="button"
+                data-testid="drill-more-menu-btn"
+                aria-label="更多刷题操作"
+                onClick={() => {
+                  setTopMoreOpen((prev) => {
+                    const next = !prev;
+                    if (next && topMoreBtnRef.current) {
+                      const r = topMoreBtnRef.current.getBoundingClientRect();
+                      const menuW = 216;
+                      setTopMorePos({
+                        top: Math.min(r.bottom + 6, window.innerHeight - 280),
+                        left: Math.max(8, Math.min(r.right - menuW, window.innerWidth - menuW - 8)),
+                      });
+                    }
+                    return next;
+                  });
+                }}
+                className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 shrink-0"
               >
-                <Maximize2 className="h-3.5 w-3.5" /> 沉浸刷题
-              </button>
-
-              <button
-                onClick={() => setRightPanelOpen((v) => !v)}
-                className="hidden lg:inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-50"
-                title={rightPanelOpen ? '收起右侧导航/AI/笔记栏' : '展开右侧导航/AI/笔记栏'}
-              >
-                {rightPanelOpen ? <PanelRightClose className="h-3.5 w-3.5" /> : <PanelRightOpen className="h-3.5 w-3.5" />}
+                <MoreHorizontal className="h-4 w-4" />
               </button>
             </div>
           </div>
 
-          {/* Row 0.5: Mode-specific Quick Controls (Normal vs Skim) */}
-          {isSkimMode ? (
-            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-emerald-50/50 border-b border-emerald-100 text-xs">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <div className="inline-flex flex-wrap items-center rounded-lg border border-emerald-200 bg-white p-0.5">
-                  {(
-                    [
-                      ['all', '全部题目'],
-                      ['unviewed', '只看未浏览'],
-                      ['hinted', '需提示题'],
-                      ['revealed', '看过答案'],
-                      ['important', '重点标记'],
-                      ['weak', '薄弱汇总'],
-                    ] as const
-                  ).map(([val, lbl]) => (
-                    <button
-                      key={val}
-                      type="button"
-                      data-testid={`skim-filter-${val}`}
-                      onClick={() => (fixedPaperSession ? setPaperSkimFilter(val) : skim.setSkimFilter(val))}
-                      className={`rounded-md px-2 py-0.5 text-[11px] font-semibold transition ${
-                        (fixedPaperSession ? paperSkimFilter : skim.skimFilter) === val
-                          ? 'bg-emerald-600 text-white'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      {lbl}
-                    </button>
-                  ))}
+          {/* Portal Top More Menu (never clipped by overflow!) */}
+          {topMoreOpen && typeof document !== 'undefined' &&
+            createPortal(
+              <>
+                <div
+                  className="fixed inset-0 z-[84] bg-transparent"
+                  onPointerDown={() => setTopMoreOpen(false)}
+                />
+                <div
+                  data-testid="drill-more-menu"
+                  style={{
+                    position: 'fixed',
+                    top: `${topMorePos?.top ?? 56}px`,
+                    left: `${topMorePos?.left ?? 16}px`,
+                    width: '216px',
+                  }}
+                  className="z-[85] rounded-2xl border border-slate-200 bg-white p-1.5 shadow-2xl text-xs space-y-0.5"
+                >
+                  {isSkimMode ? (
+                    <>
+                      <button
+                        type="button"
+                        data-testid="skim-to-formal-btn"
+                        disabled={baseWeakSkimIds.length === 0}
+                        onClick={() => {
+                          setTopMoreOpen(false);
+                          handleStartFormalFromSkimWeak(baseWeakSkimIds);
+                        }}
+                        className="w-full flex items-center gap-2 rounded-xl px-3 py-2 text-left font-semibold text-indigo-700 hover:bg-indigo-50 disabled:opacity-40 whitespace-nowrap"
+                      >
+                        <PenTool className="h-3.5 w-3.5 shrink-0" /> 转为正式练习 ({baseWeakSkimIds.length})
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="skim-open-summary-btn"
+                        onClick={() => {
+                          setTopMoreOpen(false);
+                          setSkimSummaryOpen(true);
+                        }}
+                        className="w-full flex items-center gap-2 rounded-xl px-3 py-2 text-left font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                      >
+                        <BarChart3 className="h-3.5 w-3.5 text-indigo-600 shrink-0" /> 看刷总结
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="skim-reset-round-btn"
+                        onClick={() => {
+                          setTopMoreOpen(false);
+                          void handleResetSkimRound();
+                        }}
+                        disabled={skim.resettingSkim}
+                        className="w-full flex items-center gap-2 rounded-xl px-3 py-2 text-left font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-40 whitespace-nowrap"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5 shrink-0" /> 重新看刷全部
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTopMoreOpen(false);
+                          handleJumpFirstUnanswered();
+                        }}
+                        className="w-full flex items-center gap-2 rounded-xl px-3 py-2 text-left font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                      >
+                        <SkipForward className="h-3.5 w-3.5 text-emerald-600 shrink-0" /> 下一未做
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTopMoreOpen(false);
+                          handleContinueLast();
+                        }}
+                        className="w-full flex items-center gap-2 rounded-xl px-3 py-2 text-left font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                      >
+                        <Play className="h-3.5 w-3.5 text-indigo-600 shrink-0" /> 继续上次练习
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTopMoreOpen(false);
+                          void handleOpenHistory();
+                        }}
+                        className="w-full flex items-center gap-2 rounded-xl px-3 py-2 text-left font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                      >
+                        <History className="h-3.5 w-3.5 text-indigo-600 shrink-0" /> 历史练习记录
+                        {pastRounds.length > 0 && <span className="ml-auto text-[10px] text-slate-400">第{roundNo}轮</span>}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTopMoreOpen(false);
+                          setResetModalOpen(true);
+                        }}
+                        className="w-full flex items-center gap-2 rounded-xl px-3 py-2 text-left font-medium text-rose-700 hover:bg-rose-50 whitespace-nowrap"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5 shrink-0" /> 重新开始本轮
+                      </button>
+                    </>
+                  )}
+                  <div className="my-1 border-t border-slate-100" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTopMoreOpen(false);
+                      setImmersiveMode(true);
+                    }}
+                    className="w-full flex items-center gap-2 rounded-xl px-3 py-2 text-left font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                  >
+                    <Maximize2 className="h-3.5 w-3.5 text-slate-500 shrink-0" /> 沉浸模式
+                  </button>
                 </div>
-              </div>
+              </>,
+              document.body
+            )}
 
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="hidden sm:inline-block text-[11px] text-emerald-800">
-                  已浏览 <strong>{skimStats.viewed}</strong>/{skimStats.total} · 有思路{' '}
-                  <strong>{skimStats.hasIdea}</strong> · 重点 <strong>{skimStats.important}</strong>
-                </span>
+          {/* Conditional Slim Recovery Pill (only when recoverable progress exists and not dismissed!) */}
+          {!isSkimMode && recoveredCount > 0 && !recoveryDismissed && lastSubmittedQuestionId && currentQ?.id !== lastSubmittedQuestionId && (
+            <div className="flex items-center justify-between gap-2 px-3 sm:px-4 py-1.5 bg-indigo-50/70 border-b border-indigo-100 text-xs">
+              <span className="text-indigo-900 truncate">已恢复本轮进度（已完成 {recoveredCount} 题）</span>
+              <div className="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
-                  data-testid="skim-to-formal-btn"
-                  disabled={baseWeakSkimIds.length === 0}
-                  onClick={() => handleStartFormalFromSkimWeak(baseWeakSkimIds)}
-                  className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-indigo-700 disabled:opacity-40"
-                  title="将本轮用过提示、看过答案或标为重点的题目转为正式练习（隐藏答案，独立评分）"
+                  onClick={() => {
+                    handleContinueLast();
+                    setRecoveryDismissed(true);
+                  }}
+                  className="rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-indigo-700 whitespace-nowrap"
                 >
-                  <PenTool className="h-3 w-3" /> 转为正式练习 ({baseWeakSkimIds.length})
+                  继续上次
                 </button>
                 <button
                   type="button"
-                  data-testid="skim-open-summary-btn"
-                  onClick={() => setSkimSummaryOpen(true)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                  aria-label="关闭恢复提示"
+                  onClick={() => setRecoveryDismissed(true)}
+                  className="rounded p-1 text-indigo-400 hover:text-indigo-700"
                 >
-                  <BarChart3 className="h-3 w-3 text-indigo-600" /> 看刷总结
-                </button>
-                <button
-                  type="button"
-                  data-testid="skim-reset-round-btn"
-                  onClick={() => void handleResetSkimRound()}
-                  disabled={skim.resettingSkim}
-                  className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-50"
-                >
-                  <RotateCcw className="h-3 w-3" /> 重新看刷全部
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-slate-50/80 border-b border-slate-100 text-xs">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={handleContinueLast}
-                  className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-indigo-700 transition"
-                >
-                  <Play className="h-3 w-3" /> 继续上次练习
-                </button>
-                <button
-                  type="button"
-                  onClick={handleJumpFirstUnanswered}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 transition"
-                >
-                  <SkipForward className="h-3 w-3 text-emerald-600" /> 跳至第一道未做
-                </button>
-
-                <div className="inline-flex items-center rounded-lg border border-slate-200 bg-white p-0.5 ml-1">
-                  {(
-                    [
-                      ['all', '全部题目'],
-                      ['unanswered', '只练未做题'],
-                      ['wrong', '只练错题'],
-                    ] as const
-                  ).map(([val, lbl]) => (
-                    <button
-                      key={val}
-                      type="button"
-                      data-testid={`drill-scope-${val}`}
-                      onClick={() => (fixedPaperSession ? setPaperScopeFilter(val) : setScopeFilter(val))}
-                      className={`rounded-md px-2 py-0.5 text-[11px] font-semibold transition ${
-                        (fixedPaperSession ? paperScopeFilter : scopeFilter) === val
-                          ? 'bg-slate-900 text-white'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      {lbl}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                {recoveredCount > 0 && (
-                  <span className="hidden sm:inline-block text-[11px] text-slate-500">
-                    本轮已累计完成 <strong className="text-slate-800">{Object.keys(results).length}</strong> 题
-                  </span>
-                )}
-                <button
-                  type="button"
-                  onClick={() => void handleOpenHistory()}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
-                >
-                  <History className="h-3 w-3 text-indigo-600" /> 历史练习记录
-                  {pastRounds.length > 0 && <span className="text-[10px] text-slate-400">({pastRounds.length + 1}轮)</span>}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setResetModalOpen(true)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-50"
-                >
-                  <RotateCcw className="h-3 w-3" /> 重新开始本轮
+                  <X className="h-3.5 w-3.5" />
                 </button>
               </div>
             </div>
           )}
 
-          {/* Expandable Full Filter, Preferences & AI Generator Controls (normal drill only; past paper uses isolated paper filters!) */}
-          {configOpen && !fixedPaperSession && (
-            <div className="p-4 space-y-3.5 bg-slate-50/40">
+          {/* Expandable Filter, Search, Scope & AI Generator Panel */}
+          {configOpen && (
+            <div data-testid="drill-filter-panel" className="p-3.5 sm:p-4 space-y-3 bg-slate-50/60 border-b border-slate-100">
+              {/* Search + Scope / Skim Quick Filters */}
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative flex-1 min-w-[180px]">
+                  <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={fixedPaperSession ? paperSearch : searchKeyword}
+                    onChange={(e) => (fixedPaperSession ? setPaperSearch(e.target.value) : setSearchKeyword(e.target.value))}
+                    placeholder={fixedPaperSession ? '搜原卷题号或关键词...' : '搜题干或知识点...'}
+                    className="w-full rounded-xl border border-slate-200 bg-white pl-8 pr-3 py-1.5 text-xs focus:border-indigo-400 focus:outline-none"
+                  />
+                </div>
+
+                {isSkimMode ? (
+                  <div className="inline-flex flex-wrap items-center rounded-xl border border-emerald-200 bg-white p-0.5 gap-0.5">
+                    {(
+                      [
+                        ['all', '全部'],
+                        ['unviewed', '未浏览'],
+                        ['hinted', '需提示'],
+                        ['revealed', '看过答案'],
+                        ['important', '重点'],
+                        ['weak', '薄弱'],
+                      ] as const
+                    ).map(([val, lbl]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        data-testid={`skim-filter-${val}`}
+                        onClick={() => (fixedPaperSession ? setPaperSkimFilter(val) : skim.setSkimFilter(val))}
+                        className={`rounded-lg px-2 py-1 text-[11px] font-semibold transition whitespace-nowrap ${
+                          (fixedPaperSession ? paperSkimFilter : skim.skimFilter) === val
+                            ? 'bg-emerald-600 text-white'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="inline-flex items-center rounded-xl border border-slate-200 bg-white p-0.5">
+                    {(
+                      [
+                        ['all', '全部'],
+                        ['unanswered', '只练未做'],
+                        ['wrong', '只练错题'],
+                      ] as const
+                    ).map(([val, lbl]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        data-testid={`drill-scope-${val}`}
+                        onClick={() => (fixedPaperSession ? setPaperScopeFilter(val) : setScopeFilter(val))}
+                        className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition whitespace-nowrap ${
+                          (fixedPaperSession ? paperScopeFilter : scopeFilter) === val
+                            ? 'bg-slate-900 text-white'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {!fixedPaperSession && (
+              <>
               {/* Row 1: Type Filter Pills + Source + Difficulty + Chapter + Practice Preferences */}
               <div className="space-y-2.5">
                 <div className="flex flex-wrap gap-1.5">
@@ -1769,7 +2023,7 @@ export const DrillView: React.FC<DrillViewProps> = ({
                       key={t.value}
                       data-testid={`drill-type-${t.value}`}
                       onClick={() => setFilterType(t.value)}
-                      className={`rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                      className={`rounded-lg px-2.5 py-1 text-xs font-medium transition whitespace-nowrap ${
                         filterType === t.value
                           ? 'bg-slate-900 text-white shadow-xs'
                           : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-100'
@@ -1948,13 +2202,15 @@ export const DrillView: React.FC<DrillViewProps> = ({
                   <button
                     onClick={handleGenerate}
                     disabled={generating}
-                    className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-50"
+                    className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap"
                   >
                     {generating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
-                    AI 出一组题
+                    AI 出题
                   </button>
                 </div>
               </div>
+              </>
+              )}
             </div>
           )}
         </div>
@@ -2025,11 +2281,18 @@ export const DrillView: React.FC<DrillViewProps> = ({
           ) : null}
         </div>
       ) : (
-        <div className={immersiveMode ? 'mx-auto max-w-[1440px] flex flex-col lg:flex-row gap-4 items-start' : 'flex flex-col lg:flex-row gap-4 items-start'}>
+        <div
+          ref={arenaRef}
+          className={
+            immersiveMode
+              ? 'mx-auto max-w-[1440px] flex flex-row gap-4 items-start'
+              : 'flex flex-row gap-4 items-start'
+          }
+        >
           {/* Active Question Card (OR Explicit Missing-Question Placeholder Card for Past Papers!) */}
           <div
             data-qid={currentQ?.id || undefined}
-            className="flex-1 min-w-0 w-full rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 space-y-5 shadow-xs"
+            className="flex-1 min-w-0 w-full rounded-2xl border border-slate-200/90 bg-white p-4 sm:p-6 space-y-4 sm:space-y-5"
           >
             {fixedPaperSession && activePaperSlot?.status === 'missing' ? (
               <div data-testid="past-paper-missing-slot-card" className="space-y-4">
@@ -2090,94 +2353,119 @@ export const DrillView: React.FC<DrillViewProps> = ({
               </div>
             ) : currentQ && (
               <>
-                <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span data-testid="drill-position" className="text-sm font-bold text-slate-400">
-                      第 {activeIdx + 1} / {totalDisplayCount} 题
+                {/* Clean Anti-Wrap Question Header: `35 / 714   单选题 · 中等   ✓      ☆   ✎   问AI   ⋯` */}
+                <div
+                  data-testid="drill-question-header"
+                  className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3"
+                >
+                  <div className="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
+                    <span
+                      data-testid="drill-position"
+                      className="text-sm sm:text-base font-extrabold tabular-nums text-slate-900 whitespace-nowrap"
+                    >
+                      {activeIdx + 1} <span className="text-slate-400 font-semibold">/ {totalDisplayCount}</span>
                     </span>
                     <span
-                      className={`rounded-md border px-2 py-0.5 text-xs font-semibold ${
+                      className={`rounded-lg border px-2 py-0.5 text-xs font-semibold whitespace-nowrap ${
                         QUESTION_TYPE_META[currentQ.type]?.color || 'bg-slate-100 text-slate-700'
                       }`}
                     >
                       {QUESTION_TYPE_META[currentQ.type]?.label || currentQ.type}
+                      {' · '}
+                      {currentQ.difficulty === 'easy' ? '基础' : currentQ.difficulty === 'hard' ? '拔高' : '中等'}
                     </span>
+
                     {fixedPaperSession && fixedPaperMetaByQid.get(currentQ.id) && (
                       <>
                         {fixedPaperMetaByQid.get(currentQ.id)?.sectionTitle && (
-                          <span className="rounded-md bg-slate-800 px-2 py-0.5 text-[11px] font-bold text-white">
+                          <span className="rounded-md bg-slate-800 px-2 py-0.5 text-[11px] font-bold text-white whitespace-nowrap">
                             {fixedPaperMetaByQid.get(currentQ.id)?.sectionTitle}
                           </span>
                         )}
-                        <span className="rounded-md bg-indigo-100 border border-indigo-200 px-2 py-0.5 text-[11px] font-bold text-indigo-800">
-                          原题号 {fixedPaperMetaByQid.get(currentQ.id)?.rawNumber || activeIdx + 1}
-                          {fixedPaperMetaByQid.get(currentQ.id)?.scoreSource === 'none'
-                            ? ' · 暂无分值'
-                            : fixedPaperMetaByQid.get(currentQ.id)?.maxScore
-                              ? ` · ${fixedPaperMetaByQid.get(currentQ.id)?.maxScore}分${
-                                  fixedPaperMetaByQid.get(currentQ.id)?.scoreSource === 'estimated_by_type'
-                                    ? '（估算）'
-                                    : fixedPaperMetaByQid.get(currentQ.id)?.scoreSource === 'manual_confirmed'
-                                      ? '（已核验）'
-                                      : ''
-                                }`
-                              : ''}
+                        <span className="rounded-md bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-[11px] font-bold text-indigo-800 whitespace-nowrap">
+                          原{fixedPaperMetaByQid.get(currentQ.id)?.rawNumber || activeIdx + 1}
+                          {fixedPaperMetaByQid.get(currentQ.id)?.maxScore
+                            ? ` · ${fixedPaperMetaByQid.get(currentQ.id)?.maxScore}分`
+                            : ''}
                         </span>
                         {(fixedPaperMetaByQid.get(currentQ.id)?.outOfScope || currentQ.scopeStatus === 'out_of_scope') && (
-                          <span className="rounded-md bg-amber-100 border border-amber-200 px-2 py-0.5 text-[10px] font-bold text-amber-800">
-                            超纲题（原卷保留）
+                          <span className="rounded-md bg-amber-50 border border-amber-200 px-1.5 py-0.5 text-[10px] font-bold text-amber-800 whitespace-nowrap">
+                            超纲
                           </span>
                         )}
                       </>
                     )}
-                    <span className="rounded-md bg-slate-100 px-2 py-0.5 text-xs text-slate-600">
-                      难度：{currentQ.difficulty === 'easy' ? '基础' : currentQ.difficulty === 'hard' ? '拔高' : '中等'}
-                    </span>
-                    {currentQ.source === 'extracted_past_exam' && (
-                      <span className="rounded-md bg-amber-50 border border-amber-200 px-2 py-0.5 text-xs text-amber-700">
-                        往年真题
-                      </span>
-                    )}
-                    {currentQ.source === 'textbook_bank' && (
-                      <span className="rounded-md bg-sky-50 border border-sky-200 px-2 py-0.5 text-xs text-sky-700">
-                        书本配套题库
-                      </span>
-                    )}
-                    {currentQ.source === 'variant' && (
-                      <span className="rounded-md bg-violet-50 border border-violet-200 px-2 py-0.5 text-xs text-violet-700">
-                        同类变式题
+
+                    {currentQ.qualityStatus === 'human_verified' && (
+                      <span title="人工已核验" className="inline-flex items-center text-emerald-600 shrink-0">
+                        <CheckCircle2 className="h-4 w-4" />
                       </span>
                     )}
                     {currentQ.qualityStatus === 'disputed' && (
-                      <span className="rounded-md bg-rose-50 border border-rose-200 px-2 py-0.5 text-xs font-semibold text-rose-700">
-                        存在争议
+                      <span className="rounded-md bg-rose-50 border border-rose-200 px-1.5 py-0.5 text-[10px] font-semibold text-rose-700 whitespace-nowrap">
+                        争议
                       </span>
                     )}
                     {currentQ.qualityStatus === 'corrected' && (
-                      <span className="rounded-md bg-teal-50 border border-teal-200 px-2 py-0.5 text-xs font-semibold text-teal-700">
+                      <span className="rounded-md bg-teal-50 border border-teal-200 px-1.5 py-0.5 text-[10px] font-semibold text-teal-700 whitespace-nowrap">
                         已纠正
                       </span>
                     )}
-                    {currentQ.qualityStatus === 'human_verified' && (
-                      <span className="rounded-md bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-xs text-emerald-700">
-                        人工已核验
-                      </span>
-                    )}
-                    {currentQ.qualityStatus === 'ai_reviewed' && (
-                      <span className="rounded-md bg-sky-50 border border-sky-200 px-2 py-0.5 text-xs text-sky-700">
-                        AI已复核
-                      </span>
-                    )}
-                    {currentRes?.attemptedAt && (
-                      <span className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 text-[11px] text-slate-500">
-                        <Clock className="h-3 w-3" /> 作答于 {formatAttemptTime(currentRes.attemptedAt)}
-                      </span>
-                    )}
                   </div>
-                  <div className="flex items-center gap-1.5">
+
+                  {/* Right Actions: Strictly whitespace-nowrap shrink-0 icon-first buttons (ZERO Chinese vertical wrap!) */}
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      aria-label={getQuestionBookmark(currentQ.id).isBookmarked ? '取消收藏' : '收藏本题'}
+                      onClick={async () => {
+                        try {
+                          await togglePersonalBookmark(userId, {
+                            courseId: course.id,
+                            targetType: 'question',
+                            targetId: currentQ.id,
+                          });
+                        } catch (err) {
+                          setBanner({ type: 'err', text: `收藏状态更新失败：${(err as Error).message}` });
+                        }
+                      }}
+                      className={`inline-flex h-9 w-9 items-center justify-center rounded-xl transition shrink-0 ${
+                        getQuestionBookmark(currentQ.id).isBookmarked
+                          ? 'bg-amber-50 text-amber-600 border border-amber-200'
+                          : 'text-slate-400 hover:bg-slate-100 hover:text-amber-600'
+                      }`}
+                      title={getQuestionBookmark(currentQ.id).isBookmarked ? '已收藏（点击取消）' : '收藏本题'}
+                    >
+                      <Star
+                        className={`h-4 w-4 ${getQuestionBookmark(currentQ.id).isBookmarked ? 'fill-amber-400 text-amber-500' : ''}`}
+                      />
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="drill-open-notes-btn"
+                      aria-label="个人笔记"
+                      onClick={() => openRightTab('notes')}
+                      className={`relative inline-flex h-9 w-9 items-center justify-center rounded-xl transition shrink-0 ${
+                        getQuestionBookmark(currentQ.id).hasNote
+                          ? 'bg-indigo-50 text-indigo-700 border border-indigo-200'
+                          : 'text-slate-500 hover:bg-slate-100 hover:text-indigo-700'
+                      }`}
+                      title="个人笔记"
+                    >
+                      <NotebookPen className="h-4 w-4" />
+                      {getQuestionBookmark(currentQ.id).hasNote && (
+                        <span
+                          data-testid="drill-topbar-note-dot"
+                          className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full bg-indigo-600"
+                        />
+                      )}
+                    </button>
+
                     <button
                       type="button"
                       data-testid="drill-ask-teacher-btn"
+                      aria-label="向 AI 私人老师提问"
                       onClick={() =>
                         openTeacher({
                           targetQuestionId: currentQ.id,
@@ -2190,66 +2478,120 @@ export const DrillView: React.FC<DrillViewProps> = ({
                             ) || undefined,
                         })
                       }
-                      className="inline-flex items-center gap-1 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 px-2.5 py-1 text-xs font-bold transition"
-                      title="唤起右下角全局 AI 私人老师讲解本题（自动携带本题上下文，支持划词追问）"
+                      className="inline-flex h-9 items-center gap-1 rounded-xl bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 px-2.5 text-xs font-bold transition whitespace-nowrap shrink-0"
+                      title="唤起 AI 私人老师讲解本题"
                     >
-                      <MessageSquareText className="h-3.5 w-3.5" /> 问私人老师
+                      <MessageSquareText className="h-4 w-4 shrink-0" />
+                      <span className="hidden sm:inline">问AI</span>
                     </button>
+
                     <button
-                      onClick={async () => {
-                        try {
-                          await togglePersonalBookmark(userId, {
-                            courseId: course.id,
-                            targetType: 'question',
-                            targetId: currentQ.id,
-                          });
-                        } catch (err) {
-                          setBanner({ type: 'err', text: `收藏状态更新失败：${(err as Error).message}` });
-                        }
-                      }}
-                      className={`rounded-lg px-2 py-1 text-xs font-semibold ${
-                        getQuestionBookmark(currentQ.id).isBookmarked
-                          ? 'bg-amber-100 text-amber-800'
-                          : 'border border-slate-200 text-slate-500 hover:bg-slate-50'
-                      }`}
-                      title="个人收藏（仅自己可见，跨端实时同步）"
-                    >
-                      {getQuestionBookmark(currentQ.id).isBookmarked ? '★ 已收藏' : '☆ 收藏'}
-                    </button>
-                    <button
-                      onClick={() => openRightTab('notes')}
-                      className={`rounded-lg px-2 py-1 text-xs font-semibold ${
-                        getQuestionBookmark(currentQ.id).noteMarkdown
-                          ? 'bg-indigo-50 text-indigo-700 border border-indigo-200'
-                          : 'border border-slate-200 text-slate-500 hover:bg-slate-50'
-                      }`}
-                      title="在右侧打开本题个人笔记（仅自己可见）"
-                    >
-                      ✎ 个人笔记
-                    </button>
-                    <button
+                      ref={qMoreBtnRef}
                       type="button"
-                      data-testid="drill-report-feedback-btn"
-                      onClick={() => setFeedbackOpen(true)}
-                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2 py-1 text-xs text-slate-500 hover:border-amber-300 hover:bg-amber-50 hover:text-amber-700"
-                      title="反馈题目答案错误、题干歧义或超纲"
+                      data-testid="drill-q-more-btn"
+                      aria-label="题目详情与更多操作"
+                      onClick={() => {
+                        setQMoreOpen((prev) => {
+                          const next = !prev;
+                          if (next && qMoreBtnRef.current) {
+                            const r = qMoreBtnRef.current.getBoundingClientRect();
+                            const menuW = 224;
+                            setQMorePos({
+                              top: Math.min(r.bottom + 6, window.innerHeight - 240),
+                              left: Math.max(8, Math.min(r.right - menuW, window.innerWidth - menuW - 8)),
+                            });
+                          }
+                          return next;
+                        });
+                      }}
+                      className="inline-flex h-9 w-9 items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 hover:text-slate-800 shrink-0"
+                      title="题目详情与报错"
                     >
-                      <Flag className="h-3 w-3" /> 报错
+                      <MoreHorizontal className="h-4 w-4" />
                     </button>
-                    {isAdmin && (
-                      <button
-                        onClick={() => handleDeleteQuestion(currentQ.id)}
-                        className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                        title="删除此题（仅管理员）"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </button>
-                    )}
                   </div>
                 </div>
 
-                {/* Stem */}
-                <div className="text-base">
+                {/* Portal Question More Menu (Details + Report Feedback + Admin Delete) */}
+                {qMoreOpen && typeof document !== 'undefined' &&
+                  createPortal(
+                    <>
+                      <div
+                        className="fixed inset-0 z-[84] bg-transparent"
+                        onPointerDown={() => setQMoreOpen(false)}
+                      />
+                      <div
+                        data-testid="drill-q-more-menu"
+                        style={{
+                          position: 'fixed',
+                          top: `${qMorePos?.top ?? 120}px`,
+                          left: `${qMorePos?.left ?? 16}px`,
+                          width: '224px',
+                        }}
+                        className="z-[85] rounded-2xl border border-slate-200 bg-white p-2 shadow-2xl text-xs space-y-1.5"
+                      >
+                        <div className="rounded-xl bg-slate-50 px-2.5 py-2 space-y-1 text-[11px] text-slate-600">
+                          <div className="font-bold text-slate-800">题目详情</div>
+                          <div>
+                            题源：
+                            {currentQ.source === 'extracted_past_exam'
+                              ? '往年真题'
+                              : currentQ.source === 'textbook_bank'
+                                ? '书本配套题库'
+                                : currentQ.source === 'variant'
+                                  ? '同类变式题'
+                                  : currentQ.isAiGenerated
+                                    ? 'AI 生成'
+                                    : '课程题库'}
+                          </div>
+                          <div>
+                            核验：
+                            {currentQ.qualityStatus === 'human_verified'
+                              ? '人工已核验'
+                              : currentQ.qualityStatus === 'ai_reviewed'
+                                ? 'AI 已复核'
+                                : currentQ.qualityStatus === 'corrected'
+                                  ? '已纠正'
+                                  : currentQ.qualityStatus === 'disputed'
+                                    ? '存在争议'
+                                    : '待核验'}
+                          </div>
+                          {currentRes?.attemptedAt && (
+                            <div className="inline-flex items-center gap-1 text-slate-500">
+                              <Clock className="h-3 w-3 shrink-0" /> {formatAttemptTime(currentRes.attemptedAt)}
+                            </div>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          data-testid="drill-report-feedback-btn"
+                          onClick={() => {
+                            setQMoreOpen(false);
+                            setFeedbackOpen(true);
+                          }}
+                          className="w-full flex items-center gap-2 rounded-xl px-2.5 py-2 text-left font-medium text-amber-800 hover:bg-amber-50 whitespace-nowrap"
+                        >
+                          <Flag className="h-3.5 w-3.5 shrink-0" /> 纠错 / 报错
+                        </button>
+                        {isAdmin && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setQMoreOpen(false);
+                              void handleDeleteQuestion(currentQ.id);
+                            }}
+                            className="w-full flex items-center gap-2 rounded-xl px-2.5 py-2 text-left font-medium text-rose-700 hover:bg-rose-50 whitespace-nowrap"
+                          >
+                            <Trash2 className="h-3.5 w-3.5 shrink-0" /> 删除此题
+                          </button>
+                        )}
+                      </div>
+                    </>,
+                    document.body
+                  )}
+
+                {/* Stem (Tablet-friendly 17–18px reading size & 1.65 line-height) */}
+                <div className="text-[17px] sm:text-[18px] leading-[1.65]">
                   <RichContent content={currentQ.stem} />
                   <QuestionMedia media={currentQ.media} role={['stem', 'sub_question']} />
                   {currentQ.needsImage &&
@@ -2267,7 +2609,20 @@ export const DrillView: React.FC<DrillViewProps> = ({
 
                 {/* Mode-Specific Arena: Skim Mode vs Normal Answer Mode */}
                 {isSkimMode ? (
-                  <SkimQuestionPanel
+                  <div className="space-y-2.5">
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        data-testid="skim-open-scratchpad-btn"
+                        onClick={() =>
+                          setDrillWorkbench({ open: true, initialSheet: 'scratchpad', annotateMedia: null })
+                        }
+                        className="inline-flex items-center gap-1 rounded-xl border border-amber-300 bg-amber-50 px-2.5 py-1 text-xs font-bold text-amber-800 hover:bg-amber-100 whitespace-nowrap"
+                      >
+                        <NotebookPen className="h-3.5 w-3.5" /> 草稿纸
+                      </button>
+                    </div>
+                    <SkimQuestionPanel
                     question={currentQ}
                     activeIdx={activeIdx}
                     totalCount={totalDisplayCount}
@@ -2301,10 +2656,44 @@ export const DrillView: React.FC<DrillViewProps> = ({
                     onOpenNotes={() => openRightTab('notes')}
                     onGenerateVariant={() => void handleVariant()}
                   />
+                  </div>
                 ) : (
                   <>
                 {/* Answer Input Area */}
                 <div className="space-y-2.5 pt-1">
+                  <HandwritingAnswerBar
+                    userId={userId}
+                    courseId={course.id}
+                    question={currentQ}
+                    combinedImageValue={photos[currentQ.id] || ''}
+                    textAnswer={currentAns}
+                    currentAnswer={currentAns}
+                    onSelectObjectiveAnswer={(nextAns) => {
+                      if (currentQ.type === 'multiple_choice') {
+                        updateDraftAnswer(currentQ.id, nextAns);
+                      } else {
+                        handlePickInstantOption(currentQ, nextAns);
+                      }
+                    }}
+                    disabled={grading || processingPhoto}
+                    isObjective={['single_choice', 'multiple_choice', 'true_false'].includes(currentQ.type)}
+                    questionNumberLabel={`第 ${activeIdx + 1} 题`}
+                    questionIndex={activeIdx}
+                    totalQuestions={totalDisplayCount}
+                    onRequestOpenWorkbench={(sheet, annotateMedia) =>
+                      setDrillWorkbench({ open: true, initialSheet: sheet, annotateMedia: annotateMedia ?? null })
+                    }
+                    onChangeCombinedImages={(encoded) => updateDraftAnswer(currentQ.id, answers[currentQ.id] || '', encoded)}
+                    onSubmitDirectly={async (encoded) => {
+                      await gradeQuestion(currentQ, undefined, {
+                        reuseExistingItem: Boolean(results[currentQ.id]?.examItemId),
+                        imageDataOverride: encoded,
+                      });
+                    }}
+                    onPrevQuestion={activeIdx > 0 ? () => goToIndex(activeIdx - 1) : undefined}
+                    onNextQuestion={activeIdx < totalDisplayCount - 1 ? () => goToIndex(activeIdx + 1) : undefined}
+                  />
+
                   {currentQ.type === 'single_choice' && (
                     <div className="space-y-2">
                       {currentQ.options.map((opt, i) => {
@@ -2468,55 +2857,83 @@ export const DrillView: React.FC<DrillViewProps> = ({
                       key={currentQ.id}
                       value={photos[currentQ.id]}
                       disabled={grading || processingPhoto}
+                      hideThumbnails
                       onBusy={setProcessingPhoto}
                       onChange={(data) => updateDraftAnswer(currentQ.id, answers[currentQ.id] || '', data)}
                     />
                   </div>
                 )}
 
-                {/* Action Bar */}
-                <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
-                  <div className="flex items-center gap-2">
+                {/* Stable Compact Bottom Action Bar (safe-area aware, zero wrap!) */}
+                <div
+                  data-testid="drill-bottom-action-bar"
+                  className="sticky bottom-0 z-20 -mx-4 sm:-mx-6 px-4 sm:px-6 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] bg-white/95 backdrop-blur-xs border-t border-slate-100 flex items-center justify-between gap-2"
+                >
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {!rightPanelOpen && (
+                      <button
+                        type="button"
+                        onClick={toggleRightPanelOpen}
+                        className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs font-semibold text-slate-700 hover:bg-slate-100 whitespace-nowrap shrink-0"
+                      >
+                        <ListChecks className="h-4 w-4 text-indigo-600 shrink-0" />
+                        <span className="hidden sm:inline">答题卡</span>
+                        <span className="font-mono text-[11px] font-bold">
+                          {scopedStats.graded + scopedStats.pending}/{scopedStats.total}
+                        </span>
+                      </button>
+                    )}
                     <button
+                      type="button"
                       onClick={() => goToIndex(activeIdx - 1)}
                       disabled={activeIdx === 0}
-                      className="inline-flex items-center gap-1 rounded-xl border border-slate-200 px-3 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-40"
+                      className="inline-flex h-10 items-center gap-1 rounded-xl border border-slate-200 px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40 whitespace-nowrap shrink-0"
                     >
-                      <ChevronLeft className="h-4 w-4" /> 上一题
-                    </button>
-                    <button
-                      onClick={() => goToIndex(activeIdx + 1)}
-                      disabled={activeIdx >= totalDisplayCount - 1}
-                      className="inline-flex items-center gap-1 rounded-xl border border-slate-200 px-3 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-40"
-                    >
-                      下一题 <ChevronRight className="h-4 w-4" />
+                      <ChevronLeft className="h-4 w-4 shrink-0" />
+                      <span className="hidden sm:inline">上一题</span>
                     </button>
                   </div>
 
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+                    {currentRes && (
+                      <button
+                        type="button"
+                        onClick={handleVariant}
+                        disabled={creatingVariant}
+                        className="inline-flex h-10 items-center gap-1 rounded-xl border border-violet-200 bg-violet-50 px-3 text-xs font-semibold text-violet-700 hover:bg-violet-100 disabled:opacity-50 whitespace-nowrap shrink-0"
+                      >
+                        {creatingVariant ? <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" /> : <RefreshCw className="h-3.5 w-3.5 shrink-0" />}
+                        同类变式
+                      </button>
+                    )}
+
                     <button
-                      onClick={handleVariant}
-                      disabled={creatingVariant}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-violet-200 bg-violet-50 px-3.5 py-2 text-xs font-semibold text-violet-700 hover:bg-violet-100 disabled:opacity-50"
+                      type="button"
+                      onClick={handleSubmitCurrent}
+                      disabled={grading || processingPhoto}
+                      className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-indigo-600 px-4 sm:px-5 text-xs sm:text-sm font-bold text-white hover:bg-indigo-700 disabled:opacity-50 whitespace-nowrap shrink-0"
                     >
-                      {creatingVariant ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
-                      出同类变式题
+                      {grading && <Loader2 className="h-4 w-4 animate-spin shrink-0" />}
+                      {currentRes ? '重评' : '提交'}
                     </button>
 
                     <button
-                      onClick={handleSubmitCurrent}
-                      disabled={grading || processingPhoto}
-                      className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-5 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+                      type="button"
+                      onClick={() => goToIndex(activeIdx + 1)}
+                      disabled={activeIdx >= totalDisplayCount - 1}
+                      className="inline-flex h-10 items-center gap-1 rounded-xl border border-slate-200 px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40 whitespace-nowrap shrink-0"
                     >
-                      {grading && <Loader2 className="h-4 w-4 animate-spin" />}
-                      提交并评分解析
+                      <span className="hidden sm:inline">下一题</span>
+                      <ChevronRight className="h-4 w-4 shrink-0" />
                     </button>
                   </div>
                 </div>
 
                 {/* Grading & Knowledge Review Result (shared QuestionAnswerReviewPanel) */}
                 {currentRes && (
-                  <QuestionAnswerReviewPanel
+                  <>
+                    <SubmittedHandwritingGallery encodedImages={photos[currentQ.id]} />
+                    <QuestionAnswerReviewPanel
                     mode="normal"
                     question={currentQ}
                     gradeResult={currentRes}
@@ -2580,6 +2997,7 @@ export const DrillView: React.FC<DrillViewProps> = ({
                     }
                     onOpenNotes={() => openRightTab('notes')}
                   />
+                  </>
                 )}
                   </>
                 )}
@@ -2587,56 +3005,100 @@ export const DrillView: React.FC<DrillViewProps> = ({
             )}
           </div>
 
-          {/* Unified Resizable & Collapsible Right Workbench Panel: 题目导航 | 个人笔记 */}
+          {/* Adaptive Right Workbench Panel: Docked Side-by-Side on Wide Desktop / Pinned Tablet, Overlay Drawer on iPad/Mobile */}
           {rightPanelOpen && (
-            <div
-              data-testid="drill-right-panel"
-              style={{ width: `min(100%, ${rightPanelWidth}px)` }}
-              className="relative shrink-0 w-full lg:w-auto rounded-2xl border border-slate-200 bg-white shadow-xs sticky top-4 flex flex-col overflow-hidden"
-            >
-              {/* Desktop Width Drag Handle */}
+            <>
+              {isRightOverlayDrawer && (
+                <div
+                  data-testid="drill-right-drawer-backdrop"
+                  onClick={toggleRightPanelOpen}
+                  className="fixed inset-0 z-[69] bg-slate-900/35 backdrop-blur-[1px]"
+                />
+              )}
               <div
-                onMouseDown={() => {
-                  rightDragRef.current = true;
-                  document.body.style.userSelect = 'none';
-                }}
-                title="左右拖动调整右侧面板宽度"
-                className="hidden lg:flex absolute left-0 top-0 bottom-0 w-2 cursor-col-resize items-center justify-center group z-10"
+                data-testid="drill-right-panel"
+                data-panel-mode={isRightOverlayDrawer ? 'drawer' : 'docked'}
+                style={
+                  isRightOverlayDrawer
+                    ? { width: 'min(336px, 90vw)' }
+                    : { width: `${Math.min(350, Math.max(280, rightPanelWidth))}px` }
+                }
+                className={
+                  isRightOverlayDrawer
+                    ? 'fixed inset-y-0 right-0 z-[70] bg-white shadow-2xl border-l border-slate-200 flex flex-col overflow-hidden'
+                    : 'relative shrink-0 rounded-2xl border border-slate-200/90 bg-white sticky top-4 max-h-[calc(100vh-2rem)] flex flex-col overflow-hidden'
+                }
               >
-                <div className="h-12 w-1 rounded-full bg-slate-200 group-hover:bg-indigo-500 transition" />
-              </div>
+                {/* Desktop Width Drag Handle */}
+                {!isRightOverlayDrawer && (
+                  <div
+                    onMouseDown={() => {
+                      rightDragRef.current = true;
+                      document.body.style.userSelect = 'none';
+                    }}
+                    title="左右拖动调整右侧面板宽度"
+                    className="flex absolute left-0 top-0 bottom-0 w-2 cursor-col-resize items-center justify-center group z-10"
+                  >
+                    <div className="h-12 w-1 rounded-full bg-slate-200 group-hover:bg-indigo-500 transition" />
+                  </div>
+                )}
 
-              {/* 2-Tab Header: 题目导航 | 个人笔记 */}
-              <div className="flex items-center justify-between border-b border-slate-100 bg-slate-50/80 px-2.5 py-2 gap-1">
-                <div className="flex items-center gap-1 flex-1">
+                {/* 2-Tab Header: 答题卡 | 笔记 + Pin & Close */}
+                <div className="flex items-center justify-between border-b border-slate-100 bg-slate-50/80 px-2.5 py-2 gap-1 shrink-0">
+                  <div className="flex items-center gap-1 flex-1 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => setRightTab('nav')}
+                      className={`flex-1 inline-flex items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-xs font-bold transition whitespace-nowrap ${
+                        rightTab === 'nav' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500 hover:text-slate-800'
+                      }`}
+                    >
+                      <ListChecks className="h-3.5 w-3.5 shrink-0" /> 答题卡
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="drill-right-tab-notes"
+                      onClick={() => setRightTab('notes')}
+                      className={`flex-1 inline-flex items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-xs font-bold transition whitespace-nowrap ${
+                        rightTab === 'notes' ? 'bg-white text-indigo-700 shadow-xs' : 'text-slate-500 hover:text-slate-800'
+                      }`}
+                    >
+                      <NotebookPen className="h-3.5 w-3.5 shrink-0" /> 笔记
+                      {currentQ && getQuestionBookmark(currentQ.id).hasNote && (
+                        <span
+                          data-testid="drill-right-tab-note-dot"
+                          className="h-1.5 w-1.5 rounded-full bg-indigo-500 shrink-0"
+                        />
+                      )}
+                    </button>
+                  </div>
+                  {canDockRightHere && (
+                    <button
+                      type="button"
+                      data-testid="drill-right-pin-btn"
+                      onClick={toggleRightPanelPinned}
+                      className={`rounded-lg p-1.5 transition shrink-0 ${
+                        rightPanelPinned
+                          ? 'bg-indigo-50 text-indigo-700'
+                          : 'text-slate-400 hover:bg-slate-200/70 hover:text-slate-700'
+                      }`}
+                      title={rightPanelPinned ? '切换为覆盖抽屉' : '固定并排显示'}
+                    >
+                      <Pin className="h-3.5 w-3.5" />
+                    </button>
+                  )}
                   <button
-                    onClick={() => setRightTab('nav')}
-                    className={`flex-1 inline-flex items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-xs font-bold transition ${
-                      rightTab === 'nav' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500 hover:text-slate-800'
-                    }`}
+                    type="button"
+                    data-testid="drill-right-close-btn"
+                    onClick={toggleRightPanelOpen}
+                    className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 shrink-0"
+                    title="收起面板"
                   >
-                    <ListChecks className="h-3.5 w-3.5" /> 题目导航
-                  </button>
-                  <button
-                    onClick={() => setRightTab('notes')}
-                    className={`flex-1 inline-flex items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-xs font-bold transition ${
-                      rightTab === 'notes' ? 'bg-white text-indigo-700 shadow-xs' : 'text-slate-500 hover:text-slate-800'
-                    }`}
-                  >
-                    <NotebookPen className="h-3.5 w-3.5" /> 笔记
-                    {currentQ && getQuestionBookmark(currentQ.id).noteMarkdown && (
-                      <span className="h-1.5 w-1.5 rounded-full bg-indigo-500" />
-                    )}
+                    {isRightOverlayDrawer ? <X className="h-4 w-4" /> : <PanelRightClose className="h-3.5 w-3.5" />}
                   </button>
                 </div>
-                <button
-                  onClick={() => setRightPanelOpen(false)}
-                  className="rounded-lg p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700"
-                  title="收起右侧面板"
-                >
-                  <PanelRightClose className="h-3.5 w-3.5" />
-                </button>
-              </div>
+
+                <div className={`flex-1 overflow-y-auto ${!isRightOverlayDrawer ? 'pb-16' : 'pb-6'}`}>
 
               {/* Tab 1: 题目导航 (Past-Paper Slot Sheet OR Normal 6-Color Answer Sheet OR Skim 6-State Progress Sheet) */}
               {rightTab === 'nav' &&
@@ -2766,88 +3228,108 @@ export const DrillView: React.FC<DrillViewProps> = ({
                     stats={skimStats}
                   />
                 ) : (
-                <div className="p-4 space-y-3">
-                  <div className="flex items-center justify-between text-xs font-bold text-slate-700">
-                    <span>答题卡 ({filteredQuestions.length} 题)</span>
-                    {filteredQuestions.length > 50 && (
-                      <div className="flex items-center gap-1 font-normal">
-                        <button
-                          onClick={() => setNavPage((p) => Math.max(0, p - 1))}
-                          disabled={navPage === 0}
-                          className="rounded border border-slate-200 px-1.5 py-0.5 text-[11px] disabled:opacity-40"
-                        >
-                          ‹
-                        </button>
-                        <span className="text-[11px] text-slate-500">
-                          {navPage + 1}/{Math.ceil(filteredQuestions.length / 50)}
-                        </span>
-                        <button
-                          onClick={() => setNavPage((p) => Math.min(Math.ceil(filteredQuestions.length / 50) - 1, p + 1))}
-                          disabled={(navPage + 1) * 50 >= filteredQuestions.length}
-                          className="rounded border border-slate-200 px-1.5 py-0.5 text-[11px] disabled:opacity-40"
-                        >
-                          ›
-                        </button>
-                      </div>
-                    )}
+                <div className="p-3.5 space-y-3">
+                  <div className="flex items-center justify-between gap-2 text-xs font-bold text-slate-700">
+                    <span className="whitespace-nowrap">答题卡 ({filteredQuestions.length})</span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleJumpFirstUnanswered();
+                          if (isRightOverlayDrawer) toggleRightPanelOpen();
+                        }}
+                        className="inline-flex items-center gap-0.5 rounded-lg border border-indigo-200 bg-indigo-50/70 px-2 py-0.5 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-100 whitespace-nowrap"
+                      >
+                        <SkipForward className="h-3 w-3 shrink-0" /> 下一未做
+                      </button>
+                      {filteredQuestions.length > 50 && (
+                        <div className="flex items-center gap-1 font-normal">
+                          <button
+                            onClick={() => setNavPage((p) => Math.max(0, p - 1))}
+                            disabled={navPage === 0}
+                            className="rounded border border-slate-200 px-1.5 py-0.5 text-[11px] disabled:opacity-40"
+                          >
+                            ‹
+                          </button>
+                          <span className="text-[11px] text-slate-500 tabular-nums">
+                            {navPage + 1}/{Math.ceil(filteredQuestions.length / 50)}
+                          </span>
+                          <button
+                            onClick={() => setNavPage((p) => Math.min(Math.ceil(filteredQuestions.length / 50) - 1, p + 1))}
+                            disabled={(navPage + 1) * 50 >= filteredQuestions.length}
+                            className="rounded border border-slate-200 px-1.5 py-0.5 text-[11px] disabled:opacity-40"
+                          >
+                            ›
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   </div>
 
-                  {/* 6-Color Legend */}
+                  {/* Calmer Soft-Toned 6-State Legend */}
                   <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10px] text-slate-500">
                     <span className="inline-flex items-center gap-1">
-                      <span className="h-2.5 w-2.5 rounded-xs bg-emerald-500" /> 正确
+                      <span className="h-2.5 w-2.5 rounded-xs bg-emerald-100 border border-emerald-400" /> 正确
                     </span>
                     <span className="inline-flex items-center gap-1">
-                      <span className="h-2.5 w-2.5 rounded-xs bg-rose-500" /> 错误
+                      <span className="h-2.5 w-2.5 rounded-xs bg-rose-100 border border-rose-400" /> 错误
                     </span>
                     <span className="inline-flex items-center gap-1">
-                      <span className="h-2.5 w-2.5 rounded-xs bg-amber-300 border border-amber-500" /> 草稿
+                      <span className="h-2.5 w-2.5 rounded-xs bg-amber-100 border border-amber-400" /> 草稿
                     </span>
                     <span className="inline-flex items-center gap-1">
-                      <span className="h-2.5 w-2.5 rounded-xs bg-orange-400" /> 待批改
+                      <span className="h-2.5 w-2.5 rounded-xs bg-orange-100 border border-orange-400" /> 待批
                     </span>
                     <span className="inline-flex items-center gap-1">
-                      <span className="h-2.5 w-2.5 rounded-xs bg-slate-200" /> 未做
+                      <span className="h-2.5 w-2.5 rounded-xs bg-slate-100 border border-slate-300" /> 未做
                     </span>
                     <span className="inline-flex items-center gap-1">
-                      <span className="h-2.5 w-2.5 rounded-xs ring-2 ring-blue-600 bg-white" /> 当前
+                      <span className="h-2.5 w-2.5 rounded-xs ring-2 ring-indigo-600 bg-white" /> 当前
                     </span>
                   </div>
 
-                  <div className="grid grid-cols-5 gap-2 max-h-[48vh] overflow-y-auto pr-0.5">
+                  <div className="grid grid-cols-5 gap-2 max-h-[54vh] overflow-y-auto pr-0.5">
                     {filteredQuestions.slice(navPage * 50, navPage * 50 + 50).map((q, localIdx) => {
                       const idx = navPage * 50 + localIdx;
                       const res = results[q.id];
                       const active = idx === activeIdx;
-                      let cls = 'bg-slate-100 text-slate-600 hover:bg-slate-200';
+                      let cls = 'bg-slate-50 text-slate-600 border border-slate-200/80 hover:bg-slate-100';
                       let statusLabel = '未作答';
                       if (res) {
                         if (res.gradingStatus === 'pending_grade') {
-                          cls = 'bg-orange-400 text-white';
+                          cls = 'bg-orange-50 text-orange-800 border border-orange-300';
                           statusLabel = 'AI待批改';
                         } else if (res.isCorrect) {
-                          cls = 'bg-emerald-500 text-white';
+                          cls = 'bg-emerald-50 text-emerald-800 border border-emerald-300/90';
                           statusLabel = '回答正确';
                         } else {
-                          cls = 'bg-rose-500 text-white';
+                          cls = 'bg-rose-50 text-rose-800 border border-rose-300/90';
                           statusLabel = '回答错误';
                         }
                       } else if (answers[q.id]?.trim() || photos[q.id]) {
-                        cls = 'bg-amber-200 text-amber-900 border border-amber-400';
+                        cls = 'bg-amber-50 text-amber-800 border border-amber-300';
                         statusLabel = '已填写未提交';
                       }
+                      const qHasNote = getQuestionBookmark(q.id).hasNote;
                       return (
                         <button
                           key={q.id}
                           data-testid={`drill-nav-q-${idx + 1}`}
                           data-status={statusLabel}
-                          title={`第 ${idx + 1} 题 · ${statusLabel}`}
-                          onClick={() => goToIndex(idx)}
-                          className={`h-9 rounded-lg text-xs font-bold transition ${cls} ${
-                            active ? 'ring-2 ring-blue-600 ring-offset-1' : ''
+                          data-has-note={qHasNote ? '1' : '0'}
+                          title={`第 ${idx + 1} 题 · ${statusLabel}${qHasNote ? ' · 含个人笔记' : ''}`}
+                          onClick={() => {
+                            goToIndex(idx);
+                            if (isRightOverlayDrawer) toggleRightPanelOpen();
+                          }}
+                          className={`relative h-9 rounded-lg text-xs font-bold tabular-nums transition ${cls} ${
+                            active ? 'ring-2 ring-indigo-600 ring-offset-1 font-extrabold' : ''
                           }`}
                         >
                           {idx + 1}
+                          {qHasNote && (
+                            <span className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-indigo-500" />
+                          )}
                         </button>
                       );
                     })}
@@ -2889,193 +3371,32 @@ export const DrillView: React.FC<DrillViewProps> = ({
                 </div>
                 ))}
 
-              {/* Tab 2: Per-User Personal Notes & Bookmark (Unified Store + Explicit States + Empty-Overwrite Protection) */}
-              {rightTab === 'notes' && currentQ && (() => {
-                const qb = getQuestionBookmark(currentQ.id);
-                const isCourseLoading = courseBookmarkState?.status === 'loading';
-                const isItemLoading = qb.itemState?.status === 'loading';
-                const isLoadedOnce =
-                  qb.itemState?.status === 'loaded' || courseBookmarkState?.status === 'loaded';
-                const loadError = qb.itemState?.error || (qb.itemState?.status !== 'loaded' ? courseBookmarkState?.error : null);
-                const isBlockingLoad = (isCourseLoading || isItemLoading) && !isLoadedOnce;
-                const canSave = isLoadedOnce && !loadError && !savingNote;
-
-                return (
-                  <div className="p-4 space-y-3 text-xs">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        <span className="font-bold text-slate-800 truncate">第 {activeIdx + 1} 题个人笔记</span>
-                        {qb.hasUnsavedDraft && (
-                          <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-800 shrink-0">
-                            未保存草稿
-                          </span>
-                        )}
-                      </div>
-                      <button
-                        onClick={async () => {
-                          try {
-                            await togglePersonalBookmark(userId, {
-                              courseId: course.id,
-                              targetType: 'question',
-                              targetId: currentQ.id,
-                            });
-                          } catch (err) {
-                            setBanner({ type: 'err', text: `收藏状态更新失败：${(err as Error).message}` });
-                          }
-                        }}
-                        className={`rounded-lg px-2 py-1 font-semibold shrink-0 ${
-                          qb.isBookmarked
-                            ? 'bg-amber-100 text-amber-800'
-                            : 'border border-slate-200 text-slate-500 hover:bg-slate-50'
-                        }`}
-                      >
-                        {qb.isBookmarked ? '★ 已收藏本题' : '☆ 收藏本题'}
-                      </button>
-                    </div>
-
-                    <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400">
-                      <span>仅当前账号可见，与全局 AI 老师、我的笔记实时同步</span>
-                      <div className="flex items-center gap-1 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => setNotePreviewMode((v) => !v)}
-                          className="rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-semibold text-slate-600 hover:bg-slate-50"
-                        >
-                          {notePreviewMode ? '返回编辑' : '公式预览'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void verifyBookmarkItem(userId, 'question', currentQ.id)}
-                          className="rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 hover:bg-slate-50"
-                          title="从服务端重新同步本题笔记"
-                        >
-                          同步
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* Explicit Loading State */}
-                    {isBlockingLoad && (
-                      <div className="rounded-xl border border-indigo-200 bg-indigo-50/60 p-4 flex items-center justify-center gap-2 text-indigo-700 font-semibold">
-                        <Loader2 className="h-4 w-4 animate-spin" /> 正在从服务端加载本题个人笔记与收藏状态...
-                      </div>
-                    )}
-
-                    {/* Explicit Error State (NEVER silently swallowed, blocks accidental empty save) */}
-                    {loadError && (
-                      <div className="rounded-xl border border-rose-200 bg-rose-50 p-3 space-y-2 text-rose-700">
-                        <div className="font-semibold">个人笔记加载失败：{loadError}</div>
-                        <div className="text-[11px] text-rose-600">
-                          为保护已有笔记不被空白覆盖，加载恢复前已暂时禁用保存功能。
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            void loadCourseBookmarks(userId, course.id, 'question', true);
-                            void verifyBookmarkItem(userId, 'question', currentQ.id);
-                          }}
-                          className="rounded-lg bg-rose-600 px-3 py-1 text-[11px] font-bold text-white hover:bg-rose-700"
-                        >
-                          重试加载笔记
-                        </button>
-                      </div>
-                    )}
-
-                    {/* Non-destructive Conflict Banner when AI or another device updated note while user has unsaved local draft */}
-                    {qb.pendingServerUpdate !== undefined && (
-                      <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 space-y-2 text-amber-900">
-                        <div className="font-bold">检测到服务端笔记已更新（可能由 AI 老师或其他设备保存）</div>
-                        <p className="text-[11px] text-amber-800">
-                          已保护你的未保存草稿，请选择如何合并：
-                        </p>
-                        <div className="flex flex-wrap gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => acceptServerNoteUpdate(userId, 'question', currentQ.id, 'merge_append')}
-                            className="rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-indigo-700"
-                          >
-                            保留草稿并合并服务端笔记
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => acceptServerNoteUpdate(userId, 'question', currentQ.id, 'replace_draft')}
-                            className="rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100"
-                          >
-                            采用服务端最新内容
-                          </button>
-                        </div>
-                      </div>
-                    )}
-
-                    {!isBlockingLoad && !loadError && (
-                      <>
-                        {notePreviewMode ? (
-                          <div className="min-h-[180px] max-h-[380px] overflow-y-auto rounded-xl border border-slate-200 bg-white p-3">
-                            {qb.draftMarkdown.trim() ? (
-                              <RichContent content={qb.draftMarkdown} streaming debounceMermaidMs={300} />
-                            ) : (
-                              <div className="py-10 text-center text-slate-400">暂无笔记，切换「返回编辑」开始记录，或请全局 AI 老师一键写入笔记。</div>
-                            )}
-                          </div>
-                        ) : (
-                          <>
-                            {!qb.draftMarkdown.trim() && !qb.noteMarkdown.trim() && (
-                              <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50/70 px-3 py-2 text-[11px] text-slate-500">
-                                当前题目暂无笔记，可直接输入或通过 AI 老师「保存笔记」自动追加到此处。
-                              </div>
-                            )}
-                            <textarea
-                              rows={11}
-                              value={qb.draftMarkdown}
-                              onChange={(e) => setLocalNoteDraft(userId, 'question', currentQ.id, e.target.value)}
-                              placeholder="支持 Markdown 与 LaTeX 数学公式（如 $O(n \log n)$），记录解题套路、易错坑或 AI 老师要点..."
-                              className="w-full rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs text-slate-800 leading-relaxed focus:border-indigo-400 focus:bg-white focus:outline-none"
-                            />
-                          </>
-                        )}
-
-                        <button
-                          disabled={!canSave}
-                          onClick={async () => {
-                            const existingNonEmpty = qb.noteMarkdown.trim().length > 0;
-                            const clearingExisting = existingNonEmpty && qb.draftMarkdown.trim().length === 0;
-                            if (
-                              clearingExisting &&
-                              !confirm('当前题目已有个人笔记，确定要清空并覆盖为空白吗？清空后无法恢复。')
-                            ) {
-                              return;
-                            }
-                            setSavingNote(true);
-                            try {
-                              await savePersonalNote(userId, {
-                                courseId: course.id,
-                                targetType: 'question',
-                                targetId: currentQ.id,
-                                isBookmarked: qb.isBookmarked,
-                                noteMarkdown: qb.draftMarkdown,
-                                mode: 'replace',
-                                confirmClear: clearingExisting,
-                              });
-                              setBanner({
-                                type: 'ok',
-                                text: clearingExisting ? '已确认清空本题个人笔记。' : '个人笔记已保存到当前账号！',
-                              });
-                            } catch (err) {
-                              setBanner({ type: 'err', text: `保存笔记失败：${(err as Error).message}` });
-                            } finally {
-                              setSavingNote(false);
-                            }
-                          }}
-                          className="w-full rounded-xl bg-indigo-600 py-2 font-bold text-white hover:bg-indigo-700 disabled:opacity-50"
-                        >
-                          {savingNote ? '保存中...' : '保存个人笔记'}
-                        </button>
-                      </>
-                    )}
-                  </div>
-                );
-              })()}
-            </div>
+              {/* Tab 2: Unified Per-User Personal Notes (Text + Vector Handwriting + Hybrid + Auto-Save) */}
+              {rightTab === 'notes' && currentQ && (
+                <QuestionNotePanel
+                  userId={userId}
+                  courseId={course.id}
+                  questionId={currentQ.id}
+                  questionIndex={activeIdx}
+                  questionTitle={
+                    currentQ.stem
+                      ? currentQ.stem.replace(/\s+/g, ' ').trim().slice(0, 48)
+                      : `第 ${activeIdx + 1} 题笔记`
+                  }
+                  onOpenStudio={(opts) => {
+                    setNoteStudio({
+                      open: true,
+                      noteId: opts.noteId ?? null,
+                      mode: opts.mode,
+                      pageIndex: opts.pageIndex ?? null,
+                      appendBlankPage: Boolean(opts.appendBlankPage),
+                    });
+                  }}
+                />
+              )}
+                </div>
+              </div>
+            </>
           )}
         </div>
       )}
@@ -3352,6 +3673,222 @@ export const DrillView: React.FC<DrillViewProps> = ({
             </form>
           </div>
         </div>
+      )}
+
+      {/* Lifted Full Split-Screen Handwriting & Scratchpad Workbench (stays open smoothly across questions & instant grading!) */}
+      {drillWorkbench.open && currentQ && (() => {
+        const wbIsObj = ['single_choice', 'multiple_choice', 'true_false'].includes(currentQ.type);
+        const existingAll = decodeAnswerImagesPayload(photos[currentQ.id] || '');
+        const prevExported = liftedHwExportMapRef.current.get(currentQ.id) || new Set<string>();
+        const preservedExtraPhoto = existingAll.find((img) => !prevExported.has(img)) || '';
+        const wbBookmark = getQuestionBookmark(currentQ.id);
+
+        const applyDrillHwImages = (imgs: string[], targetQId?: string) => {
+          const qid = targetQId || currentQ.id;
+          const allImgs = decodeAnswerImagesPayload(latestPhotosRef.current[qid] || '');
+          const prevSet = liftedHwExportMapRef.current.get(qid) || new Set<string>();
+          const preserved = allImgs.filter((img) => !prevSet.has(img));
+          liftedHwExportMapRef.current.set(qid, new Set(imgs));
+          const merged = [...imgs, ...preserved].slice(0, 6);
+          const encoded = encodeAnswerImagesPayload(merged);
+          updateDraftAnswer(qid, answers[qid] || '', encoded);
+          return encoded;
+        };
+
+        const wbStudyContext: WorkbenchStudyContext = {
+          studyMode: isSkimMode ? 'skim' : 'drill',
+          instantJudge,
+          gradeResult: currentRes || null,
+          grading,
+          isBookmarked: wbBookmark.isBookmarked,
+          isAdmin,
+          hasExternalTiku,
+          creatingVariant,
+          onSubmitObjective: async () => {
+            await gradeQuestion(currentQ, undefined, {
+              reuseExistingItem: Boolean(results[currentQ.id]?.examItemId),
+            });
+          },
+          onToggleBookmark: () => {
+            void togglePersonalBookmark(userId, {
+              courseId: course.id,
+              targetType: 'question',
+              targetId: currentQ.id,
+            }).catch((err) => {
+              setBanner({ type: 'err', text: `收藏状态更新失败：${(err as Error).message}` });
+            });
+          },
+          onOpenAiTutor: () => {
+            openTeacher({
+              targetQuestionId: currentQ.id,
+              pageContextOverride:
+                buildContextForDrillQuestion(
+                  currentQ.id,
+                  `手写分屏请私人老师讲解第 ${activeIdx + 1} 题`
+                ) || undefined,
+            });
+          },
+          onOpenNotes: () => {
+            setDrillWorkbench((prev) => ({ ...prev, open: false }));
+            openRightTab('notes');
+          },
+          onGenerateVariant: () => void handleVariant(),
+          onQuestionUpdated: (updated) => {
+            setQuestions((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+          },
+          onReportIssue: () => {
+            setDrillWorkbench((prev) => ({ ...prev, open: false }));
+            setFeedbackOpen(true);
+          },
+          skim: isSkimMode
+            ? {
+                stage: skim.currentStage,
+                hintBundle: skim.currentHintBundle,
+                loadingHintLevel: skim.loadingHintLevel,
+                hintError: skim.hintError,
+                isImportant: Boolean(skim.records[currentQ.id]?.isImportant),
+                onRequestHint: (lvl) => void skim.requestHint(currentQ.id, lvl),
+                onRevealAnswer: () => skim.revealAnswer(currentQ.id),
+                onHasIdeaNext: handleSkimHasIdeaNext,
+                onToggleImportant: () => skim.toggleImportant(currentQ.id),
+              }
+            : undefined,
+        };
+
+        return (
+          <Suspense
+            fallback={
+              <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 text-white text-sm gap-2">
+                <Loader2 className="h-5 w-5 animate-spin" /> 加载手写工作台...
+              </div>
+            }
+          >
+            <LazyDrillHandwritingWorkbenchModal
+              userId={userId}
+              courseId={course.id}
+              question={currentQ}
+              initialSheet={drillWorkbench.initialSheet}
+              initialAnnotateMedia={drillWorkbench.annotateMedia}
+              textAnswer={currentAns}
+              currentAnswer={currentAns}
+              onSelectObjectiveAnswer={(nextAns) => {
+                if (currentQ.type === 'multiple_choice') {
+                  updateDraftAnswer(currentQ.id, nextAns);
+                } else {
+                  handlePickInstantOption(currentQ, nextAns);
+                }
+              }}
+              extraPhotoDataUrl={preservedExtraPhoto}
+              questionNumberLabel={`第 ${activeIdx + 1} 题`}
+              questionIndex={activeIdx}
+              totalQuestions={totalDisplayCount}
+              allowFormalAnswer={!isSkimMode && !wbIsObj && !grading && !processingPhoto}
+              studyContext={wbStudyContext}
+              onPrevQuestion={activeIdx > 0 ? () => goToIndex(activeIdx - 1) : undefined}
+              onNextQuestion={activeIdx < totalDisplayCount - 1 ? () => goToIndex(activeIdx + 1) : undefined}
+              onApplyFormalImages={(imgs, meta) => {
+                applyDrillHwImages(imgs, meta.targetQuestionId);
+              }}
+              onSubmitDirectly={async (imgs) => {
+                const encoded = applyDrillHwImages(imgs, currentQ.id);
+                await gradeQuestion(currentQ, undefined, {
+                  reuseExistingItem: Boolean(results[currentQ.id]?.examItemId),
+                  imageDataOverride: encoded,
+                });
+              }}
+              onClose={() => setDrillWorkbench((prev) => ({ ...prev, open: false, annotateMedia: null }))}
+            />
+          </Suspense>
+        );
+      })()}
+
+      {/* Split-Screen / Expanded Personal Note Studio (launched from Sidebar QuestionNotePanel) */}
+      {noteStudio.open && currentQ && (
+        <Suspense
+          fallback={
+            <div className="fixed inset-0 z-[85] flex items-center justify-center bg-slate-950/60 text-white text-sm gap-2">
+              <Loader2 className="h-5 w-5 animate-spin" /> 加载个人笔记工作台...
+            </div>
+          }
+        >
+          <LazyDrillNoteStudioModal
+            userId={userId}
+            noteId={noteStudio.noteId}
+            target={
+              noteStudio.noteId
+                ? null
+                : {
+                    targetType: 'question',
+                    targetId: currentQ.id,
+                    courseId: course.id,
+                    title: currentQ.stem
+                      ? currentQ.stem.replace(/\s+/g, ' ').trim().slice(0, 48)
+                      : `第 ${activeIdx + 1} 题笔记`,
+                    ensureHandwritingPage: noteStudio.mode === 'handwriting',
+                  }
+            }
+            initialMode={noteStudio.mode}
+            initialPageIndex={noteStudio.pageIndex}
+            appendBlankPageOnLoad={noteStudio.appendBlankPage}
+            leftReferencePane={{
+              title: `第 ${activeIdx + 1} 题 · ${ALL_TYPES.find((t) => t.value === currentQ.type)?.label || currentQ.type}`,
+              subtitle: course.name,
+              quoteMarkdown: `> **第 ${activeIdx + 1} 题题干**\n> ${currentQ.stem.slice(0, 260)}${
+                currentQ.answer ? `\n\n**参考答案：** ${currentQ.answer}` : ''
+              }`,
+              questionNav: {
+                label: `${activeIdx + 1}/${totalDisplayCount}`,
+                canPrev: activeIdx > 0,
+                canNext: activeIdx < totalDisplayCount - 1,
+                onPrev: () => {
+                  setNoteStudio((prev) => ({ ...prev, noteId: null, pageIndex: null, appendBlankPage: false }));
+                  goToIndex(activeIdx - 1);
+                },
+                onNext: () => {
+                  setNoteStudio((prev) => ({ ...prev, noteId: null, pageIndex: null, appendBlankPage: false }));
+                  goToIndex(activeIdx + 1);
+                },
+              },
+              content: (
+                <div className="space-y-3 text-xs leading-relaxed text-slate-800 dark:text-slate-100">
+                  <RichContent content={currentQ.stem} />
+                  {Array.isArray(currentQ.options) && currentQ.options.length > 0 && (
+                    <div className="space-y-1.5 pt-1">
+                      {currentQ.options.map((opt, oi) => (
+                        <div
+                          key={oi}
+                          className="rounded-lg border border-slate-200/80 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/50 px-2.5 py-1.5"
+                        >
+                          <RichContent content={opt} />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {currentAns && (
+                    <div className="rounded-xl border border-indigo-200 bg-indigo-50/50 dark:bg-indigo-950/30 p-2.5">
+                      <div className="text-[10px] font-bold text-indigo-700 dark:text-indigo-300 mb-1">我的作答</div>
+                      <div className="whitespace-pre-wrap">{currentAns}</div>
+                    </div>
+                  )}
+                  {(currentRes || (isSkimMode && skim.currentStage >= 3)) && (
+                    <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 dark:bg-emerald-950/25 p-2.5 space-y-1.5">
+                      <div className="text-[10px] font-bold text-emerald-700 dark:text-emerald-300">参考答案与解析</div>
+                      {currentQ.answer && (
+                        <div className="font-semibold text-slate-900 dark:text-slate-100">
+                          <RichContent content={currentQ.answer} />
+                        </div>
+                      )}
+                      {currentQ.explanation && <RichContent content={currentQ.explanation} />}
+                    </div>
+                  )}
+                </div>
+              ),
+            }}
+            onClose={() =>
+              setNoteStudio({ open: false, noteId: null, mode: 'handwriting', pageIndex: null, appendBlankPage: false })
+            }
+          />
+        </Suspense>
       )}
     </div>
   );

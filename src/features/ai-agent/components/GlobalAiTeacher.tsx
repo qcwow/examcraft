@@ -39,6 +39,7 @@ import {
 import { RichContent } from '../../../components/RichContent';
 import { mediaApi } from '../../../shared/api/media';
 import { syncBookmarkFromServerResult } from '../../../shared/stores/personalNotesStore';
+import { emitPersonalNoteChanged } from '../../notes';
 import { QuestionMedia } from '../../../shared/components/QuestionMedia';
 import type { QuestionMediaItem } from '../../../../shared/contracts/index';
 import type {
@@ -225,6 +226,34 @@ export const GlobalAiTeacher: React.FC<{
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [examLockNotice, setExamLockNotice] = useState<string | null>(null);
   const [pageSnapshotPreview, setPageSnapshotPreview] = useState<string | null>(null);
+  const [handwritingActive, setHandwritingActive] = useState<boolean>(
+    () => typeof document !== 'undefined' && document.documentElement.dataset.handwritingActive === 'true'
+  );
+  const [activeOverlayDrawers, setActiveOverlayDrawers] = useState<Set<string>>(() => new Set());
+
+  useEffect(() => {
+    const onHwToggle = (ev: Event) => {
+      const active = Boolean((ev as CustomEvent<{ active?: boolean }>).detail?.active);
+      setHandwritingActive(active);
+    };
+    const onDrawerToggle = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ drawerId?: string; active?: boolean }>).detail;
+      if (!detail?.drawerId) return;
+      setActiveOverlayDrawers((prev) => {
+        const next = new Set(prev);
+        if (detail.active) next.add(detail.drawerId!);
+        else next.delete(detail.drawerId!);
+        return next;
+      });
+    };
+    window.addEventListener('ec:handwriting-active', onHwToggle);
+    window.addEventListener('ec:overlay-drawer-active', onDrawerToggle);
+    return () => {
+      window.removeEventListener('ec:handwriting-active', onHwToggle);
+      window.removeEventListener('ec:overlay-drawer-active', onDrawerToggle);
+    };
+  }, []);
+  const fabSuppressedByOverlay = handwritingActive || activeOverlayDrawers.size > 0;
 
   const abortRef = useRef<AbortController | null>(null);
   const activeRequestTokenRef = useRef<number>(0);
@@ -808,9 +837,18 @@ export const GlobalAiTeacher: React.FC<{
         };
         syncBookmarkFromServerResult(userId, d);
         if (d.targetId) {
+          const effTargetType = d.targetType || (conf.args.targetType as 'question' | 'chapter' | 'kp') || 'question';
+          const effCourseId = d.courseId || String(conf.args.courseId || '');
+          emitPersonalNoteChanged({
+            userId,
+            targetType: effTargetType,
+            targetId: d.targetId,
+            courseId: effCourseId,
+            reason: 'ai_append',
+          });
           savedNote = {
-            courseId: d.courseId || String(conf.args.courseId || ''),
-            targetType: d.targetType || (conf.args.targetType as 'question' | 'chapter' | 'kp') || 'question',
+            courseId: effCourseId,
+            targetType: effTargetType,
             targetId: d.targetId,
           };
         }
@@ -940,7 +978,7 @@ export const GlobalAiTeacher: React.FC<{
       )}
 
       {/* Hidden Restore Pill */}
-      {ballHidden && !teacherOpen && (
+      {ballHidden && !teacherOpen && !fabSuppressedByOverlay && (
         <button
           type="button"
           onClick={() => {
@@ -954,8 +992,8 @@ export const GlobalAiTeacher: React.FC<{
         </button>
       )}
 
-      {/* Draggable Floating AI Ball (52px) */}
-      {!ballHidden && (
+      {/* Draggable Floating AI Ball (52px) — auto-hidden while handwriting workbench or overlay drawer is open */}
+      {!ballHidden && (!fabSuppressedByOverlay || teacherOpen) && (
         <div
           ref={ballWrapRef}
           style={{ right: `${ballPos.right}px`, bottom: `${ballPos.bottom}px` }}
@@ -1630,6 +1668,15 @@ export const GlobalAiTeacher: React.FC<{
                                   try {
                                     const added = await aiAgentApi.addGlobalMessageToNote(m.id);
                                     syncBookmarkFromServerResult(userId, added);
+                                    if (added.targetId) {
+                                      emitPersonalNoteChanged({
+                                        userId,
+                                        targetType: added.targetType,
+                                        targetId: added.targetId,
+                                        courseId: added.courseId || effectiveContext.courseId || '',
+                                        reason: 'ai_append',
+                                      });
+                                    }
                                     setMessages((prev) =>
                                       prev.map((x) => (x.id === m.id ? { ...x, addedToNote: true } : x))
                                     );

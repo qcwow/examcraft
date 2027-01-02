@@ -1,7 +1,9 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   AlertCircle,
   BookMarked,
+  BookmarkPlus,
+  Check,
   CheckCircle2,
   Eye,
   KeyRound,
@@ -18,11 +20,16 @@ import { ReferenceDiagram } from '../../../components/AnswerMedia';
 import { QuestionMedia } from '../../../shared/components/QuestionMedia';
 import { QuestionVerifyBar } from '../../../components/QuestionVerifyBar';
 import { MaterialSubScoresView } from '../../../components/MaterialAnalysisSection';
+import { emitPersonalNoteChanged, personalNotesApi } from '../../notes';
 
 export interface QuestionAnswerReviewPanelProps {
   mode: 'normal' | 'skim';
+  /** Compact embedded mode for narrow split-screen panes (e.g., Handwriting Workbench left pane) */
+  compact?: boolean;
   question: Question;
   gradeResult?: GradeResult | null;
+  /** Optional user answer string so compact objective summaries can display "我的答案 / 正确答案 / 得分" cleanly in one row */
+  userAnswer?: string;
   defaultMaxScore?: number;
   manualScoreDraft?: number;
   onManualScoreChange?: (score: number) => void;
@@ -41,8 +48,10 @@ export interface QuestionAnswerReviewPanelProps {
 
 export const QuestionAnswerReviewPanel: React.FC<QuestionAnswerReviewPanelProps> = ({
   mode,
+  compact = false,
   question,
   gradeResult,
+  userAnswer,
   defaultMaxScore = 10,
   manualScoreDraft,
   onManualScoreChange,
@@ -59,54 +68,150 @@ export const QuestionAnswerReviewPanel: React.FC<QuestionAnswerReviewPanelProps>
   formatAttemptTime,
 }) => {
   const isSkim = mode === 'skim';
+  const [savingExplanationToNote, setSavingExplanationToNote] = useState(false);
+  const [savedExplanationOk, setSavedExplanationOk] = useState(false);
   const standardAnswer = question.answer || gradeResult?.standardAnswer || '（本题暂未录入标准答案）';
   const explanation = question.explanation || gradeResult?.explanation || '';
+
+  const handleSaveExplanationToNote = async () => {
+    if (savingExplanationToNote) return;
+    setSavingExplanationToNote(true);
+    try {
+      const res = await personalNotesApi.getByTarget({
+        targetType: 'question',
+        targetId: question.id,
+        courseId: question.courseId,
+        createIfMissing: true,
+      });
+      const note = res.note;
+      if (!note) return;
+      const snippet = `**标准答案：**\n${standardAnswer}${explanation ? `\n\n**详细解析：**\n${explanation}` : ''}`;
+      const alreadyHas = note.contentBlocks.some(
+        (b) => b.type === 'ai_quote' && b.markdown.includes(standardAnswer.slice(0, 24))
+      );
+      if (!alreadyHas) {
+        const saved = await personalNotesApi.save(note.id, {
+          contentBlocks: [
+            ...note.contentBlocks,
+            {
+              id: `blk_${Date.now().toString(36)}`,
+              type: 'ai_quote',
+              sourceLabel: '标准答案与解析',
+              markdown: snippet,
+            },
+          ],
+          force: true,
+        });
+        emitPersonalNoteChanged({ userId: saved.note.userId, note: saved.note, reason: 'ai_append' });
+      }
+      setSavedExplanationOk(true);
+      window.setTimeout(() => setSavedExplanationOk(false), 2600);
+    } catch {
+      // non-fatal
+    } finally {
+      setSavingExplanationToNote(false);
+    }
+  };
   const kps =
     (gradeResult?.knowledgePoints && gradeResult.knowledgePoints.length > 0
       ? gradeResult.knowledgePoints
       : question.knowledgePoints) || [];
 
   const containerCls = isSkim
-    ? 'border-indigo-200 bg-indigo-50/40'
+    ? 'border-indigo-200 bg-indigo-50/40 dark:border-indigo-900/60 dark:bg-indigo-950/30'
     : gradeResult?.gradingStatus === 'pending_grade'
-      ? 'border-orange-300 bg-orange-50/70'
+      ? 'border-orange-300 bg-orange-50/70 dark:border-orange-900/60 dark:bg-orange-950/30'
       : gradeResult?.isCorrect
-        ? 'border-emerald-200 bg-emerald-50/60'
-        : 'border-rose-200 bg-rose-50/60';
+        ? 'border-emerald-200 bg-emerald-50/60 dark:border-emerald-900/60 dark:bg-emerald-950/30'
+        : 'border-rose-200 bg-rose-50/60 dark:border-rose-900/60 dark:bg-rose-950/30';
 
   const effectiveMax = gradeResult?.maxScore ?? defaultMaxScore;
   const draftScore = manualScoreDraft ?? Math.round(effectiveMax * 0.75 * 2) / 2;
 
+  const isSimpleObjective = ['single_choice', 'multiple_choice', 'true_false'].includes(question.type);
+  const rawAiFeedback = (gradeResult?.aiFeedbackMarkdown || '').trim();
+  // Detect deterministic boilerplate objective messages (e.g. "回答有误。你的答案是 A，标准答案是 C。") so we don't repeat them 3 times!
+  const isBoilerplateObjectiveFeedback =
+    isSimpleObjective &&
+    rawAiFeedback.length > 0 &&
+    rawAiFeedback.length <= 80 &&
+    /回答(正确|有误|错误)|标准答案|你的答案/.test(rawAiFeedback);
+  const isBoilerplateObjectiveRubric =
+    isSimpleObjective &&
+    Boolean(gradeResult?.rubricBreakdown?.length) &&
+    gradeResult!.rubricBreakdown.length === 1 &&
+    /标准答案|误选|回答正确/.test(`${gradeResult!.rubricBreakdown[0].point} ${gradeResult!.rubricBreakdown[0].comment}`);
+  const useCompactObjectiveLayout = !isSkim && isSimpleObjective && Boolean(gradeResult);
+
   return (
-    <div data-testid={isSkim ? 'skim-answer-review-panel' : 'normal-answer-review-panel'} className={`rounded-2xl border p-5 space-y-4 ${containerCls}`}>
-      {/* Header: Neutral in Skim Mode (ZERO score/error labels!), Graded Status in Normal Mode */}
+    <div
+      data-testid={isSkim ? 'skim-answer-review-panel' : 'normal-answer-review-panel'}
+      className={`rounded-xl border ${compact ? 'p-3 space-y-2.5' : 'p-5 space-y-4'} ${
+        useCompactObjectiveLayout && compact
+          ? 'border-[#E5E7EB] dark:border-slate-700 bg-[#F9FAFB] dark:bg-slate-900/70'
+          : containerCls
+      }`}
+    >
+      {/* Header: Neutral in Skim Mode, Single-Row Calm Summary for Objective Questions, Full Status for Subjective */}
       {isSkim ? (
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <Eye className="h-4.5 w-4.5 text-indigo-600" />
-            <span className="font-bold text-sm text-indigo-900">完整答案与解析（看刷模式）</span>
+            <Eye className="h-4 w-4 text-[#5546F5] shrink-0" />
+            <span className="font-bold text-sm text-slate-800 dark:text-slate-100">答案与解析</span>
           </div>
-          <span className="rounded-full bg-white border border-indigo-200 px-2.5 py-0.5 text-[11px] font-medium text-indigo-700">
-            快速阅题不计分 · 不影响掌握率与错题本
+          <span className="rounded-full bg-white border border-slate-200 px-2.5 py-0.5 text-[11px] font-medium text-slate-600 whitespace-nowrap">
+            看刷不计分
           </span>
         </div>
+      ) : useCompactObjectiveLayout ? (
+        gradeResult && (
+          <div
+            data-testid="compact-objective-result-bar"
+            className="flex flex-wrap items-center justify-between gap-2 text-xs"
+          >
+            <div className="flex flex-wrap items-center gap-2.5">
+              {gradeResult.isCorrect ? (
+                <span className="inline-flex items-center gap-1 font-bold text-emerald-700 dark:text-emerald-400">
+                  <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" /> 回答正确
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 font-bold text-rose-600 dark:text-rose-400">
+                  <XCircle className="h-4 w-4 text-rose-500 shrink-0" /> 回答错误
+                </span>
+              )}
+              {userAnswer !== undefined && (
+                <span className="text-[#64748B] dark:text-slate-300">
+                  我的答案 <strong className="text-[#1F2937] dark:text-white">{userAnswer || '未选'}</strong>
+                </span>
+              )}
+              <span className="text-[#64748B] dark:text-slate-300">
+                正确答案 <strong className="text-emerald-700 dark:text-emerald-400">{standardAnswer}</strong>
+              </span>
+            </div>
+            {gradeResult.earnedScore !== null && (
+              <span className="rounded-md bg-white dark:bg-slate-800 border border-[#E5E7EB] dark:border-slate-700 px-2 py-0.5 font-mono text-xs font-bold text-[#1F2937] dark:text-slate-100 tabular-nums">
+                {gradeResult.earnedScore}/{effectiveMax}
+              </span>
+            )}
+          </div>
+        )
       ) : (
         gradeResult && (
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               {gradeResult.gradingStatus === 'pending_grade' ? (
                 <span className="font-bold text-sm text-orange-800">
-                  ⏳ 待批改（AI阅卷暂未执行，未判 0 分，请人工自评或重试）
+                  ⏳ 待批改（未判 0 分，可自评或重试）
                 </span>
               ) : gradeResult.isCorrect ? (
                 <>
-                  <CheckCircle2 className="h-5 w-5 text-emerald-600" />
-                  <span className="font-bold text-sm text-emerald-800">回答正确 / 达标</span>
+                  <CheckCircle2 className="h-5 w-5 text-emerald-600 shrink-0" />
+                  <span className="font-bold text-sm text-emerald-800">回答正确</span>
                 </>
               ) : (
                 <>
-                  <XCircle className="h-5 w-5 text-rose-600" />
-                  <span className="font-bold text-sm text-rose-800">存在失分（已自动收录至错题本）</span>
+                  <XCircle className="h-5 w-5 text-rose-600 shrink-0" />
+                  <span className="font-bold text-sm text-rose-800">存在失分（已收错题本）</span>
                 </>
               )}
             </div>
@@ -174,28 +279,28 @@ export const QuestionAnswerReviewPanel: React.FC<QuestionAnswerReviewPanelProps>
         />
       )}
 
-      {/* Normal Mode Only: AI Scoring Feedback & Rubric Earned Breakdown */}
-      {!isSkim && gradeResult?.aiFeedbackMarkdown && (
-        <div className="rounded-xl bg-white p-4 border border-slate-200/80">
-          <div className="text-xs font-bold text-slate-500 mb-1.5">AI 评分点评</div>
-          <RichContent content={gradeResult.aiFeedbackMarkdown} className="text-sm" />
+      {/* Normal Mode Only: Substantive AI Scoring Feedback (suppress redundant boilerplate on simple objective questions!) */}
+      {!isSkim && rawAiFeedback && !isBoilerplateObjectiveFeedback && (
+        <div className="rounded-xl bg-white dark:bg-slate-900/90 p-3.5 border border-[#E5E7EB] dark:border-slate-700">
+          <div className="text-xs font-bold text-[#64748B] mb-1.5">AI 评分点评</div>
+          <RichContent content={rawAiFeedback} className={compact ? 'text-xs' : 'text-sm'} />
         </div>
       )}
 
-      {!isSkim && gradeResult && gradeResult.rubricBreakdown.length > 0 && (
-        <div className="rounded-xl bg-white p-4 border border-slate-200/80">
-          <div className="text-xs font-bold text-slate-500 mb-2">采分点拆解</div>
+      {!isSkim && gradeResult && gradeResult.rubricBreakdown.length > 0 && !isBoilerplateObjectiveRubric && (
+        <div className="rounded-xl bg-white dark:bg-slate-900/90 p-3.5 border border-[#E5E7EB] dark:border-slate-700">
+          <div className="text-xs font-bold text-[#64748B] mb-2">采分点拆解</div>
           <div className="space-y-1.5">
             {gradeResult.rubricBreakdown.map((rb, idx) => (
               <div
                 key={idx}
-                className="flex items-start justify-between gap-3 text-xs border-b border-slate-100 last:border-0 pb-1.5 last:pb-0"
+                className="flex items-start justify-between gap-3 text-xs border-b border-slate-100 dark:border-slate-800 last:border-0 pb-1.5 last:pb-0"
               >
                 <div>
-                  <div className="font-medium text-slate-800">{rb.point}</div>
+                  <div className="font-medium text-slate-800 dark:text-slate-100">{rb.point}</div>
                   <div className="text-slate-500">{rb.comment}</div>
                 </div>
-                <span className="shrink-0 font-bold text-indigo-700">
+                <span className="shrink-0 font-bold text-[#5546F5] dark:text-indigo-400">
                   {rb.earned} / {rb.max} 分
                 </span>
               </div>
@@ -205,25 +310,35 @@ export const QuestionAnswerReviewPanel: React.FC<QuestionAnswerReviewPanelProps>
       )}
 
       {/* Unified Standard Answer + UML/Mermaid Reference Diagram + Detailed Explanation */}
-      <div className="rounded-xl bg-white p-4 border border-slate-200/80 space-y-2.5">
-        <div className="text-xs font-bold text-emerald-700">标准答案</div>
-        <RichContent content={standardAnswer} className="text-sm" />
+      <div className={`rounded-xl bg-white dark:bg-slate-900/90 ${compact ? 'p-3 space-y-2' : 'p-4 space-y-2.5'} border border-[#E5E7EB] dark:border-slate-700`}>
+        {!useCompactObjectiveLayout && (
+          <>
+            <div className="text-xs font-bold text-emerald-700 dark:text-emerald-400">标准答案</div>
+            <RichContent content={standardAnswer} className={compact ? 'text-xs' : 'text-sm'} />
+          </>
+        )}
         <QuestionMedia media={question.media} role="reference_answer" />
         <ReferenceDiagram key={question.id} question={question} />
 
         {question.conciseAnswer && (
-          <div className="rounded-lg bg-emerald-50/70 border border-emerald-200/70 p-3 space-y-1">
+          <div className="rounded-lg bg-emerald-50/70 border border-emerald-200/70 p-2.5 space-y-1">
             <div className="text-[11px] font-bold text-emerald-800">考场精简背诵版</div>
             <RichContent content={question.conciseAnswer} className="text-xs text-slate-800" />
           </div>
         )}
 
-        {explanation && (
+        {explanation ? (
           <>
-            <div className="text-xs font-bold text-slate-500 pt-2">详细解析与完整过程</div>
-            <RichContent content={explanation} className="text-sm" />
+            <div className={`text-xs font-bold text-[#64748B] ${useCompactObjectiveLayout ? '' : 'pt-1.5'}`}>
+              {useCompactObjectiveLayout ? '答案解析' : '详细解析与完整过程'}
+            </div>
+            <RichContent content={explanation} className={compact ? 'text-xs' : 'text-sm'} />
             <QuestionMedia media={question.media} role="explanation" />
           </>
+        ) : (
+          useCompactObjectiveLayout && (
+            <div className="text-xs text-[#64748B]">暂无详细解析，可点击下方「问 AI」获取讲解。</div>
+          )
         )}
 
         {/* Rubric points for Skim Mode (or when Normal mode didn't return breakdown) */}
@@ -280,7 +395,7 @@ export const QuestionAnswerReviewPanel: React.FC<QuestionAnswerReviewPanelProps>
 
       {/* Unified Verify Bar + AI Tutor + Variant + Personal Notes */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex-1 min-w-[260px]">
+        <div className={compact ? 'w-full' : 'flex-1 min-w-[260px]'}>
           <QuestionVerifyBar
             question={question}
             isAdmin={isAdmin}
@@ -288,40 +403,66 @@ export const QuestionAnswerReviewPanel: React.FC<QuestionAnswerReviewPanelProps>
             onQuestionUpdated={onQuestionUpdated}
           />
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
           {onGenerateVariant && (
             <button
               type="button"
               onClick={onGenerateVariant}
               disabled={creatingVariant}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-violet-200 bg-violet-50 px-3 py-2 text-xs font-semibold text-violet-700 hover:bg-violet-100 disabled:opacity-50"
+              className={`inline-flex items-center gap-1 rounded-xl border border-violet-200 bg-violet-50 ${
+                compact ? 'px-2.5 py-1.5' : 'px-3 py-2'
+              } text-xs font-semibold text-violet-700 hover:bg-violet-100 disabled:opacity-50 whitespace-nowrap shrink-0`}
             >
               {creatingVariant ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
-              同类变式题
-            </button>
-          )}
-          {onOpenNotes && (
-            <button
-              type="button"
-              onClick={onOpenNotes}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-            >
-              <NotebookPen className="h-3.5 w-3.5 text-indigo-600" /> 记笔记
+              同类变式
             </button>
           )}
           <button
             type="button"
-            onClick={onOpenAiTutor}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-indigo-700 shadow-xs"
-            title="唤起右下角全局 AI 私人老师精讲本题"
+            data-testid="review-save-to-note-btn"
+            disabled={savingExplanationToNote}
+            onClick={() => void handleSaveExplanationToNote()}
+            className={`inline-flex items-center gap-1 rounded-xl border border-emerald-200 bg-emerald-50 ${
+              compact ? 'px-2.5 py-1.5' : 'px-3 py-2'
+            } text-xs font-semibold text-emerald-700 hover:bg-emerald-100 disabled:opacity-50 whitespace-nowrap shrink-0`}
+            title="将标准答案与解析一键存入本题个人笔记"
           >
-            <MessageSquareText className="h-3.5 w-3.5" /> 问私人老师 / 追问解析
+            {savingExplanationToNote ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : savedExplanationOk ? (
+              <Check className="h-3.5 w-3.5" />
+            ) : (
+              <BookmarkPlus className="h-3.5 w-3.5" />
+            )}
+            {savedExplanationOk ? '已存笔记' : '存解析到笔记'}
+          </button>
+          {onOpenNotes && (
+            <button
+              type="button"
+              onClick={onOpenNotes}
+              className={`inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white ${
+                compact ? 'px-2.5 py-1.5' : 'px-3 py-2'
+              } text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0`}
+            >
+              <NotebookPen className="h-3.5 w-3.5 text-indigo-600" /> 笔记
+            </button>
+          )}
+          <button
+            type="button"
+            data-testid={compact ? 'hw-ask-ai-tutor-btn' : 'review-ask-ai-tutor-btn'}
+            onClick={onOpenAiTutor}
+            className={`inline-flex items-center gap-1 rounded-xl bg-indigo-600 ${
+              compact ? 'px-2.5 py-1.5' : 'px-3.5 py-2'
+            } text-xs font-bold text-white hover:bg-indigo-700 shadow-xs whitespace-nowrap shrink-0`}
+            title="唤起全局 AI 私人老师精讲本题"
+          >
+            <MessageSquareText className="h-3.5 w-3.5" /> {compact ? 'AI 追问' : '问私人老师 / 追问解析'}
           </button>
         </div>
       </div>
 
       {/* Knowledge Points Review */}
-      <div className="rounded-xl bg-indigo-50/90 p-4 border border-indigo-200/70 space-y-1.5">
+      <div className={`rounded-xl bg-indigo-50/90 dark:bg-indigo-950/40 ${compact ? 'p-3' : 'p-4'} border border-indigo-200/70 dark:border-indigo-900/60 space-y-1.5`}>
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 text-xs font-bold text-indigo-800">
             <BookMarked className="h-3.5 w-3.5" /> 知识点解析回顾

@@ -32,6 +32,22 @@ function findQuestionIdFromNode(node: Node | null): string | null {
   return el?.closest('[data-qid]')?.getAttribute('data-qid') || null;
 }
 
+function isNodeInsideHandwritingRestrictedZone(node: Node | null): boolean {
+  if (!node) return false;
+  const el = node instanceof HTMLElement ? node : node.parentElement;
+  if (!el) return false;
+  if (el.tagName === 'CANVAS') return true;
+  if (el.closest('[data-handwriting-allow-select="true"]')) return false;
+  if (
+    el.closest('[data-handwriting-no-select="true"]') ||
+    el.closest('[data-handwriting-canvas-zone="true"]') ||
+    el.closest('[data-testid="handwriting-workbench-modal"]')
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export const GlobalSelectionPopover: React.FC = () => {
   const { openTeacher } = useAiPageContext();
   const [pop, setPop] = useState<PopoverState | null>(null);
@@ -40,6 +56,10 @@ export const GlobalSelectionPopover: React.FC = () => {
     const handleSelectionEnd = (e: Event) => {
       const target = e.target as HTMLElement | null;
       if (target?.closest('[data-global-selection-popover="true"]')) return;
+      if (isNodeInsideHandwritingRestrictedZone(target)) {
+        setPop(null);
+        return;
+      }
       if (
         target?.tagName === 'INPUT' ||
         target?.tagName === 'TEXTAREA' ||
@@ -56,12 +76,24 @@ export const GlobalSelectionPopover: React.FC = () => {
           setPop(null);
           return;
         }
+        // Guard against Safari Apple Pencil strokes leaking selection onto handwriting chrome
+        if (
+          isNodeInsideHandwritingRestrictedZone(sel.anchorNode) ||
+          isNodeInsideHandwritingRestrictedZone(sel.focusNode)
+        ) {
+          setPop(null);
+          return;
+        }
         const text = sel.toString().trim();
         if (text.length < 2 || text.length > 900) {
           setPop(null);
           return;
         }
         const range = sel.getRangeAt(0);
+        if (isNodeInsideHandwritingRestrictedZone(range.commonAncestorContainer)) {
+          setPop(null);
+          return;
+        }
         const rect = range.getBoundingClientRect();
         if (!rect || (rect.width === 0 && rect.height === 0)) {
           setPop(null);
@@ -78,16 +110,22 @@ export const GlobalSelectionPopover: React.FC = () => {
     };
 
     const handleScrollOrKey = () => setPop(null);
+    const handleHandwritingState = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ active?: boolean }>).detail;
+      if (detail?.active) setPop(null);
+    };
 
     document.addEventListener('mouseup', handleSelectionEnd);
     document.addEventListener('touchend', handleSelectionEnd);
     window.addEventListener('scroll', handleScrollOrKey, true);
     document.addEventListener('keydown', handleScrollOrKey);
+    window.addEventListener('ec:handwriting-active', handleHandwritingState);
     return () => {
       document.removeEventListener('mouseup', handleSelectionEnd);
       document.removeEventListener('touchend', handleSelectionEnd);
       window.removeEventListener('scroll', handleScrollOrKey, true);
       document.removeEventListener('keydown', handleScrollOrKey);
+      window.removeEventListener('ec:handwriting-active', handleHandwritingState);
     };
   }, []);
 

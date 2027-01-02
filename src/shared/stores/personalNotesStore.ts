@@ -81,6 +81,12 @@ export function resetPersonalNotesStore(): void {
   ensurePersonalNotesUser(null);
 }
 
+export function hasMeaningfulBookmarkNote(entry: BookmarkRecord | null | undefined): boolean {
+  if (!entry) return false;
+  if (typeof entry.hasNote === 'boolean') return entry.hasNote;
+  return Boolean(entry.noteMarkdown && entry.noteMarkdown.trim().length > 0);
+}
+
 /**
  * Merge a freshly returned server record (e.g. from Global AI `save_personal_note`, `add-to-note`, manual save, or My Notes)
  * into the unified store without clobbering any unsaved local draft!
@@ -93,6 +99,11 @@ export function syncBookmarkFromServerResult(
     targetId?: string;
     isBookmarked?: boolean;
     noteMarkdown?: string;
+    hasNote?: boolean;
+    noteKind?: 'text' | 'handwriting' | 'hybrid' | null;
+    personalNoteId?: string | null;
+    personalNoteRevision?: number;
+    nonBlankPageCount?: number;
     updatedAt?: string;
   } | null | undefined
 ): void {
@@ -105,13 +116,24 @@ export function syncBookmarkFromServerResult(
   const key = makeNoteKey(targetType, raw.targetId);
   const prev = state.entries[key];
 
+  const nextMd = raw.noteMarkdown !== undefined ? String(raw.noteMarkdown) : prev?.noteMarkdown || '';
+  const nextHasNote =
+    raw.hasNote !== undefined
+      ? Boolean(raw.hasNote)
+      : nextMd.trim().length > 0 || Boolean(prev?.hasNote && (prev?.nonBlankPageCount || 0) > 0);
+
   const nextEntry: BookmarkRecord = {
     userId,
     courseId: raw.courseId || prev?.courseId || '',
     targetType,
     targetId: raw.targetId,
     isBookmarked: raw.isBookmarked !== undefined ? Boolean(raw.isBookmarked) : prev?.isBookmarked || false,
-    noteMarkdown: raw.noteMarkdown !== undefined ? String(raw.noteMarkdown) : prev?.noteMarkdown || '',
+    noteMarkdown: nextMd,
+    hasNote: nextHasNote,
+    noteKind: raw.noteKind !== undefined ? raw.noteKind : prev?.noteKind ?? (nextMd.trim().length > 0 ? 'text' : null),
+    personalNoteId: raw.personalNoteId !== undefined ? raw.personalNoteId : prev?.personalNoteId ?? null,
+    personalNoteRevision: raw.personalNoteRevision ?? prev?.personalNoteRevision,
+    nonBlankPageCount: raw.nonBlankPageCount ?? prev?.nonBlankPageCount ?? 0,
     updatedAt: raw.updatedAt || new Date().toISOString(),
   };
 
@@ -339,6 +361,76 @@ export function acceptServerNoteUpdate(
   emit();
 }
 
+export function syncPersonalNotePresenceToStore(
+  userId: string | null,
+  note: {
+    id: string;
+    courseId: string | null;
+    targetType: string;
+    targetId: string | null;
+    noteKind: 'text' | 'handwriting' | 'hybrid';
+    plainText?: string;
+    hasMeaningfulContent?: boolean;
+    nonBlankPageCount?: number;
+    isStarred: boolean;
+    revision: number;
+    updatedAt: string;
+  } | null | undefined
+): void {
+  if (!userId || !note || !note.targetId) return;
+  if (note.targetType !== 'question' && note.targetType !== 'chapter' && note.targetType !== 'kp') return;
+  const plain = String(note.plainText || '');
+  const hasNote =
+    note.hasMeaningfulContent !== undefined
+      ? Boolean(note.hasMeaningfulContent)
+      : plain.trim().length > 0 || (note.nonBlankPageCount ?? 0) > 0;
+  syncBookmarkFromServerResult(userId, {
+    courseId: note.courseId || '',
+    targetType: note.targetType,
+    targetId: note.targetId,
+    isBookmarked: note.isStarred,
+    noteMarkdown: plain,
+    hasNote,
+    noteKind: hasNote ? note.noteKind : null,
+    personalNoteId: note.id.startsWith('legacy:') ? null : note.id,
+    personalNoteRevision: note.revision,
+    nonBlankPageCount: note.nonBlankPageCount ?? 0,
+    updatedAt: note.updatedAt,
+  });
+}
+
+export function clearPersonalNotePresenceInStore(
+  userId: string | null,
+  targetType: BookmarkTargetType,
+  targetId: string
+): void {
+  if (!userId || !targetId) return;
+  ensurePersonalNotesUser(userId);
+  const key = makeNoteKey(targetType, targetId);
+  const prev = state.entries[key];
+  if (!prev) return;
+  const nextEntries = { ...state.entries };
+  if (prev.isBookmarked) {
+    nextEntries[key] = {
+      ...prev,
+      noteMarkdown: '',
+      hasNote: false,
+      noteKind: null,
+      personalNoteId: null,
+      nonBlankPageCount: 0,
+      updatedAt: new Date().toISOString(),
+    };
+  } else {
+    delete nextEntries[key];
+  }
+  const nextDirty = { ...state.dirtyDrafts };
+  const nextPending = { ...state.serverUpdatePending };
+  delete nextDirty[key];
+  delete nextPending[key];
+  state = { ...state, entries: nextEntries, dirtyDrafts: nextDirty, serverUpdatePending: nextPending };
+  emit();
+}
+
 export async function savePersonalNote(
   userId: string,
   params: {
@@ -371,6 +463,11 @@ export async function savePersonalNote(
           targetId: saved.targetId,
           isBookmarked: saved.isBookmarked,
           noteMarkdown: saved.noteMarkdown,
+          hasNote: saved.hasNote ?? saved.noteMarkdown.trim().length > 0,
+          noteKind: saved.noteKind,
+          personalNoteId: saved.personalNoteId,
+          personalNoteRevision: saved.personalNoteRevision,
+          nonBlankPageCount: saved.nonBlankPageCount,
           updatedAt: saved.updatedAt,
         },
       },
@@ -401,6 +498,7 @@ export async function togglePersonalBookmark(
     entries: {
       ...state.entries,
       [key]: {
+        ...prev,
         userId,
         courseId: params.courseId,
         targetType: params.targetType,

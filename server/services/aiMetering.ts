@@ -37,6 +37,7 @@ export type AiFeatureKey =
   | 'import_kp_match'
   | 'import_semantic_dedupe'
   | 'import_format_repair'
+  | 'personal_note_ai'
   | 'other';
 
 export const AI_FEATURE_LABELS: Record<string, string> = {
@@ -62,6 +63,7 @@ export const AI_FEATURE_LABELS: Record<string, string> = {
   memorize_check: 'AI 默写检查',
   daily_plan: 'AI 复习计划',
   sprint_summary: 'AI 考前总结',
+  personal_note_ai: 'AI 手写笔记识别与辅导',
   connection_test: '管理员测试连接',
   batch_generate: '后台批量补题',
   import_vision_ocr: '录题文件视觉识别',
